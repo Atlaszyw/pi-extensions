@@ -1,0 +1,328 @@
+/**
+ * End-to-end test: a real pi process (RPC mode) with the extension loaded, talking to a
+ * local mock server that speaks both OpenAI chat-completions and Anthropic messages.
+ *
+ *   mock-main/main-model        openai-completions  -> conversation model
+ *   mock-compact/compact-model  anthropic-messages  -> compaction model (via the extension)
+ *
+ * The mock records which endpoint served each request, so we can prove the summary
+ * request went to the chosen provider and the conversation stayed on the main one.
+ *
+ * Run: node test/integration.mjs
+ */
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, beforeEach, test } from "node:test";
+
+import { startPi as startPiProcess } from "./harness.mjs";
+const SUMMARY_MARKER = "context summarization assistant";
+
+// ---------------------------------------------------------------- mock server
+
+/** @type {{ api: "openai" | "anthropic", model: string, summary: boolean }[]} */
+let requests = [];
+let anthropicFails = false;
+
+function readBody(req) {
+	return new Promise((ok) => {
+		let data = "";
+		req.on("data", (c) => (data += c));
+		req.on("end", () => ok(data));
+	});
+}
+
+function sse(res, events) {
+	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+	for (const [event, data] of events) {
+		if (event) res.write(`event: ${event}\n`);
+		res.write(`data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`);
+	}
+	res.end();
+}
+
+const server = createServer(async (req, res) => {
+	const raw = await readBody(req);
+	const body = raw ? JSON.parse(raw) : {};
+	const summary = raw.includes(SUMMARY_MARKER);
+	// The Anthropic SDK appends query strings such as ?beta=true.
+	const path = new URL(req.url, "http://mock").pathname;
+
+	if (req.method === "POST" && path.endsWith("/chat/completions")) {
+		requests.push({ api: "openai", model: body.model, summary });
+		const text = summary ? "## Goal\nMOCK-SUMMARY-FROM-OPENAI" : "MOCK-REPLY";
+		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
+		const last = body.messages?.at(-1);
+		const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+		if (!summary && last?.role === "user" && lastText.includes("READFILE")) {
+			// Make pi run its real `read` tool so the session records a file operation.
+			const call = (fn) => ({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fn }] } }] });
+			return sse(res, [
+				[null, call({ id: "call_1", type: "function", function: { name: "read", arguments: "" } })],
+				[null, call({ function: { arguments: JSON.stringify({ path: "notes.txt" }) } })],
+				[
+					null,
+					{
+						...base,
+						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+						usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+					},
+				],
+				[null, "[DONE]"],
+			]);
+		}
+		return sse(res, [
+			[null, { ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] }],
+			[
+				null,
+				{
+					...base,
+					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+					usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+				},
+			],
+			[null, "[DONE]"],
+		]);
+	}
+
+	if (req.method === "POST" && path.endsWith("/v1/messages")) {
+		requests.push({ api: "anthropic", model: body.model, summary });
+		if (anthropicFails) {
+			res.writeHead(400, { "content-type": "application/json" });
+			return res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "mock failure" } }));
+		}
+		const text = summary ? "## Goal\nMOCK-SUMMARY-FROM-ANTHROPIC" : "MOCK-REPLY";
+		return sse(res, [
+			[
+				"message_start",
+				{
+					type: "message_start",
+					message: {
+						id: "msg_1",
+						type: "message",
+						role: "assistant",
+						model: body.model,
+						content: [],
+						stop_reason: null,
+						stop_sequence: null,
+						usage: { input_tokens: 13, output_tokens: 0 },
+					},
+				},
+			],
+			["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+			["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }],
+			["content_block_stop", { type: "content_block_stop", index: 0 }],
+			[
+				"message_delta",
+				{ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 9 } },
+			],
+			["message_stop", { type: "message_stop" }],
+		]);
+	}
+
+	console.error(`mock: unmatched ${req.method} ${req.url}`);
+	res.writeHead(404).end();
+});
+
+// ---------------------------------------------------------------- pi harness
+
+let agentDir;
+let workDir;
+
+function writeAgentDir(port) {
+	agentDir = mkdtempSync(join(tmpdir(), "cm-agent-"));
+	workDir = mkdtempSync(join(tmpdir(), "cm-work-"));
+	const model = (id) => ({
+		id,
+		name: id,
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128000,
+		maxTokens: 4096,
+	});
+	writeFileSync(
+		join(agentDir, "models.json"),
+		JSON.stringify({
+			providers: {
+				"mock-main": {
+					baseUrl: `http://127.0.0.1:${port}/openai`,
+					api: "openai-completions",
+					apiKey: "test-key",
+					models: [model("main-model")],
+				},
+				"mock-compact": {
+					baseUrl: `http://127.0.0.1:${port}/anthropic`,
+					api: "anthropic-messages",
+					apiKey: "test-key",
+					models: [model("compact-model")],
+				},
+			},
+		}),
+	);
+	// Keep almost nothing verbatim so a two-turn session has something to summarize.
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+}
+
+/** Start pi against the mock providers. */
+function startPi({ args = [], env = {} } = {}) {
+	return startPiProcess({ agentDir, workDir, model: "mock-main/main-model", args, env });
+}
+
+async function twoTurnsThenCompact(pi) {
+	await pi.prompt("first question about apples");
+	await pi.prompt("second question about pears");
+	requests = requests.filter(() => false); // only look at the compaction requests
+	const res = await pi.send({ type: "compact" });
+	assert.equal(res.success, true, `compact failed: ${JSON.stringify(res)}\n${pi.stderr()}`);
+	return res.data;
+}
+
+// ---------------------------------------------------------------- tests
+
+before(async () => {
+	await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+	writeAgentDir(server.address().port);
+});
+after(() => server.close());
+beforeEach(() => {
+	requests = [];
+	anthropicFails = false;
+	writeFileSync(join(agentDir, "compaction-model.json"), "{}\n");
+});
+
+test("conversation stays on main model; compaction uses the chosen provider (flag)", async () => {
+	const pi = startPi({ args: ["--compaction-model", "mock-compact/compact-model"] });
+	try {
+		await pi.prompt("first question about apples");
+		assert.ok(requests.length > 0 && requests.every((r) => r.api === "openai" && !r.summary), "prompts go to main");
+		await pi.prompt("second question about pears");
+		requests = [];
+		const res = await pi.send({ type: "compact" });
+		assert.equal(res.success, true, JSON.stringify(res));
+		const data = res.data;
+		assert.match(data.summary, /MOCK-SUMMARY-FROM-ANTHROPIC/);
+		assert.equal(data.details.compactionModel, "mock-compact/compact-model");
+		assert.equal(data.details.thinkingLevel, "off");
+		assert.deepEqual(
+			requests.map((r) => [r.api, r.model, r.summary]),
+			requests.map(() => ["anthropic", "compact-model", true]),
+		);
+		assert.ok(requests.length >= 1);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("nothing configured: pi default compaction on the conversation model", async () => {
+	const pi = startPi();
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.match(data.summary, /MOCK-SUMMARY-FROM-OPENAI/);
+		assert.equal(data.details?.compactionModel, undefined);
+		assert.ok(requests.every((r) => r.api === "openai"));
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("env var selects the model", async () => {
+	const pi = startPi({ env: { PI_COMPACTION_MODEL: "mock-compact/compact-model" } });
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.equal(data.details.compactionModel, "mock-compact/compact-model");
+		assert.ok(requests.every((r) => r.api === "anthropic"));
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("unknown model: warns and falls back to pi default", async () => {
+	const pi = startPi({ args: ["--compaction-model", "nope/missing"] });
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.match(data.summary, /MOCK-SUMMARY-FROM-OPENAI/);
+		assert.ok(pi.notifications().some((m) => m.includes("nope/missing")), pi.notifications().join("\n"));
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("chosen provider errors: falls back to pi default and still compacts", async () => {
+	anthropicFails = true;
+	const pi = startPi({ args: ["--compaction-model", "mock-compact/compact-model"] });
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.match(data.summary, /MOCK-SUMMARY-FROM-OPENAI/);
+		assert.equal(data.details?.compactionModel, undefined);
+		assert.deepEqual([...new Set(requests.map((r) => r.api))].sort(), ["anthropic", "openai"]);
+		assert.ok(pi.notifications().some((m) => m.includes("压缩失败")), pi.notifications().join("\n"));
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/compaction-model command persists the choice and reset clears it", async () => {
+	const file = join(agentDir, "compaction-model.json");
+	let pi = startPi();
+	try {
+		await pi.prompt("/compaction-model mock-compact/compact-model");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { model: "mock-compact/compact-model" });
+		await pi.prompt("/compaction-model status");
+		assert.ok(pi.notifications().some((m) => m.includes("mock-compact/compact-model") && m.includes("配置文件")));
+	} finally {
+		await pi.stop();
+	}
+
+	// A fresh process picks the saved choice up.
+	pi = startPi();
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.equal(data.details.compactionModel, "mock-compact/compact-model");
+		await pi.prompt("/compaction-model default");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {});
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("file lists survive consecutive extension compactions", async () => {
+	writeFileSync(join(workDir, "notes.txt"), "hello\n");
+	const pi = startPi({ args: ["--compaction-model", "mock-compact/compact-model"] });
+	try {
+		await pi.prompt("READFILE please");
+		assert.ok(
+			pi.events.some((m) => m.type === "tool_execution_end" && m.toolName === "read"),
+			"read tool should have run",
+		);
+		await pi.prompt("next question");
+		const first = (await pi.send({ type: "compact" })).data;
+		assert.equal(first.details.compactionModel, "mock-compact/compact-model");
+		assert.ok(first.details.readFiles.some((f) => f.endsWith("notes.txt")), JSON.stringify(first.details));
+
+		// The read is now only remembered by the first (hook-made) summary.
+		await pi.prompt("third question");
+		await pi.prompt("fourth question");
+		const second = (await pi.send({ type: "compact" })).data;
+		assert.equal(second.details.compactionModel, "mock-compact/compact-model");
+		assert.ok(second.details.readFiles.some((f) => f.endsWith("notes.txt")), JSON.stringify(second.details));
+		assert.match(second.summary, /<read-files>[\s\S]*notes\.txt/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/compaction-model rejects unknown models without touching the config", async () => {
+	const file = join(agentDir, "compaction-model.json");
+	const pi = startPi();
+	try {
+		await pi.prompt("/compaction-model nope/missing");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {});
+		assert.ok(pi.notifications().some((m) => m.includes("找不到模型")));
+	} finally {
+		await pi.stop();
+	}
+	assert.ok(existsSync(file));
+});

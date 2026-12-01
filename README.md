@@ -1,9 +1,10 @@
-# dv-extensions
+# pi-extensions
 
-数字验证（DV）用的 pi coding agent 扩展：接手陌生 RTL、写验证计划、看波形定位问题。每个目录是一个独立的 pi 包。
+我的 pi coding agent 扩展合集：数字验证（DV）的一组扩展（接手陌生 RTL、写验证计划、看波形和覆盖率定位问题），压缩模型选择，以及把这些扩展和第三方扩展打成离线包、装到不能联网的服务器上的工具。每个包目录是一个独立的 pi 包。
 
 | 包 | 内容 | 命令 |
 |---|---|---|
+| `compaction-model` | 用指定的 provider/模型做上下文压缩（自动压缩和 `/compact`），对话模型不变；说明见 `compaction-model/README.md` | `/compaction-model` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 波形调试（FSDB）、覆盖率库查询（VCS vdb）、Verdi signal.rc 视图，DUT 行为检查器的生成、映射、分诊（10 个 skill），以及把 fsdbq/covq/fsdbrc 包成工具的 MCP server | – |
@@ -13,14 +14,15 @@
 ## 安装
 
 ```sh
-git clone git@github.com:Atlaszyw/dv-extensions.git ~/Projects/dv-extensions
-cd ~/Projects/dv-extensions
+git clone https://github.com/Atlaszyw/pi-extensions.git ~/Projects/pi-extensions
+cd ~/Projects/pi-extensions
+pi install ./compaction-model
 pi install ./dv-rampup
 pi install ./dv-vp
 pi install ./dv-debug
 ```
 
-pi 直接从这个目录加载，`git pull` 之后重启 pi 或 `/reload` 即可生效。
+pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可生效。按需挑着装，各包互不依赖，只有 `dv-rampup` 和 `dv-vp` 要一起装。
 
 子代理（`agents/`）和编排命令需要 [pi-subagents](https://github.com/nicobailon/pi-subagents)：
 
@@ -47,10 +49,22 @@ pi install git:github.com/nicobailon/pi-subagents
   ```json
   { "mcpServers": { "dv-debug": { "command": "ssh", "args": ["HOST", "<那台机器上的 dv-debug>/mcp/dv-debug-mcp"], "exposure": "deferred", "timeout": 600 } } }
   ```
-- **Claude Code**：`claude mcp add dv-debug -- ~/Projects/dv-extensions/dv-debug/mcp/dv-debug-mcp`
+- **Claude Code**：`claude mcp add dv-debug -- ~/Projects/pi-extensions/dv-debug/mcp/dv-debug-mcp`
 - 环境变量：`DV_DEBUG_OUT`（保存输出的目录，默认 `~/fsdbq_out/mcp-<时间>-<pid>`）、`DV_DEBUG_TOOL_DIR`（改用一个平铺安装的工具目录）、`FSDBQ_LICENSE`（只列出提供 NPI 的 license 服务器，缩短第一次签出的时间）、`FSDBQ_DAEMON=0`（不用后台，每次调用单独签 license）。
 - 行为检查器流程在远程机器上调用 `~/Tools/fsdb_tool/fsdbq`，用 `dv-debug/scripts/install-tools.sh [目录]` 在那台机器上平铺安装。
 - 测试：`python3 dv-debug/mcp/test_dv_debug_mcp.py`（不需要 Verdi），`python3 dv-debug/skills/fsdb-tool/test_skill_docs.py`（文档里的每条命令和工具调用都要能被真实 parser 解析）。
+
+## 离线打包
+
+`offline/` 把这里的包和第三方扩展（pi-subagents、pi-goal-x）打成两个离线包，复制到不能联网的服务器上安装（服务器不需要 npm）：
+
+```sh
+cd offline
+./sync.sh                       # 扩展包：pi-subagents、pi-goal-x、compaction-model
+./sync.sh --conf skills.conf    # skill 包：dv-rampup、dv-vp、dv-debug
+```
+
+配置里本仓库的目录都是相对路径，仓库 clone 到哪里都能打包。在 Mac 上怎么准备、服务器上怎么安装，见 `docs/offline-bundle.md`。
 
 ## 目录约定
 
@@ -69,5 +83,5 @@ skill 之间按同级目录互相定位（`<skill>/../<other-skill>`），同一
 把各个 skill 目录链接到 `~/.claude/skills/`：
 
 ```sh
-for d in ~/Projects/dv-extensions/dv-*/skills/*/; do ln -sfn "$d" ~/.claude/skills/; done
+for d in ~/Projects/pi-extensions/dv-*/skills/*/; do ln -sfn "$d" ~/.claude/skills/; done
 ```
