@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Wrapper: load the Verdi environment and run fsdbq_client.py with Verdi's
+# bundled Python + pynpi; the client hands the command to the background
+# fsdb_tool.py server (one license checkout, FSDB/KDB kept loaded) or runs
+# fsdb_tool.py directly. pynpi writes npiLog/ into the cwd, so every call runs
+# inside a throwaway directory; relative paths given by the caller are
+# resolved against the caller's cwd via FSDBQ_CWD.
+# Verdi comes from VERDI_HOME (or NOVAS_HOME); if neither is set, ~/.bashrc
+# is sourced to find it. FSDBQ_LICENSE overrides the license server(s): when
+# several are listed and NPI checkout stalls, name only the one serving NPI.
+if [ -z "${VERDI_HOME:-}${NOVAS_HOME:-}" ]; then
+	source ~/.bashrc >/dev/null 2>&1
+fi
+export VERDI_HOME=${VERDI_HOME:-$NOVAS_HOME}
+if [ -z "$VERDI_HOME" ]; then
+	echo "fsdbq: VERDI_HOME (or NOVAS_HOME) is not set; point it at the Verdi install" >&2
+	exit 1
+fi
+if [ -n "${FSDBQ_LICENSE:-}" ]; then
+	export SNPSLMD_LICENSE_FILE=$FSDBQ_LICENSE
+	export LM_LICENSE_FILE=$FSDBQ_LICENSE
+fi
+# pynpi is built for the Python Verdi bundles (3.6 up to 2022, 3.11 in
+# 2025.x): take the newest python3.N there, else python3 from PATH.
+py=${FSDBQ_PYTHON:-}
+if [ -z "$py" ]; then
+	py=$(ls -1 "$VERDI_HOME"/platform/linux64/Python/bin/ 2>/dev/null |
+		grep -E '^python3\.[0-9]+$' | sort -t. -k2,2n | tail -1)
+	py=${py:+$VERDI_HOME/platform/linux64/Python/bin/$py}
+	py=${py:-$(command -v python3)}
+fi
+if [ ! -x "$py" ]; then
+	echo "fsdbq: no Python found under $VERDI_HOME/platform/linux64/Python/bin; set FSDBQ_PYTHON" >&2
+	exit 1
+fi
+export PYTHONPATH=${FSDBQ_PYNPI:-$VERDI_HOME/share/NPI/python}
+if [ -d "$VERDI_HOME/share/NPI/lib/linux64" ]; then
+	export LD_LIBRARY_PATH=$VERDI_HOME/share/NPI/lib/linux64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+fi
+export FSDBQ_CWD=$PWD
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/fsdbq.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp" || exit 1
+# The client runs as a child so that TERM/HUP/INT sent to this wrapper are
+# forwarded to it (the command is cancelled; rc --check/--verify then stops
+# Xvfb and Verdi) instead of killing only the wrapper and orphaning the tool.
+# stdin is passed through.
+child=
+got=
+trap 'got=1; [ -n "$child" ] && kill -TERM $child 2>/dev/null' TERM HUP INT
+"$py" "$here/fsdbq_client.py" "$@" <&0 &
+child=$!
+[ -n "$got" ] && kill -TERM $child 2>/dev/null
+wait $child
+rc=$?
+while [ -n "$got" ]; do # wait was interrupted by the trap: wait for the real exit
+	got=
+	wait $child 2>/dev/null
+	r=$?
+	[ $r -eq 127 ] && break
+	rc=$r
+done
+exit $rc

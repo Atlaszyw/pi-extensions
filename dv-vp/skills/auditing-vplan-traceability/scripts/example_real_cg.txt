@@ -1,0 +1,11 @@
+l2cov.evict_fsm_cg.cp_idle
+l2cov.evict_fsm_cg.cp_wait_snoop
+l2cov.evict_fsm_cg.cp_illegal_state
+l2cov.evict_ecc_cg.cp_ce
+l2cov.evict_ecc_cg.cp_ue
+l2cov.evict_wb_cg.cp_dirty_snoop011
+l2cov.evict_wb_cg.cp_clean_snoop010
+l2cov.evict_if_cg.cp_early_notify
+l2cov.evict_if_cg.cp_early_notify_hit
+l2cov.evict_cfg_cg.cp_nomstports
+l2cov.evict_rst_cg.cp_inflight

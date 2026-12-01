@@ -1,0 +1,13 @@
+--- ctxsw_hub/rm_tb/tb/tb_top.sv	2026-11-15 18:05:12.525029619 +0800
++++ /tmp/claude-1000/-home-main-Projects/034d38fc-f432-4b4c-9df3-0c6b27a1ec89/scratchpad/red_ctxsw_hub/rm_tb/tb/tb_top.sv	2026-11-15 18:23:44.433554184 +0800
+@@ -101,6 +101,10 @@
+     .prb_cpl_slot  (vif.prb_cpl_slot)
+   );
+ 
++  // 独立 checker（只采样，见 ctxsw_hub_chk.sv）
++  ctxsw_hub_chk u_chk (vif);
++  ctxsw_hub_chk_arb u_chk_arb (vif);
++
+   initial begin
+     vif.rst_n = 1'b0;
+     uvm_config_db#(virtual ctxsw_hub_if)::set(null, "*", "vif", vif);

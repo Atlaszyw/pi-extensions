@@ -1,0 +1,43 @@
+# vplan_schema.tsv — the single source of truth for the vPlan column schema.
+#
+# Everything that used to be hand-copied into COLS_READ, COLS_WRITE, cmd_columns,
+# cmd_stagecolumns and vplan_enum_check.awk is declared here exactly once. Adding
+# a column means adding one line, not editing eight places that do not know about
+# each other.
+#
+# Fields (tab-separated):
+#   1 column   CSV header name. Row order here IS the column order in the file.
+#   2 flag     canonical CLI flag, accepted by add-feature and set-field
+#   3 aliases  comma-separated extra flags, or "-" for none. These exist because
+#              add-feature historically took abbreviations (--desc, --goal) while
+#              `columns` advertised the long forms. Both work now.
+#   4 stage    which VP stage owns this column; "-" if no stage owns it
+#   5 case     ci = enum compared case-insensitively, cs = case-sensitively,
+#              "-" = free text, no enum check
+#   6 values   pipe-separated legal values, or "*" for free text
+#
+# The `case` field is load-bearing: Method/Level/Priority/FV_Type accept any
+# casing, Pass_Fail/Test_Type/Coverage_Method do not. Collapsing the two into one
+# rule would silently change what validates.
+#
+#column	flag	aliases	stage	case	values
+Feature_ID	--feature-id	--id	1	-	*
+Req_Location	--req-location	--req-loc	1	-	*
+Spec_Hash	--spec-hash	-	1	-	*
+Feature	--feature	-	1	-	*
+Sub_Feature	--sub-feature	-	1	-	*
+Description	--description	--desc	1	-	*
+Verification_Goal	--verification-goal	--goal	1	-	*
+Pass_Fail	--pass-fail	-	1	cs	Self-Checking|Signature Check|Check against RM|Assertion Check|Other
+Test_Type	--test-type	-	2	cs	Directed Self-Checking|Directed Non-Self-Checking|Constrained-Random|ENV capability not specific test|Other
+Method	--method	-	2	ci	sim|formal|static|emulation|env
+Level	--level	-	2	ci	unit|block|defer|soc|subsystem
+Priority	--priority	-	2	ci	basic|interactive|secondary
+Coverage_Method	--coverage-method	-	2	cs	Testcase|Functional Coverage|Assertion Coverage|Code Coverage|N/A
+Link_to_Coverage	--link-to-coverage	-	3	-	*
+Cov	--cov	-	3	-	*
+Missing_Coverage	--missing-coverage	-	2	-	*
+FV_Type	--fv-type	-	3	ci	assertion|cover|assumption|observation coverage|check|cover statement|observation
+Gen	--gen	-	4	-	*
+Chk	--chk	-	4	-	*
+TB_Component	--tb-component	-	4	-	*

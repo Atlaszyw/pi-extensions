@@ -1,0 +1,23 @@
+Command: ./simv +CHK_OFF=CHK_DISP_001,CHK_ONCE_001 +CHK_ARB_001_MAX=3 -l run.log
+Chronologic VCS simulator copyright 1991-2021
+Contains Synopsys proprietary information.
+Compiler version S-2021.09-SP1-1_Full64; Runtime version S-2021.09-SP1-1_Full64;  Nov 15 17:29 2026
+Error: "chk_pkg.sv", 84: chk_pkg::chk_fail: at time 5000 ps
+[CHK:CHK_ARB_001] @5000 first failure
+RT chk_on(CHK_ARB_001)=1
+[CHK_OFF:CHK_DISP_001] warning: checker disabled by +CHK_OFF
+RT chk_on(CHK_DISP_001)=0
+[CHK_OFF:CHK_ONCE_001] warning: checker disabled by +CHK_OFF
+RT chk_on(CHK_ONCE_001)=0
+RT chk_on(CHK_ARB_001) again=1, chk_on(CHK_DISP_001) again=0
+RT chk_max(CHK_ARB_001,10)=3
+RT chk_max(CHK_ONCE_001,10)=10
+$finish called from file "chk_pkg_runtime_tb.sv", line 18.
+[CHK_STAT:CHK_ARB_001] act=3 fail=2
+[CHK_STAT:CHK_DISP_001] act=0 fail=0
+[CHK_STAT:CHK_ONCE_001] act=2 fail=0
+$finish at simulation time                12000
+           V C S   S i m u l a t i o n   R e p o r t 
+Time: 12000 ps
+CPU Time:      0.270 seconds;       Data structure size:   0.0Mb
+Sun Nov 15 17:29:33 2026

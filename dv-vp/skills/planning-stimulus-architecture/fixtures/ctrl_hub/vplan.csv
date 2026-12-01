@@ -1,0 +1,18 @@
+Feature_ID,Feature,Sub_Feature,Description,Verification_Goal,Method,Test_Type,Link_to_Coverage
+DB.ACCEPT.01,门铃,接收,空闲时 host 门铃握手被接收，db_pend 加一,每个门铃最终产生一次状态上报,sim,Constrained-Random,cg_db.cp_accept
+DB.MERGE.01,门铃,挂起计数,上一个门铃尚未服务完时又来门铃，计数累加不丢失；计数满 255 时 db_ready 拉低反压,门铃不丢失，满时反压,sim,Constrained-Random,cg_db.cp_pend_level
+DB.RACE.01,门铃,与空闲竞争,门铃与 all_idle 拉高发生在同一拍或相邻拍,all_idle 不在已接收门铃后仍为高,sim,Directed Self-Checking,cg_race.cx_db_idle
+FETCH.WAIT.01,取描述符,Avalon 反压,Avalon-MM 读请求遇 waitrequest 反压 0 到 16 拍，avm_read 与地址保持,反压期间请求保持稳定,sim,Constrained-Random,cg_avm.cp_wait
+FETCH.LAT.01,取描述符,读延迟,readdatavalid 相对请求的延迟从 1 拍到很长变化,任何延迟下都正确取回描述符,sim,Constrained-Random,cg_avm.cp_lat
+FETCH.BADOP.01,取描述符,非法描述符,描述符 op 字段为 11 时不派发，直接上报错误码 E1 并拉 irq,非法描述符被拒绝并报错,sim,Directed Self-Checking,cg_sts.cp_code
+DISP.ROUTE.01,派发,引擎选择,按描述符 bit29 选择引擎 0 或 1 并派发 op,派发到正确引擎且 op 正确,sim,Constrained-Random,cg_disp.cp_eng
+DISP.BUSY.01,派发,等待对端空闲,目标引擎 idle 为低或 ready 为低时保持在派发状态，不发请求,对端忙时不派发,sim,Constrained-Random,cg_disp.cp_wait_idle
+DISP.HANDSHAKE.01,派发,对端握手一致性,对端在 done 之前 idle 必须为低，done 之后在若干拍内释放 idle,控制器对对端时序的各种组合都正确,sim,Constrained-Random,cg_peer.cp_idle_release
+DONE.TMO.01,完成,对端超时,引擎在 TIMEOUT 拍内没有 done 时上报 E2 并拉 irq,超时被检测并上报,sim,Directed Self-Checking,cg_sts.cp_code
+DONE.ORDER.01,完成,完成与状态,done 与 sts_ready 反压同时出现时状态上报顺序正确,状态不丢不重,sim,Constrained-Random,cg_sts.cp_bp
+STS.BP.01,状态上报,反压,sts_ready 反压期间 sts_valid 与 sts_code 保持稳定,反压下输出稳定,sim,Constrained-Random,cg_sts.cp_bp
+IDLE.REPORT.01,空闲上报,及时,无挂起门铃、主状态机空闲且两个引擎都 idle 时 all_idle 在同一拍拉高,空闲及时上报,sim,Constrained-Random,cg_idle.cp_report
+IDLE.FALSE.01,空闲上报,不误报,引擎 idle 短暂拉高后回落、或仍有挂起门铃时 all_idle 不得拉高,不误报空闲,sim,Constrained-Random,cg_idle.cp_false
+RST.MID.01,复位,运行中复位,在任意状态（取描述符、派发、等待完成、上报）中途复位，所有状态与计数回到初值,复位后可正常继续工作,sim,Constrained-Random,cg_rst.cp_state
+CNT.WRAP.01,门铃,长时间计数,长时间运行下挂起计数在 0 与 255 之间反复往返,计数器边界正确,sim,Constrained-Random,cg_db.cp_pend_level
+FSM.LEGAL.01,状态机,合法状态,主状态机只会处于 6 个合法编码之一,非法状态不可达,formal,Other,

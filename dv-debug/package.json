@@ -1,0 +1,6 @@
+{
+  "name": "dv-debug",
+  "private": true,
+  "keywords": ["pi-package"],
+  "pi": { "skills": ["./skills"] }
+}

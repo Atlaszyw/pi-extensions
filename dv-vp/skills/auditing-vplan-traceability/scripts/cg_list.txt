@@ -1,0 +1,10 @@
+# Full path names of actually-existing covergroups/coverpoints
+l2cov.evict_fsm_cg.cp_wait_snoop
+l2cov.evict_fsm_cg.cp_timeout
+l2cov.evict_fsm_cg.cp_timeout_hit
+l2cov.evict_ecc_cg.cp_ce
+l2cov.evict_ecc_cg.cp_ue
+l2cov.evict_wb_cg.cp_dirty
+l2cov.evict_snoop_cg.cp_race
+l2cov.evict_rst_cg.cp_inflight
+l2cov.evict_wb_cg.cp_writeclean

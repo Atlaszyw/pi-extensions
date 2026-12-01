@@ -1,0 +1,7 @@
+{
+  "name": "dv-rampup",
+  "private": true,
+  "keywords": ["pi-package"],
+  "pi": { "skills": ["./skills"], "prompts": ["./prompts"] },
+  "pi-subagents": { "agents": ["./agents"] }
+}

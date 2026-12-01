@@ -1,0 +1,6 @@
+[CHK:CHK_ARB_001] @25000 arb: req=11 prio1 but gnt=01
+[CHK_STAT:CHK_ARB_001] act=3 fail=1
+[CHK_STAT:CHK_DISP_001] act=0 fail=0
+[CHK_STAT:CHK_ONCE_001] act=3 fail=0
+[CHK_STAT:CHK_ORD_001] act=2 fail=0
+[CHK_STAT:CHK_ARB_099] act=1 fail=0
