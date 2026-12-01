@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Wrapper: load the Verdi environment (verdi_env.sh, shared with fsdbq) and run
+# covq.py with Verdi's bundled Python + pynpi. fsdbq_client.py hands the command
+# to fsdbq's background server, which keeps one NPI session (one Verdi license)
+# for fsdbq and covq alike, or runs covq.py directly (FSDBQ_DAEMON=0, or no
+# server). pynpi writes npiLog/ into the cwd, so the client runs inside a
+# throwaway directory; relative paths given by the caller are resolved against
+# the caller's cwd via COVQ_CWD. `covq delta` compares two TSV files and needs
+# no Verdi: it runs with python3 from PATH.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export COVQ_CWD=$PWD FSDBQ_CWD=$PWD
+if [ "${1:-}" = delta ]; then
+	exec python3 "$here/covq.py" "$@"
+fi
+who=covq
+# verdi_env.sh and fsdbq_client.py sit beside covq in a flat tool directory,
+# in ../fsdb-tool in the skills
+fsdbq_dir=$here
+[ -f "$fsdbq_dir/fsdbq_client.py" ] || fsdbq_dir=$here/../fsdb-tool
+source "$fsdbq_dir/verdi_env.sh" || exit 3
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/covq.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp" || exit 1
+# The client runs as a child so that TERM/HUP/INT sent to this wrapper are
+# forwarded to it (the server cancels the command) instead of killing only the
+# wrapper and orphaning the client. stdin is passed through.
+child=
+got=
+trap 'got=1; [ -n "$child" ] && kill -TERM $child 2>/dev/null' TERM HUP INT
+"$py" "$fsdbq_dir/fsdbq_client.py" --covq "$here/covq.py" "$@" <&0 &
+child=$!
+[ -n "$got" ] && kill -TERM $child 2>/dev/null
+wait $child
+rc=$?
+while [ -n "$got" ]; do # wait was interrupted by the trap: wait for the real exit
+	got=
+	wait $child 2>/dev/null
+	r=$?
+	[ $r -eq 127 ] && break
+	rc=$r
+done
+exit $rc

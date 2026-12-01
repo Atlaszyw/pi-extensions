@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# rc_verify RC FSDB: load the rc in headless Verdi (Xvfb) and print what resolved.
+# Development and eval scoring only (not installed). Verdi environment from the
+# verdi_env.sh next to it (the fsdbq tool directory).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+who=rc_verify
+source "$here/verdi_env.sh" || exit 4
+exec "$py" "$here/rc_verify.py" "$@"

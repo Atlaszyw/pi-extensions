@@ -2,6 +2,8 @@
 
 Use this when the signal you need is not in the FSDB (`fsdbq` exit 2 with no close match)
 or `drivers`/`xtrace` exit 3 (no KDB). Re-running is the fix here, not guessing.
+Exit 1 is a command written wrong: fix it as stderr's `try:` line says; it does not mean the
+signal is missing.
 
 1. Compile with KDB and full debug access:
    `vcs -full64 -sverilog -kdb -lca -debug_access+all ...`

@@ -1,0 +1,38 @@
+(C) 1996 - 2023 by Synopsys, Inc.
+*Verdi* : Create FSDB file 'novas.fsdb'
+*Verdi* : Begin traversing the scope (tb_top), layer (0).
+*Verdi* : Enable +all dumping.
+*Verdi* : End of traversing.
+UVM_INFO @ 0: reporter [RNTST] Running test soc_test...
+UVM_FATAL tb/soc_pkg.sv(174) @ 300000000: uvm_test_top [TIMEOUT] no progress: sent=32 received=16
+UVM_INFO /home/soft/synopsys/vcs/vcs/S-2021.09-SP1-1/etc/uvm-1.2/base/uvm_report_catcher.svh(705) @ 300000000: reporter [UVM/REPORT/CATCHER] 
+--- UVM Report catcher Summary ---
+
+
+Number of demoted UVM_FATAL reports  :    0
+Number of demoted UVM_ERROR reports  :    0
+Number of demoted UVM_WARNING reports:    0
+Number of caught UVM_FATAL reports   :    0
+Number of caught UVM_ERROR reports   :    0
+Number of caught UVM_WARNING reports :    0
+
+UVM_INFO /home/soft/synopsys/vcs/vcs/S-2021.09-SP1-1/etc/uvm-1.2/base/uvm_report_server.svh(904) @ 300000000: reporter [UVM/REPORT/SERVER] 
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :    3
+UVM_WARNING :    0
+UVM_ERROR :    0
+UVM_FATAL :    1
+** Report counts by id
+[RNTST]     1
+[TIMEOUT]     1
+[UVM/RELNOTES]     1
+[UVM/REPORT/CATCHER]     1
+
+$finish called from file "/home/soft/synopsys/vcs/vcs/S-2021.09-SP1-1/etc/uvm-1.2/base/uvm_root.svh", line 135.
+$finish at simulation time            300000000
+           V C S   S i m u l a t i o n   R e p o r t 
+Time: 300000000 ps
+CPU Time:      0.500 seconds;       Data structure size:   0.6Mb
+Thu Oct  8 00:09:41 2026

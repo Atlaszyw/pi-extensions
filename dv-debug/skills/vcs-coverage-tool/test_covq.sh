@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Tests for covq against the covfix fixture (lab/covfix/covfix.sv). Runs ON THU:
+#   cat test_covq.sh | ssh THU 'bash -s -- ~/Tools/covq_dev/covq ~/Projects/fsdb_debug_lab/covfix'
+source ~/.bashrc >/dev/null 2>&1   # urg is called directly below
+# Optional: FSDBQ_LICENSE=port@host lists only the NPI license server (saves ~10 s per call).
+[ -n "${FSDBQ_LICENSE:-}" ] && export FSDBQ_LICENSE
+Q=${1:?usage: test_covq.sh <covq> <fixture_dir>}
+FIX=${2:?usage: test_covq.sh <covq> <fixture_dir>}
+V=$FIX/covfix.vdb
+NFAIL=0; NPASS=0
+fail() { echo "FAIL: $1"; NFAIL=$((NFAIL+1)); }
+pass() { NPASS=$((NPASS+1)); }
+# expect_row DESC EXACT_LINE CMD...   -- some output line must equal EXACT_LINE
+expect_row() {
+  local desc=$1 line=$2; shift 2
+  local out; out=$("$@" 2>/dev/null)
+  if printf '%s\n' "$out" | grep -Fxq -- "$line"; then pass; else
+    fail "$desc"; echo "  want: $line"; printf '%s\n' "$out" | head -8 | sed 's/^/  got:  /'; fi
+}
+# expect_exit DESC CODE CMD...
+expect_exit() {
+  local desc=$1 code=$2; shift 2
+  "$@" >/dev/null 2>&1; local rc=$?
+  if [ "$rc" -eq "$code" ]; then pass; else fail "$desc (rc=$rc want $code)"; fi
+}
+# lines_of KIND METRIC -- line numbers of the "// KIND:m1,m2" markers naming METRIC
+lines_of() { grep -nE "// $1:([a-z]+,)*$2([, ]|\$)" $FIX/covfix.sv | cut -d: -f1; }
+row() { awk -F'\t' "$1"; }          # row 'awk program' < input
+
+# ---- unit tests (pure Python parts) under Verdi's Python
+D=$(dirname $Q)
+E=$D/verdi_env.sh; [ -f "$E" ] || E=$D/../fsdb-tool/verdi_env.sh   # flat tool dir, or the skills
+UT=$( (who=test; . "$E" && cd "$D" && "$py" -m unittest -q test_covq_unit) 2>&1 ) && pass || { fail "unit tests"; printf '%s\n' "$UT" | tail -15 | sed 's/^/  /'; }
+
+# ---- Task 4: tests, argument errors
+expect_row "tests header" 'test' $Q tests $V
+expect_row "tests t_a"    't_a'  $Q tests $V
+expect_row "tests t_b"    't_b'  $Q tests $V
+expect_row "tests t_c"    't_c'  $Q tests $V
+expect_exit "missing vdb" 2 $Q tests $FIX/nope.vdb
+expect_exit "no args"     1 $Q tests
+expect_exit "bad option"  1 $Q tests $V --bogus
+
+# ---- Task 5: items, summary
+expect_row "summary header" $'metric\tcovered\tcoverable\tpct' $Q summary $V
+while IFS=$'\t' read -r t m cv ca; do
+  [ "$t" = tests ] && continue
+  $Q summary $V --tests "$t" --metric "$m" | grep -qP "^$m\t$cv\t$ca\t" && pass || fail "summary $t $m (want $cv/$ca: $($Q summary $V --tests "$t" --metric "$m" 2>&1 | tail -1))"
+done < "$D/testdata/covfix_expect.tsv"
+expect_exit "unknown test" 2 $Q items $V --tests t_zz
+$Q items $V --tests t_zz 2>&1 >/dev/null | grep -q t_b && pass || fail "unknown test lists tests"
+expect_exit "bad metric"   1 $Q items $V --metric bogus
+expect_exit "unknown scope" 2 $Q items $V --scope covfix.nope
+expect_row "items header" $'id\tmetric\tinstance\tfile\tline\tgroup\titem\tstatus\tcount\tgoal' $Q items $V
+H=$($Q items $V --holes); HA=$($Q items $V --holes --tests t_a)
+for m in line branch cond; do
+  for L in $(lines_of HOLE $m) $(lines_of UNREACH $m); do
+    printf '%s\n' "$H" | row "\$2==\"$m\" && \$5==$L" | grep -q . && pass || fail "hole $m $L"; done
+  for L in $(lines_of ONLY_B $m); do
+    printf '%s\n' "$HA" | row "\$2==\"$m\" && \$5==$L" | grep -q . && pass || fail "t_a hole $m $L"
+    printf '%s\n' "$H"  | row "\$2==\"$m\" && \$5==$L" | grep -q . && fail "merged hole $m $L" || pass; done
+done
+printf '%s\n' "$H"  | row '$2=="tgl" && $6=="tied"'                 | grep -q . && pass || fail "hole tgl tied"
+printf '%s\n' "$H"  | row '$2=="fsm" && $7 ~ /S_ERR/'               | grep -q . && pass || fail "hole fsm S_ERR"
+printf '%s\n' "$H"  | row '$2=="group" && $6=="cp_a" && $7=="hi"'   | grep -q . && pass || fail "hole cp_a/hi"
+printf '%s\n' "$HA" | row '$2=="group" && $6=="cp_b" && $7=="one"'  | grep -q . && pass || fail "t_a hole cp_b/one"
+printf '%s\n' "$H"  | row '$2=="group" && $6=="cp_b" && $7=="one"'  | grep -q . && fail "merged hole cp_b/one" || pass
+printf '%s\n' "$H"  | row '$7=="ign"'                               | grep -q . && fail "ignore bin is a hole" || pass
+[ "$(printf '%s\n' "$H" | row '$2=="assert" {print $6}' | sort | tr '\n' ' ')" = "a_vac c_never " ] && pass || fail "assert holes are a_vac c_never"
+# generate instances: g[0] is a hole, g[1] is covered by t_b (q <= ~q is the IF block's statement on that line)
+LL=$(grep -n 'q <= ~q' $FIX/covfix.sv | cut -d: -f1)
+G0=$($Q items $V --metric line --scope 'covfix.u_dut.g[0].u_leaf' | row "\$5==$LL && \$6==\"IF\" {print \$8}")
+G1=$($Q items $V --metric line --scope 'covfix.u_dut.g[1].u_leaf' --tests t_b | row "\$5==$LL && \$6==\"IF\" {print \$8}")
+[ "$G0" = uncovered ] && pass || fail "g[0] leaf uncovered (got '$G0')"
+[ "$G1" = covered ]   && pass || fail "g[1] leaf covered by t_b (got '$G1')"
+# package covergroups (covfix_pkg) belong to no instance and are reported under every scope
+$Q items $V --scope 'covfix.u_dut.g[1].u_leaf' | row 'NR>1 && $3 !~ /^covfix\.u_dut\.g\[1\]\.u_leaf/ && $3 != "covfix_pkg"' | grep -q . && fail "scope leaks" || pass
+$Q items $V --scope covfix       | row '$2=="group" && $3=="covfix"' | grep -q . && pass || fail "cg under covfix"
+gi() { $Q items $V --metric group "$@" | row 'NR>1 {print $3}' | LC_ALL=C sort -u | tr '\n' ' '; }
+[ "$(gi --scope covfix.u_dut)" = "covfix.u_dut covfix.u_dut.g[0].u_leaf covfix.u_dut.g[1].u_leaf covfix_pkg " ] && pass || fail "covergroups under u_dut (got: $(gi --scope covfix.u_dut))"
+[ "$(gi --scope 'covfix.u_dut.g[0].u_leaf')" = "covfix.u_dut.g[0].u_leaf covfix_pkg " ] && pass || fail "covergroups under g[0] (got: $(gi --scope 'covfix.u_dut.g[0].u_leaf'))"
+# automatic bins: an uncovered one is listed as [auto[1]], a covered one as auto[1]; the id must not change
+I1=$($Q items $V --tests t_a --metric group --scope 'covfix.u_dut.g[1].u_leaf' | row '$6=="cp_q" && $7=="auto[1]" {print $1, $8}')
+I2=$($Q items $V --tests t_b --metric group --scope 'covfix.u_dut.g[1].u_leaf' | row '$6=="cp_q" && $7=="auto[1]" {print $1, $8}')
+[ -n "$I1" ] && [ "${I1% *}" = "${I2% *}" ] && [ "${I1#* }" = uncovered ] && [ "${I2#* }" = covered ] && pass || fail "auto bin id stable (t_a: $I1 / t_b: $I2)"
+# ignore and default bins are ignored (not holes, not exclusions), an illegal bin is illegal
+ST=$($Q items $V --tests t_c --metric group | row '$6=="cp_a" && $7=="ign" {a=$8} $6=="cp_m" && $7=="others" {o=$8" "$9} $6=="cp_m" && $7=="bad" {b=$8} END {print a"|"o"|"b}')
+[ "$ST" = "ignored|ignored 1|illegal" ] && pass || fail "ignore/default/illegal bins (got: $ST)"
+# --tests: an empty list is an error, a repeated name counts once
+E=$(mktemp); expect_exit "empty --tests file" 1 $Q items $V --tests @$E; rm -f $E
+expect_exit "empty --tests list" 1 $Q items $V --tests ,
+[ "$($Q summary $V --tests t_a,t_a)" = "$($Q summary $V --tests t_a)" ] && pass || fail "repeated test counts once"
+# --el
+$Q items $V --el "$D/testdata/covfix_hi.el" | row '$2=="group" && $6=="cp_a" && $7=="hi" {print $8}' | grep -qx excluded && pass || fail "--el excludes hi"
+# ids: unique, the same on every call
+[ "$($Q items $V | cut -f1 | sort | uniq -d | wc -l)" -eq 0 ] && pass || fail "ids unique"
+[ "$($Q items $V | md5sum)" = "$($Q items $V | md5sum)" ] && pass || fail "items deterministic"
+
+# ---- Task 6: hits, grade
+L1=$(lines_of ONLY_B line | head -1)
+B=$($Q items $V --tests t_a --metric line --scope covfix.u_dut | row "\$5==$L1 && \$8==\"uncovered\" {print \$1}")
+[ "$(printf '%s\n' "$B" | grep -c .)" -eq 1 ] && pass || fail "exactly one ONLY_B line item (got: $B)"
+expect_row "hits header" $'id\ttest' $Q hits $V
+expect_row "hits only t_b" "$B"$'\tt_b' $Q hits $V --ids <(printf 'id\n%s\n' "$B")
+[ "$($Q hits $V --ids <(printf '%s\n' "$B") | grep -c $'\tt_a$')" -eq 0 ] && pass || fail "hits no t_a"
+CB=$($Q items $V --metric assert | row '$6=="c_b" {print $1}')
+expect_row "hits assert c_b" "$CB"$'\tt_b' $Q hits $V --ids <(printf '%s\n' "$CB")
+[ "$($Q hits $V --ids <(printf '%s\n' "$CB") | grep -c $'\tt_a$')" -eq 0 ] && pass || fail "hits assert no t_a"
+expect_exit "hits bad id" 2 $Q hits $V --ids <(printf 'deadbeef00\n')
+G=$($Q grade $V)
+printf '%s\n' "$G" | head -1 | grep -qx $'test\tcovered\tunique' && pass || fail "grade header"
+ub=$(printf '%s\n' "$G" | row '$1=="t_b"{print $3}'); ua=$(printf '%s\n' "$G" | row '$1=="t_a"{print $3}')
+uc=$(printf '%s\n' "$G" | row '$1=="t_c"{print $3}')
+# t_a's stimulus is covered by t_b and t_c together: only t_b and t_c add items of their own
+[ "${ub:-0}" -gt 0 ] && [ "${uc:-0}" -gt 0 ] && [ "${ua:-x}" = 0 ] && pass || fail "grade unique (t_a=$ua t_b=$ub t_c=$uc)"
+[ "$(printf '%s\n' "$G" | grep -c .)" -eq 4 ] && pass || fail "grade lists three tests"
+EB=$($Q items $V --metric branch --scope covfix | row '$3=="covfix" && $6=="(m == 1)" && $8=="covered" && $7=="10" {print $1}')
+[ "$($Q hits $V --ids <(printf '%s\n' "$EB") | cut -f2 | tr '\n' ' ')" = "test t_a t_c " ] && pass || fail "hits else branch: t_a and t_c"
+CK=$($Q items $V --metric tgl --scope covfix | row '$3=="covfix" && $6=="clk" && $7=="0 -> 1" {print $1}')
+[ "$($Q hits $V --ids <(printf '%s\n' "$CK") | cut -f2 | tr '\n' ' ')" = "test t_a t_b t_c " ] && pass || fail "hits clk toggle: all three tests"
+[ "$(printf '%s\n' "$G" | sed -n 2p | cut -f1)" = t_b ] && pass || fail "grade sorted by unique"
+
+# ---- Task 7: asserts, delta
+expect_row "asserts header" $'id\tinstance\tname\tkind\tfile\tline\tattempts\tsuccess\tvacuous\tfailure\tverdict' $Q asserts $V
+A=$($Q asserts $V)
+# default VCS records no vacuous count: a_vac (attempted, never a real success) is no_success
+printf '%s\n' "$A" | row '$3=="a_vac"   {print $11}' | grep -qx no_success && pass || fail "a_vac no_success"
+printf '%s\n' "$A" | row '$3=="a_vac"   {print $9}'  | grep -qx -- -       && pass || fail "a_vac vacuous unknown"
+at() { $Q asserts $V "$@" | row '$3=="a_vac" {print $7}'; }
+[ "$(printf '%s\n' "$A" | row '$3=="a_vac" {print $4, $7}')" = "assert $(( $(at --tests t_a) + $(at --tests t_b) + $(at --tests t_c) ))" ] && pass || fail "a_vac kind, attempts summed over tests"
+printf '%s\n' "$A" | row '$3=="c_never" {print $11}' | grep -qx uncovered    && pass || fail "c_never uncovered"
+printf '%s\n' "$A" | row '$3=="c_b"     {print $11}' | grep -qx ok           && pass || fail "c_b merged ok"
+printf '%s\n' "$A" | row '$3=="c_b"     {print $4}'  | grep -qx cover_property && pass || fail "c_b kind"
+$Q asserts $V --tests t_a | row '$3=="c_b" {print $11}' | grep -qx uncovered && pass || fail "c_b t_a uncovered"
+AV=$(printf '%s\n' "$A" | row '$3=="a_vac" {print $1}')
+$Q items $V --metric assert | row "\$1==\"$AV\"" | grep -q . && pass || fail "asserts id == items id"
+T=$(mktemp -d); $Q items $V --tests t_a > $T/a.tsv; $Q items $V > $T/ab.tsv
+D2=$($Q delta $T/a.tsv $T/ab.tsv)
+printf '%s\n' "$D2" | head -1 | grep -qx $'id\tchange\tmetric\tinstance\tfile\tline\titem' && pass || fail "delta header"
+printf '%s\n' "$D2" | grep -q $'\tlost\t' && fail "delta lost" || pass
+printf '%s\n' "$D2" | row "\$2==\"newly_covered\" && \$3==\"line\" && \$6==$(lines_of ONLY_B line | head -1)" | grep -q . && pass || fail "delta ONLY_B line"
+printf '%s\n' "$D2" | row '$2=="newly_covered" && $3=="group" && $7=="lo|one"' | grep -q . && pass || fail "delta cross bin renamed auto"
+printf '%s\n' "$D2" | row '$7=="auto"' | grep -q . && fail "delta reports auto bins" || pass
+H=$'id\tmetric\tinstance\tfile\tline\tgroup\titem\tstatus\tcount\tgoal'
+printf '%s\nk1\tline\tu\t中文.sv\t3\tb\ts\tuncovered\t0\t-\n' "$H" > $T/o.tsv
+printf '%s\nk1\tline\tu\t中文.sv\t3\tb\ts\tcovered\t1\t-\n'   "$H" > $T/n.tsv
+env -i PATH=/usr/bin:/bin HOME=$T bash $Q delta $T/o.tsv $T/n.tsv | grep -q $'k1\tnewly_covered\tline\tu\t中文.sv' && pass || fail "delta without Verdi, non-ASCII"
+expect_exit "delta not an items file" 1 $Q delta $T/o.tsv $FIX/covfix.sv
+$Q items $V --tests t_a --holes > $T/ha.tsv; $Q items $V --holes > $T/hab.tsv
+$Q delta $T/ha.tsv $T/hab.tsv 2>&1 >/dev/null | grep -q 'holes' && pass || fail "delta warns about --holes tables"
+rm -rf $T
+
+# ---- Task 8: exclude (flow-owned exclusion file)
+T=$(mktemp -d)
+HI=$($Q items $V | row '$2=="group" && $6=="cp_a" && $7=="hi" {print $1}')
+L1=$(lines_of ONLY_B line | head -1)
+OB=$($Q items $V --tests t_a --metric line --scope covfix.u_dut | row "\$5==$L1 && \$8==\"uncovered\" {print \$1}")
+CV=$($Q items $V --tests t_a --metric line | row '$8=="covered" {print $1}' | head -1)
+[ "$(printf '%s\n' "$HI" | grep -c .)" -eq 1 ] && [ "$(printf '%s\n' "$OB" | grep -c .)" -eq 1 ] && pass || fail "single ids (HI=$HI OB=$OB)"
+printf 'id\treason\n%s\tbin unreachable by spec 1.2\n' "$HI" > $T/r1.tsv
+printf 'id\treason\n%s\tclaimed unreachable in t_a\n' "$OB" > $T/r2.tsv
+expect_row "exclude first"  $'excluded\t1' $Q exclude $V --tests t_a --ids $T/r1.tsv --out $T/flow.el
+expect_row "exclude append" $'excluded\t1' $Q exclude $V --tests t_a --ids $T/r2.tsv --out $T/flow.el --el $T/flow.el
+grep -q 'spec 1.2' $T/flow.el.reasons.tsv && grep -q 'claimed unreachable' $T/flow.el.reasons.tsv && pass || fail "reasons merged"
+head -1 $T/flow.el.reasons.tsv | grep -qx $'id\tkey\treason' && pass || fail "reasons header"
+$Q items $V --el $T/flow.el | row "\$1==\"$HI\" {print \$8}" | grep -qx excluded && pass || fail "hi excluded"
+$Q items $V --el $T/flow.el | row "\$1==\"$OB\" {print \$8, (\$9>0)}" | grep -qx 'excluded 1' && pass || fail "excluded but hit by t_b keeps count"
+printf 'id\treason\n%s\tagain, without --el\n' "$OB" > $T/r3.tsv
+expect_row "exclude again without --el" $'excluded\t0' $Q exclude $V --tests t_a --ids $T/r3.tsv --out $T/flow.el
+$Q items $V --el $T/flow.el | row "\$1==\"$HI\" {print \$8}" | grep -qx excluded && pass || fail "earlier exclusion kept without --el"
+$Q items $V --holes > $T/holes.tsv
+expect_exit "items table is not a reasons file" 1 $Q exclude $V --ids $T/holes.tsv --out $T/h.el
+expect_exit "reasons file needs its header" 1 $Q exclude $V --tests t_a --ids <(printf '%s\tno header\n' "$HI") --out $T/h.el
+printf 'id\treason\n%s\tnot reachable in any test\n' "$HI" > $T/rm.tsv
+expect_row "exclude over all tests" $'excluded\t1' $Q exclude $V --ids $T/rm.tsv --out $T/m.el
+$Q items $V --el $T/m.el | row "\$1==\"$HI\" {print \$8}" | grep -qx excluded && pass || fail "merged-tests exclusion applies"
+expect_exit "refuse covered" 1 $Q exclude $V --tests t_a --ids <(printf 'id\treason\n%s\tx\n' "$CV") --out $T/c.el
+echo '// project exclusions' > $T/proj.el
+expect_exit "refuse foreign out" 1 $Q exclude $V --tests t_a --ids $T/r1.tsv --out $T/proj.el
+grep -qx '// project exclusions' $T/proj.el && pass || fail "foreign el untouched"
+expect_exit "refuse foreign --el" 1 $Q exclude $V --tests t_a --ids $T/r1.tsv --out $T/n.el --el $T/proj.el
+expect_exit "bad id" 2 $Q exclude $V --ids <(printf 'id\treason\ndeadbeef00\tx\n') --out $T/x.el
+[ ! -e $T/x.el ] && [ ! -e $T/n.el ] && [ ! -e $T/c.el ] && [ ! -e $T/h.el ] && pass || fail "refusals write nothing"
+expect_exit "empty reason" 1 $Q exclude $V --tests t_a --ids <(printf 'id\treason\n%s\t\n' "$HI") --out $T/y.el
+cp -r --no-preserve=mode $V $T/v.vdb
+urg -dir $T/v.vdb -elfile $T/flow.el -format text -report $T/r -log $T/urg.log >/dev/null 2>&1 && pass || fail "urg accepts flow.el"
+urg -dir $T/v.vdb -elfile $T/m.el -format text -report $T/r2 -log $T/urg2.log >/dev/null 2>&1 && pass || fail "urg accepts the merged-tests el"
+rm -rf $T
+
+# ---- fsdbq's background server runs covq too: one license; daemon and direct agree
+for c in "tests $V" "summary $V --tests t_a" "items $V --holes --metric line,branch" "asserts $V" "grade $V" \
+         "hits $V --tests t_b" "tests /nonexistent.vdb" "items $V --metric bogus" "summary $V --tests nosuch"; do
+  a=$($Q $c 2>&1; echo "rc=$?"); b=$(FSDBQ_DAEMON=0 $Q $c 2>&1; echo "rc=$?")
+  [ "$a" = "$b" ] && pass || { fail "daemon/direct differ: $c"; diff <(echo "$a") <(echo "$b") | head -5; }
+done
+FQ=$D/fsdbq; [ -x "$FQ" ] || FQ=$D/../fsdb-tool/fsdbq
+$FQ daemon status | grep -q '^pid' && pass || fail "covq calls run in fsdbq's server"
+s=$(date +%s%N); $Q tests $V >/dev/null; ms=$(( ($(date +%s%N) - s) / 1000000 ))
+[ $ms -lt 3000 ] && pass || fail "a served covq call reuses the license (${ms} ms)"
+
+echo "pass=$NPASS fail=$NFAIL"
+[ $NFAIL -eq 0 ] && echo "ALL PASS" || { echo "FAIL $NFAIL"; exit 1; }

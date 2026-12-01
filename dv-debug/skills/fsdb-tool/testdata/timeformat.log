@@ -1,0 +1,11 @@
+UVM_INFO @ 0.000 ns: reporter [RNTST] Running test lab_test...
+UVM_ERROR tb/lab_pkg.sv(112) @ 215.000 ns: uvm_test_top.env.scb [SCB] MISMATCH output #10 exp=e7d5 got=b280
+"tb/tb_top.sv", 28: tb_top.a_out_hold: started at 245.000ns failed at 255.000ns
+	Offending '(tb_top.vif.out_valid && $stable(tb_top.vif.out_data))'
+UVM_ERROR tb/tb_top.sv(30) @ 255.000 ns: reporter [SVA] OUT_VALID_DROP: out_valid fell
+UVM_FATAL tb/lab_pkg.sv(120) @ 1.5us: uvm_test_top [TIMEOUT] no progress
+UVM_ERROR: custom report server line the parser cannot read
+UVM_ERROR @ sometime: reporter [BAD] also unreadable
+--- UVM Report Summary ---
+UVM_ERROR :    4
+UVM_FATAL :    1

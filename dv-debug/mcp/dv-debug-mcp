@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Start the dv-debug MCP server on stdio (fsdbq, covq and fsdbrc as MCP tools).
+# Python: $DV_DEBUG_PYTHON, else python3 from PATH when it is 3.6 or newer,
+# else Verdi's bundled Python (found the way fsdbq finds it, verdi_env.sh).
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+py=${DV_DEBUG_PYTHON:-}
+if [ -z "$py" ] && command -v python3 >/dev/null 2>&1 &&
+	python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' 2>/dev/null; then
+	py=python3
+fi
+if [ -z "$py" ]; then
+	who=dv-debug-mcp
+	source "$here/../skills/fsdb-tool/verdi_env.sh" || exit 1
+fi
+exec "$py" "$here/dv_debug_mcp.py" "$@"

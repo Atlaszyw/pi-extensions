@@ -1,0 +1,51 @@
+(C) 1996 - 2023 by Synopsys, Inc.
+*Verdi* : Create FSDB file 'novas.fsdb'
+*Verdi* : Begin traversing the scope (tb_top), layer (0).
+*Verdi* : Enable +all dumping.
+*Verdi* : End of traversing.
+UVM_INFO @ 0: reporter [RNTST] Running test lab_test...
+UVM_ERROR tb/lab_pkg.sv(112) @ 215000: uvm_test_top.env.scb [SCB] MISMATCH output #10 exp=e7d5 got=b280
+UVM_ERROR tb/lab_pkg.sv(112) @ 295000: uvm_test_top.env.scb [SCB] MISMATCH output #13 exp=7fd8 got=c463
+UVM_ERROR tb/lab_pkg.sv(112) @ 345000: uvm_test_top.env.scb [SCB] MISMATCH output #15 exp=2cff got=0edd
+UVM_ERROR tb/lab_pkg.sv(112) @ 365000: uvm_test_top.env.scb [SCB] MISMATCH output #17 exp=1ce6 got=c13b
+UVM_ERROR tb/lab_pkg.sv(112) @ 375000: uvm_test_top.env.scb [SCB] MISMATCH output #18 exp=b972 got=df14
+UVM_ERROR tb/lab_pkg.sv(112) @ 435000: uvm_test_top.env.scb [SCB] MISMATCH output #22 exp=cf20 got=9a75
+UVM_ERROR tb/lab_pkg.sv(112) @ 625000: uvm_test_top.env.scb [SCB] MISMATCH output #30 exp=bcee got=4311
+UVM_ERROR tb/lab_pkg.sv(112) @ 635000: uvm_test_top.env.scb [SCB] MISMATCH output #31 exp=7840 got=96ae
+UVM_ERROR tb/lab_pkg.sv(112) @ 735000: uvm_test_top.env.scb [SCB] MISMATCH output #35 exp=ffca got=2217
+UVM_ERROR tb/lab_pkg.sv(112) @ 775000: uvm_test_top.env.scb [SCB] MISMATCH output #37 exp=5c86 got=e73d
+UVM_ERROR tb/lab_pkg.sv(112) @ 785000: uvm_test_top.env.scb [SCB] MISMATCH output #38 exp=62a0 got=8c45
+UVM_ERROR tb/lab_pkg.sv(112) @ 825000: uvm_test_top.env.scb [SCB] MISMATCH output #39 exp=784f got=7844
+UVM_ERROR tb/lab_pkg.sv(112) @ 835000: uvm_test_top.env.scb [SCB] MISMATCH output #40 exp=a28e got=a285
+UVM_ERROR tb/lab_pkg.sv(112) @ 845000: uvm_test_top.env.scb [SCB] MISMATCH output #41 exp=634b got=6340
+UVM_ERROR tb/lab_pkg.sv(112) @ 855000: uvm_test_top.env.scb [SCB] MISMATCH output #42 exp=0988 got=0983
+UVM_ERROR tb/lab_pkg.sv(112) @ 865000: uvm_test_top.env.scb [SCB] MISMATCH output #43 exp=6735 got=cd94
+UVM_ERROR tb/lab_pkg.sv(112) @ 915000: uvm_test_top.env.scb [SCB] MISMATCH output #44 exp=21d8 got=21d3
+UVM_ERROR tb/lab_pkg.sv(112) @ 925000: uvm_test_top.env.scb [SCB] MISMATCH output #45 exp=9f75 got=9f7e
+UVM_ERROR tb/lab_pkg.sv(112) @ 935000: uvm_test_top.env.scb [SCB] MISMATCH output #46 exp=db94 got=ace8
+UVM_ERROR tb/lab_pkg.sv(112) @ 955000: uvm_test_top.env.scb [SCB] MISMATCH output #47 exp=f276 got=1c93
+UVM_ERROR tb/lab_pkg.sv(112) @ 965000: uvm_test_top.env.scb [SCB] MISMATCH output #48 exp=c9b6 got=8df9
+UVM_ERROR tb/lab_pkg.sv(112) @ 975000: uvm_test_top.env.scb [SCB] MISMATCH output #49 exp=734c got=7347
+UVM_ERROR tb/lab_pkg.sv(112) @ 995000: uvm_test_top.env.scb [SCB] MISMATCH output #50 exp=2c3d got=0e14
+UVM_ERROR tb/lab_pkg.sv(112) @ 1015000: uvm_test_top.env.scb [SCB] MISMATCH output #51 exp=57df got=a82b
+UVM_ERROR tb/lab_pkg.sv(112) @ 1045000: uvm_test_top.env.scb [SCB] MISMATCH output #52 exp=c60d got=c606
+--- UVM Report Summary ---
+
+** Report counts by severity
+UVM_INFO :    4
+UVM_WARNING :    0
+UVM_ERROR :  138
+UVM_FATAL :    0
+** Report counts by id
+[RNTST]     1
+[SCB]   138
+[TEST_DONE]     1
+[UVM/RELNOTES]     1
+[UVM/REPORT/CATCHER]     1
+
+$finish called from file "/home/soft/synopsys/vcs/vcs/S-2021.09-SP1-1/etc/uvm-1.2/base/uvm_root.svh", line 527.
+$finish at simulation time              3825000
+           V C S   S i m u l a t i o n   R e p o r t 
+Time: 3825000 ps
+CPU Time:      0.420 seconds;       Data structure size:   0.6Mb
+Thu Oct  8 00:09:41 2026

@@ -1,0 +1,89 @@
+Magic 271485
+Revision Verdi_S-2021.09-SP2-9
+
+; Window Layout <x> <y> <width> <height> <signalwidth> <valuewidth>
+viewPort 0 29 1920 761 496 34
+
+; File list:
+; openDirFile [-d delimiter] [-s time_offset] [-rf auto_bus_rule_file] path_name file_name
+openDirFile -d / "" "/home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb"
+
+; file time scale:
+; fileTimeScale ### s|ms|us|ns|ps
+
+; signal spacing:
+signalSpacing 5
+
+; windowTimeUnit is used for zoom, cursor & marker
+; waveform viewport range
+zoom 0.000000 140000.000000
+cursor 0.000000
+marker 0.000000
+
+; user define markers
+; userMarker time_pos marker_name color linestyle
+userMarker 55000 divergence ID_RED5 long_dashed
+
+; visible top row signal index
+top 0
+; marker line index
+markerPos 1
+
+; event list
+; addEvent event_name event_expression
+; curEvent event_name
+
+
+
+COMPLEX_EVENT_BEGIN
+
+
+COMPLEX_EVENT_END
+
+
+
+; toolbar current search type
+; curSTATUS search_type
+curSTATUS ByChange
+
+
+addGroup "BUG STORY"
+activeDirFile "" "/home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb"
+CMT_NODE_BEGIN
+-legendcmt  "story"  -color ID_ORANGE5 -h 56
+CMT_BOX  -txt  "point note"  -t ATTACHED  -l 57800 -r 80200 -dy 41 -h 36 -a 55000 -ady 28 -lock on
+CMT_BOX  -txt  "[3]"  -t PERIOD  -l 50000 -r 51000 -dy 41 -h 36 -lock on
+CMT_NODE_END
+CMT_NODE_BEGIN
+-legendcmt  "story"  -color ID_ORANGE5 -h 80
+CMT_BOX  -txt  "wide range note spanning six cycles"  -t SQUARE  -l 30000 -r 90000 -dy 65 -h 60 -lock on
+CMT_NODE_END
+CMT_NODE_BEGIN
+-legendcmt  "story"  -color ID_ORANGE5 -h 80
+CMT_BOX  -txt  "[3] one tick wide range note text"  -t ATTACHED  -l 53300 -r 117700 -dy 65 -h 60 -a 50500 -ady 40 -lock on
+CMT_NODE_END
+CMT_NODE_BEGIN
+-legendcmt  "story"  -color ID_ORANGE5 -h 56
+CMT_BOX  -txt  "second note same time"  -t ATTACHED  -l 57800 -r 103300 -dy 41 -h 36 -a 55000 -ady 28 -lock on
+CMT_NODE_END
+addGroup "CLK_RST"
+addSignal -h 25 /fixture/clk
+addSignal -h 25 /fixture/rst_n
+addGroup "STAGE 2 fixture"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/p0[7:0]
+addGroup "STAGE 1 fixture"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+addGroup "STAGE 0 fixture"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p3[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
+addGroup ">> DIVERGENCE stage 1"
+addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
+addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+addGroup "ROOT CAUSE fixture.sv:71"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+
+; getSignalForm Scope Hierarchy Status
+; active file of getSignalForm

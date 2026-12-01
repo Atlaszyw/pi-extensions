@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Tests for the dv-debug MCP server. No Verdi needed: fake fsdbq/covq/fsdbrc
+print the words they were given. Python 3.6+.
+
+    python3 dv-debug/mcp/test_dv_debug_mcp.py
+"""
+import importlib.util
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = os.path.join(HERE, "dv_debug_mcp.py")
+SKILLS = os.path.join(os.path.dirname(HERE), "skills")
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mcp = load("dv_debug_mcp", SERVER)
+
+FAKE = r'''#!/usr/bin/env python3
+import json, os, signal, sys, time
+args = sys.argv[1:]
+if "slow" in args:
+    def term(s, f):
+        open(os.environ["FAKE_MARK"], "w").write("TERM")
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, term)
+    open(os.environ["FAKE_MARK"] + ".started", "w").write("x")
+    time.sleep(30)
+if "sleep1" in args:
+    time.sleep(1)
+if "fail2" in args:
+    sys.stderr.write("%s value: error: no signal fail2\n  try: %s sigs F tb --grep fail\n" % (sys.argv[0], sys.argv[0]))
+    sys.exit(2)
+if "empty" in args:
+    sys.exit(0)
+print(json.dumps({"argv": args, "cwd": os.getcwd(), "prog": os.path.basename(sys.argv[0])}))
+'''
+
+
+class Client(object):
+    def __init__(self, env):
+        self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env)
+        self.q = queue.Queue()
+        self.next_id = 100
+        t = threading.Thread(target=self._read)
+        t.daemon = True
+        t.start()
+
+    def _read(self):
+        for line in iter(self.p.stdout.readline, b""):
+            self.q.put(json.loads(line.decode("utf-8")))
+        self.q.put(None)
+
+    def send(self, msg):
+        self.p.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+        self.p.stdin.flush()
+
+    def recv(self, timeout=10):
+        return self.q.get(timeout=timeout)
+
+    def request(self, method, params=None, timeout=10):
+        self.next_id += 1
+        rid = self.next_id
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+        end = time.time() + timeout
+        while True:
+            m = self.recv(max(0.1, end - time.time()))
+            if m is not None and m.get("id") == rid:
+                return m
+
+    def call(self, name, args, **kw):
+        return self.request("tools/call", {"name": name, "arguments": args}, **kw)["result"]
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        self.p.wait(10)
+        for f in (self.p.stdout, self.p.stderr):
+            f.close()
+
+
+def text(result):
+    return result["content"][0]["text"]
+
+
+def words(result):
+    """The fake tool's argv from a result (its first JSON line)."""
+    for line in text(result).splitlines():
+        if line.startswith("{"):
+            return json.loads(line)
+    raise AssertionError(text(result))
+
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dvmcp.")
+        tools = os.path.join(self.tmp, "tools")
+        os.mkdir(tools)
+        for name in ("fsdbq", "covq", "fsdbrc"):
+            path = os.path.join(tools, name)
+            with open(path, "w") as f:
+                f.write(FAKE.replace("/usr/bin/env python3", sys.executable, 1))
+            os.chmod(path, 0o755)
+        self.work = os.path.join(self.tmp, "case")
+        os.mkdir(self.work)
+        self.mark = os.path.join(self.tmp, "mark")
+        env = dict(os.environ, DV_DEBUG_TOOL_DIR=tools, DV_DEBUG_OUT=os.path.join(self.tmp, "out"),
+                   DV_DEBUG_PROGRESS="0.2", FAKE_MARK=self.mark)
+        self.c = Client(env)
+        init = self.c.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                             "clientInfo": {"name": "test", "version": "0"}})
+        self.init = init["result"]
+        self.c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def tearDown(self):
+        self.c.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_initialize(self):
+        self.assertEqual(self.init["protocolVersion"], "2025-06-18")
+        self.assertEqual(self.init["serverInfo"]["name"], "dv-debug")
+        self.assertIn("tools", self.init["capabilities"])
+        self.assertTrue(self.init["instructions"].startswith("FSDB waveform queries"))
+        other = self.c.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}})
+        self.assertEqual(other["result"]["protocolVersion"], mcp.PROTOCOLS[0])
+
+    def test_tools_list(self):
+        tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
+        self.assertEqual(len(tools), 28)
+        v = tools["fsdb_value"]["inputSchema"]
+        self.assertEqual(v["required"], ["fsdb", "signals"])
+        self.assertNotIn("begin", v["properties"])  # value uses no window
+        self.assertIn("cwd", v["properties"])
+        self.assertFalse(v["additionalProperties"])
+        note = tools["fsdb_rc"]["inputSchema"]["properties"]["note"]["items"]
+        self.assertEqual(note["required"], ["where", "text"])
+        self.assertEqual(tools["fsdb_changes"]["inputSchema"]["properties"]["rel"]["enum"], ["cyc", "time", "none"])
+        self.assertTrue(tools["cov_items"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["cov_exclude"]["annotations"]["readOnlyHint"])
+        self.assertNotIn("fsdb_rc_removed", tools)
+        for t in tools.values():
+            self.assertTrue(t["description"], t["name"])
+
+    def test_argv_and_cwd(self):
+        r = self.c.call("fsdb_changes", {"fsdb": "a.fsdb", "signals": ["tb.x", "tb.y"], "at": "@2095000ps",
+                                         "begin": "-20cyc", "end": "+2cyc", "clk": "tb.clk", "max": "5",
+                                         "cwd": self.work})
+        self.assertFalse(r["isError"], text(r))
+        w = words(r)
+        self.assertEqual(w["argv"], ["changes", "a.fsdb", "tb.x", "tb.y", "--max=5", "--clk=tb.clk",
+                                     "--at=@2095000ps", "-b=-20cyc", "-e=+2cyc"])
+        self.assertEqual(os.path.realpath(w["cwd"]), os.path.realpath(self.work))
+        self.assertEqual(w["prog"], "fsdbq")
+        r = self.c.call("cov_items", {"vdb": "simv.vdb", "holes": True, "scope": ["tb.a", "tb.b"], "tests": "t1,t2"})
+        self.assertEqual(words(r)["argv"], ["items", "simv.vdb", "--tests=t1,t2", "--scope=tb.a", "--scope=tb.b",
+                                            "--holes"])
+        self.assertTrue(text(r).splitlines()[-1].endswith("-items.tsv"), text(r))  # for cov_delta
+        r = self.c.call("cov_summary", {"vdb": "simv.vdb"})
+        self.assertNotIn("# saved", text(r))
+        r = self.c.call("fsdb_timeline", {"fsdb": "F", "signal": "tb.q", "follow": "tb.a", "stop": ["tb.b", "tb.c"]})
+        self.assertEqual(words(r)["argv"], ["timeline", "F", "tb.q", "--follow=tb.a", "--stop=tb.b", "--stop=tb.c"])
+        r = self.c.call("fsdb_daemon", {"action": "stop"})
+        self.assertEqual(words(r)["argv"], ["daemon", "stop"])
+
+    def test_saved_outputs_feed_fsdb_rc(self):
+        def call(name, args, cwd=None):
+            a = dict(args, cwd=cwd or self.work)
+            r = self.c.call(name, a)
+            self.assertFalse(r["isError"], text(r))
+            return r
+        tl = call("fsdb_timeline", {"fsdb": "F", "signal": "tb.q", "at": "100ns"})
+        ev1 = call("fsdb_value", {"fsdb": "F", "signals": ["tb.a"], "at": "90ns"})
+        ev2 = call("fsdb_sample", {"fsdb": "F", "signals": ["tb.b"], "clk": "tb.clk"})
+        er = call("fsdb_errors", {"log": "run.log"})
+        call("fsdb_drivers", {"fsdb": "F", "signals": ["tb.a"]})  # not an fsdbrc input
+        call("fsdb_value", {"fsdb": "F", "signals": ["tb.z"], "at": "1ns"}, cwd=self.tmp)  # another case
+        saved = {}
+        for name, r in (("tl", tl), ("ev1", ev1), ("ev2", ev2), ("er", er)):
+            last = text(r).splitlines()[-1]
+            self.assertTrue(last.startswith("# saved: "), text(r))
+            saved[name] = last[len("# saved: "):]
+            with open(saved[name]) as f:
+                self.assertEqual(json.loads(f.read())["argv"], words(r)["argv"])
+        rc = self.c.call("fsdb_rc", {"group": ["EVIDENCE=tb.a"], "note": [{"where": "55ns", "text": "story"}],
+                                     "cwd": self.work})
+        self.assertFalse(rc["isError"], text(rc))
+        self.assertTrue(text(rc).startswith("# inputs (saved): timeline "), text(rc))
+        out = os.path.join(self.tmp, "out", "signal.rc")
+        self.assertEqual(words(rc)["argv"], [
+            "--timeline=" + saved["tl"], "--errors=" + saved["er"], "--seen=" + saved["ev1"],
+            "--seen=" + saved["ev2"], "--group=EVIDENCE=tb.a", "--note", "55ns", "story", "-o=" + out])
+        given = self.c.call("fsdb_rc", {"timeline": ["mine.tsv"], "out": "x.rc", "cwd": self.work})
+        self.assertEqual(words(given)["argv"], ["--timeline=mine.tsv", "--errors=" + saved["er"],
+                                                "--seen=" + saved["ev1"], "--seen=" + saved["ev2"], "-o=x.rc"])
+
+    def test_tool_failure(self):
+        r = self.c.call("fsdb_value", {"fsdb": "F", "signals": ["fail2"], "at": "1ns"})
+        self.assertTrue(r["isError"])
+        lines = text(r).splitlines()
+        self.assertEqual(lines[0], "exit 2 (a name is not in the FSDB)")
+        self.assertEqual(lines[1], "fsdbq value: error: no signal fail2")  # program path -> its name
+        self.assertEqual(lines[2], "  try: fsdbq sigs F tb --grep fail")
+        self.assertNotIn("# saved", text(r))
+        r = self.c.call("fsdb_value", {"fsdb": "F", "signals": ["empty"]})
+        self.assertEqual(text(r), "(no output)")
+
+    def test_argument_errors(self):
+        for args, want in (
+            ({"fsdb": "F", "signals": ["a"], "nosuch": 1}, "unknown parameter nosuch"),
+            ({"fsdb": "F"}, "missing signals"),
+            ({"fsdb": "F", "signals": ["a"], "max": "abc"}, "max: an integer"),
+            ({"fsdb": "F", "signals": ["a"], "bin": "yes"}, "bin: true or false"),
+            ({"fsdb": "F", "signals": ["a"], "cwd": "/no/such/dir"}, "cwd: no such directory"),
+        ):
+            r = self.c.call("fsdb_value", args)
+            self.assertTrue(r["isError"], args)
+            self.assertIn(want, text(r))
+        r = self.c.call("fsdb_changes", {"fsdb": "F", "signals": "tb.a", "rel": "bad"})
+        self.assertIn("rel: one of cyc, time, none", text(r))
+        r = self.c.call("fsdb_changes", {"fsdb": "F", "signals": "tb.a", "max": 3.0})  # one string -> a list
+        self.assertEqual(words(r)["argv"], ["changes", "F", "tb.a", "--max=3"])
+
+    def test_protocol_errors(self):
+        self.assertEqual(self.c.request("tools/call", {"name": "nosuch", "arguments": {}})["error"]["code"], -32602)
+        self.assertEqual(self.c.request("resources/list")["error"]["code"], -32601)
+        self.assertEqual(self.c.request("ping")["result"], {})
+        self.c.p.stdin.write(b"{not json\n")
+        self.c.p.stdin.flush()
+        self.assertEqual(self.c.recv()["error"]["code"], -32700)
+        self.assertEqual(self.c.request("ping")["result"], {})
+
+    def test_progress(self):
+        self.c.send({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {
+            "name": "fsdb_value", "arguments": {"fsdb": "F", "signals": ["sleep1"]}, "_meta": {"progressToken": "tok"}}})
+        seen = []
+        while True:
+            m = self.c.recv()
+            if m.get("id") == 7:
+                break
+            seen.append(m)
+        self.assertGreaterEqual(len(seen), 2)
+        for n in seen:
+            self.assertEqual(n["method"], "notifications/progress")
+            self.assertEqual(n["params"]["progressToken"], "tok")
+        self.assertEqual([n["params"]["progress"] for n in seen], list(range(1, len(seen) + 1)))
+        self.assertFalse(m["result"]["isError"])
+
+    def wait_for(self, path, timeout=10):
+        end = time.time() + timeout
+        while not os.path.exists(path):
+            self.assertLess(time.time(), end, "timed out waiting for " + path)
+            time.sleep(0.05)
+
+    def test_cancel(self):
+        self.c.send({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {
+            "name": "fsdb_value", "arguments": {"fsdb": "F", "signals": ["slow"]}}})
+        self.wait_for(self.mark + ".started")
+        self.c.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 9, "reason": "t"}})
+        self.wait_for(self.mark)  # the tool got SIGTERM
+        self.assertEqual(self.c.request("ping")["result"], {})
+        time.sleep(0.5)
+        self.assertTrue(self.c.q.empty(), "a cancelled request gets no response")
+
+    def test_eof_stops_running_tools(self):
+        self.c.send({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {
+            "name": "cov_summary", "arguments": {"vdb": "slow"}}})
+        self.wait_for(self.mark + ".started")
+        self.c.close()
+        self.wait_for(self.mark, timeout=5)
+        self.assertEqual(self.c.p.returncode, 0)
+
+    def test_parallel_calls(self):
+        t0 = time.time()
+        for rid in (21, 22, 23):
+            self.c.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {
+                "name": "fsdb_info", "arguments": {"fsdb": "sleep1"}}})
+        got = set()
+        while len(got) < 3:
+            m = self.c.recv()
+            got.add(m.get("id"))
+        self.assertEqual(got, {21, 22, 23})
+        self.assertLess(time.time() - t0, 2.5)
+
+
+class RealParserTest(unittest.TestCase):
+    """Every parameter of every tool becomes words the real command line accepts."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tools = mcp.build_tools()
+        cls.core = load("fsdbq_core_t", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
+        cls.covq = load("covq_t", os.path.join(SKILLS, "vcs-coverage-tool", "covq.py"))
+        cls.fsdbrc = load("fsdbrc_t", os.path.join(SKILLS, "fsdb-rc", "fsdbrc.py"))
+
+    SAMPLE = {"at": "100ns", "begin": "-2cyc", "end": "+3cyc", "when": "tb.v && tb.r", "eq": "16'h97d1",
+              "fsdb": "novas.fsdb", "log": "run.log", "vdb": "simv.vdb", "tests": "t1,t2", "metric": "line,branch"}
+
+    def sample(self, p):
+        s = p.schema
+        if "enum" in s:
+            return s["enum"][0]
+        if s["type"] == "boolean":
+            return True
+        if s["type"] == "integer":
+            return 3
+        if s["type"] == "array":
+            if s["items"]["type"] == "object":
+                return [dict((k, "55ns" if k == "where" else "a note") for k in s["items"]["required"])]
+            return ["tb_top.dut.a", "tb_top.dut.b"] if p.kind == "pos+" else [self.SAMPLE.get(p.name, "tb_top.dut.a")]
+        return self.SAMPLE.get(p.name, "tb_top.dut.a")
+
+    def parse(self, tool, argv):
+        if tool.family == "fsdbq":
+            return self.core.parse_argv(argv)
+        if tool.family == "covq":
+            return self.covq.build_parser().parse_args(argv)
+        return self.fsdbrc.build_parser().parse_args(argv)
+
+    def test_every_parameter(self):
+        n = 0
+        for tool in self.tools.values():
+            if tool.name == "fsdb_daemon":  # handled by fsdbq_client before parsing
+                continue
+            required = dict((p.name, self.sample(p)) for p in tool.params if p.required)
+            for p in [None] + [q for q in tool.params if not q.required]:
+                args = dict(required)
+                if p is not None:
+                    args[p.name] = self.sample(p)
+                argv = mcp.to_argv(tool, args)
+                try:
+                    a = self.parse(tool, argv)
+                except BaseException as ex:  # noqa: BLE001 -- QError, RcError, SystemExit
+                    self.fail("%s %s: %s %r" % (tool.name, argv, type(ex).__name__, ex))
+                if p is not None and p.kind in ("value", "pos") and p.name not in ("at",):
+                    dest = [act.dest for act in self._actions(tool) if p.opt in act.option_strings or
+                            (p.opt is None and not act.option_strings)]
+                    self.assertTrue(any(getattr(a, d, None) is not None for d in dest), (tool.name, p.name))
+                n += 1
+        self.assertGreater(n, 100)
+
+    def _actions(self, tool):
+        if tool.family == "fsdbq":
+            p = self.core.build_parser()
+        elif tool.family == "covq":
+            p = self.covq.build_parser()
+        else:
+            return self.fsdbrc.build_parser()._actions
+        return mcp.subparsers(p)[tool.words[0]][0]._actions
+
+    def test_relative_window_and_time(self):
+        a = self.core.parse_argv(mcp.to_argv(self.tools["fsdb_changes"], {
+            "fsdb": "F", "signals": ["tb.a"], "at": "@2095000ps", "begin": "-20cyc", "end": "+5cyc"}))
+        self.assertEqual((a.at, a.b, a.e), ("@2095000ps", "-20cyc", "+5cyc"))
+        self.assertEqual(a.given, ["--at", "-b", "-e"])
+
+
+if __name__ == "__main__":
+    unittest.main()

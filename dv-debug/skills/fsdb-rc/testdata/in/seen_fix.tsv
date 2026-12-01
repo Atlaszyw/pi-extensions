@@ -1,0 +1,11 @@
+# at 70000ps
+signal	value
+fixture.cnt	8'h06
+fixture.q0	8'h55
+edge	time	fixture.p0
+0	5000ps	8'h11
+1	15000ps	8'h11
+time	signal	value
+0ps	fixture.valid	0
+0ps	fixture.ready	0
+20000ps	fixture.valid	1

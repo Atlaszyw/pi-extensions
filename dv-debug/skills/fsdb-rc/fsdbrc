@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# fsdbrc: write a Verdi signal.rc from fsdbq's text output. It reads text only
+# (no FSDB, no license, no Verdi), so it runs with python3 from PATH.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export FSDBRC_PROG=$0   # try: lines start with the path the caller typed
+exec python3 "$here/fsdbrc.py" "$@"

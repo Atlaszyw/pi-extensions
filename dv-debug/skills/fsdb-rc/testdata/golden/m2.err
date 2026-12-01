@@ -1,0 +1,3 @@
+rc: 46 signals > 40, dropped 2: fixture.en2 fixture.q0
+rc: 44 mandatory signals exceed 40, kept all
+wrote /home/user/scratch/rc_golden/m2.rc

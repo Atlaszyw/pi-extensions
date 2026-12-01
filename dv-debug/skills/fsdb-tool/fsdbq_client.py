@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""fsdbq front end: send the command to the background `fsdb_tool.py --serve`
-process, starting one when none is running, or run fsdb_tool.py directly.
+"""fsdbq and covq front end: send the command to the background
+`fsdb_tool.py --serve` process, starting one when none is running, or run
+fsdb_tool.py (covq.py) directly. One server runs both tools' commands, so they
+share one NPI session and one Verdi license. The covq wrapper calls
+`fsdbq_client.py --covq <covq.py> <covq arguments>`.
 
 The server keeps one NPI session, so the license is checked out once and the
 open FSDBs and the loaded KDB are reused; it exits, returning the license,
@@ -8,6 +11,8 @@ after FSDBQ_IDLE seconds (default 600) without a command. The client passes its 
 the server (SCM_RIGHTS), so output streams exactly as from a direct run.
 
   FSDBQ_DAEMON=0   always run directly (one license checkout per call)
+  A /dev/fd/N argument (bash <(...)) is a descriptor of this process that the
+  server cannot open: such a call runs directly.
   FSDBQ_IDLE=S     idle seconds before the server exits
   FSDBQ_RUNDIR=D   socket/log directory (default ${TMPDIR:-/tmp}/fsdbq-<uid>)
   fsdbq daemon status | stop
@@ -19,6 +24,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import signal
 import socket
 import stat as stat_mod
@@ -28,12 +34,22 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "fsdb_tool.py")
+CORE = os.path.join(HERE, "fsdbq_core.py")
 START_TIMEOUT = 120       # npisys.init can wait on a slow license server
 IDLE_DEFAULT = 600        # s; the idle server still holds a Verdi license
 
 
-def direct(argv):
-    os.execv(sys.executable, [sys.executable, TOOL] + argv)
+_FD_PATH = re.compile(r"/(dev/fd|proc/(self|\d+)/fd)/\d+")
+
+
+def needs_direct(argv):
+    """True when an argument names one of this process's descriptors."""
+    return any(_FD_PATH.search(a) for a in argv)
+
+
+def direct(argv, covq=None):
+    script = covq or TOOL
+    os.execv(sys.executable, [sys.executable, script] + argv)
 
 
 def run_paths():
@@ -57,8 +73,13 @@ def run_paths():
 
 
 def stamp():
-    st = os.stat(TOOL)
-    return "%d:%d" % (st.st_mtime_ns, st.st_size)
+    """Version of the server code: fsdb_tool.py and fsdbq_core.py, so a
+    change to either restarts an older server."""
+    parts = []
+    for path in (TOOL, CORE):
+        st = os.stat(path)
+        parts.append("%d:%d" % (st.st_mtime_ns, st.st_size))
+    return ",".join(parts)
 
 
 def connect(sock):
@@ -138,13 +159,16 @@ def wait_gone(sock, timeout=10):
         time.sleep(0.05)
 
 
-def via_server(argv):
+def via_server(argv, covq=None):
     """Exit code of argv run by the server, or None to run it directly."""
     paths = run_paths()
     sock = paths[0]
+    name = "covq" if covq else "fsdbq"
     req = {"op": "run", "argv": argv, "stamp": stamp(),  # once: start() must agree
            "cwd": os.environ.get("FSDBQ_CWD") or os.getcwd(),
-           "env": dict((k, v) for k, v in os.environ.items() if k.startswith("FSDBQ_"))}
+           "env": dict((k, v) for k, v in os.environ.items() if k.startswith(("FSDBQ_", "COVQ_")))}
+    if covq:
+        req.update(tool="covq", covq=covq)
     for _ in range(5):
         conn = connect(sock)
         if conn is None:
@@ -164,7 +188,7 @@ def via_server(argv):
                 wait_gone(sock)
                 continue
             # TERM/INT/HUP: hang up our side; the server cancels the command,
-            # cleans up (Xvfb/Verdi of rc --check) and still sends its rc
+            # cleans up and still sends its rc
             got = []
 
             def hang_up(signum, frame):
@@ -182,9 +206,9 @@ def via_server(argv):
             if got:
                 return 128 + got[0]
             if rep is None:
-                sys.stderr.write("fsdbq: the background server exited during this command "
-                                 "(log: %s); run it again, or set FSDBQ_DAEMON=0\n" % paths[2])
-                return 1
+                sys.stderr.write("%s: error: the background server exited during this command "
+                                 "(log: %s); run it again, or set FSDBQ_DAEMON=0\n" % (name, paths[2]))
+                return 4
             return rep["rc"]
         finally:
             conn.close()
@@ -205,7 +229,7 @@ def daemon_cmd(args):
     sock = run_paths()[0]
     op = args[0] if args else "status"
     if op not in ("status", "stop"):
-        sys.stderr.write("usage: fsdbq daemon status|stop\n")
+        sys.stderr.write("fsdbq daemon: error: unknown action %s\nusage: fsdbq daemon status|stop\n" % op)
         return 1
     conn = connect(sock)
     if conn is None:
@@ -245,17 +269,21 @@ def daemon_cmd(args):
 
 
 def main(argv):
-    if argv[:1] == ["daemon"]:
+    covq = None
+    if argv[:1] == ["--covq"] and len(argv) > 1:  # from the covq wrapper: covq.py, then its arguments
+        covq, argv = os.path.abspath(argv[1]), argv[2:]
+    elif argv[:1] == ["daemon"]:
         return daemon_cmd(argv[1:])
-    if not argv or argv[0] in ("-h", "--help") or os.environ.get("FSDBQ_DAEMON") == "0":
-        direct(argv)
+    if not argv or argv[0] in ("-h", "--help") or os.environ.get("FSDBQ_DAEMON") == "0" or needs_direct(argv):
+        direct(argv, covq)
     try:
-        rc = via_server(argv)
+        rc = via_server(argv, covq)
     except OSError as ex:
-        sys.stderr.write("fsdbq: background server unavailable (%s); running directly\n" % ex)
+        sys.stderr.write("%s: background server unavailable (%s); running directly\n"
+                         % ("covq" if covq else "fsdbq", ex))
         rc = None
     if rc is None:
-        direct(argv)
+        direct(argv, covq)
     return rc
 
 

@@ -1,0 +1,3 @@
+"tb/tb_top.sv", 28: tb_top.a_x: started at 245000ps failed at 255000ps
+	Offending '(tb_top.dut.out_valid && tb_top.vif.out_ready)'
+UVM_ERROR tb/tb_top.sv(30) @ 255000: reporter [SVA] X_MSG: boom

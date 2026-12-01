@@ -10,49 +10,84 @@ no `fsdb2vcd`, no VCD parser.
 
 ## Call it
 
-One heredoc per step — one ssh call, several answers:
+Each subcommand is a dv-debug MCP tool: `fsdbq <cmd>` is `fsdb_<cmd>` (`last-activity` is
+`fsdb_last_activity`). Its parameters are the command's words: `fsdb`, the names (`signals` list,
+or `signal` / `scope`), `at` for `@T`, `begin`/`end` for `-b`/`-e`, every other `--opt` as `opt`
+(`clk`, `max`, `bin`, `kdb`, `rel`, `when`, `eq`, …), and `cwd`, the directory relative paths
+resolve against. Here `tool k=v` is a call and `[a, b]` a list; independent calls go out together:
 
-```bash
-cat <<'EOS' | ssh THU 'bash -s' 2>&1 | grep -vE "WARNING|store now|need to be upgraded"
-cd <dir>; Q=~/Tools/fsdb_tool/fsdbq; F=novas.fsdb
-$Q value $F tb_top.dut.a tb_top.dut.b @1233999
-$Q drivers $F tb_top.dut.a
-sed -n '40,70p' rtl/x.sv
-EOS
+```
+fsdb_value cwd=<dir> fsdb=novas.fsdb signals=[tb_top.dut.a, tb_top.dut.b] at=1233999ps
+fsdb_drivers cwd=<dir> fsdb=novas.fsdb signals=[tb_top.dut.a]
 ```
 
-This template is complete: `fsdbq` loads its own Verdi environment (`VERDI_HOME`/`NOVAS_HOME`),
-so no other setup is needed. Output is TSV with a header. The first call starts a background
-server that keeps the Verdi license, FSDB and KDB loaded, so later calls are fast; it exits after
-10 idle minutes (`FSDBQ_IDLE=<s>` to change), and `$Q daemon stop` releases the license at once;
-`$Q daemon status` shows how long until it exits.
-Times print once, as exact FSDB ticks (`info` shows the unit; 1ps under `-timescale=1ns/1ps`),
-the same unit as a UVM `@` stamp.
-A bare number in a time argument is ticks, so a printed time pastes back as is (`@1233999`);
-units also work: `@100ns`, `-b 2us -e 3us`.
-Values are hex; an `x` nibble contains X. Signal names are full paths: `tb_top.dut.u_core.pc_q`.
+The rest of this skill writes each call as its command: `$Q value $F tb_top.dut.a @1234ns` is
+`fsdb_value fsdb=novas.fsdb signals=[tb_top.dut.a] at=1234ns`. Without the MCP tools, run the
+commands themselves, one shell block per step opening with
+`cd <dir>; Q=<this skill's directory>/fsdbq; F=novas.fsdb`.
+
+`fsdbq` loads its own Verdi environment (`VERDI_HOME`/`NOVAS_HOME`), so no other setup is needed.
+Output is TSV with a header. The first call starts a background server that keeps the Verdi
+license, FSDB and KDB loaded, so later calls are fast (covq calls, vcs-coverage-tool, run in the
+same server and share that license); it exits after 10 idle minutes
+(`FSDBQ_IDLE=<s>` to change). `fsdb_daemon action=stop` (`$Q daemon stop`) releases the license
+at once; `action=status` shows how long until it exits.
+Every time carries its unit, `2094999ps` (the FSDB's unit; `info` shows it; 1ps under
+`-timescale=1ns/1ps`, the same unit as a UVM `@` stamp), and pastes back into an argument as is;
+other units also work: `@100ns`, `-b 2us -e 3us`.
+Every value carries width and radix: one bit `0`/`1`/`x`/`z`, wider `16'h97d1` (`--bin`: `4'b1101`);
+an `x` nibble holds X (`8'h5x`). An enum value carries its literal name, `2'h2(RUN)` (a value that is
+not a declared literal, or holds X, shows the number alone); a struct or array is listed by field,
+`{a=4'h5,s=2'h3(DONE),b=1}`, `{[0]=8'h11,[1]=8'h22}`. An empty cell is `-`; no rows prints `(none)`,
+or `(none in <b>..<e>)` for a window. Read columns by name. file:line is relative when the file is
+under your cwd. `sigs` gives a struct's total bit width. Signal names are full paths: `tb_top.dut.u_core.pc_q`.
+
+Time arguments need a unit (`@2094999ps`, `-b 2us`; only `0` may be bare). `@T` (= `--at T`) may
+stand anywhere in the command. Terms add up: `@2095000ps-1ps`, `@4165ns+30ns`; `+Ncyc`/`-Ncyc` moves
+to the Nth rising edge of `--clk` after/before (`@1925000ps+1cyc --clk tb_top.clk`). A time outside
+the dump, or a window that misses it, exits 1; a window running past it is clipped
+(`# window clipped to …`). With `@T`, a `-b`/`-e` starting with `+`/`-` is relative to it:
+`@T -b -20cyc -e +5cyc`.
+
+`find --eq` and `sample --when` numbers are Verilog literals (`16'h97d1`, `8'd23`, `'b1101`), `0x97d1`
+or one digit; `--eq` also takes bare hex with a letter (`97d1`), an enum literal (`RUN`) or a value
+exactly as printed. A bare `10` is ambiguous and exits 1. A value holding `'` goes in double
+quotes, or the shell breaks: `--eq "16'h97d1"`, `--when "tb_top.dut.cnt == 8'h05"`. `--when` takes
+full signal paths, numbers, `== != && || ! ( )` — not `and`/`or`/`not`, and an enum by its number
+(`== 2'h2`), not its name.
+
+With `@T`, output starts with `# at <T>` (`clk C` added with `--clk`) and each time column is followed
+by `rel`: the rising edges of `--clk` from T (`-9cyc`, `0cyc`, `+3cyc`; an event between two edges
+counts to the earlier edge), or without `--clk` the time difference (`-90000ps`, which pastes as
+`<T>-90000ps`). `--rel cyc|time|none` chooses. Window commands (`changes` `find` `sample` `fanin`
+`hs`) take `@T` for this column only (`# note:` says so unless `-b`/`-e` is relative);
+`last-activity` measures from the end of the dump unless `@T` is given.
 
 ## Question → subcommand
 
+Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it does not use prints
+`# note: <cmd> ignores <option>` and changes nothing. `fsdbq <cmd> -h` ends with examples.
+
 | Question | Command |
 |---|---|
-| What are the signals called? | `sigs F tb_top.dut --grep pc` |
+| What are the signals called? | `sigs F tb_top.dut --grep pc` (substring; `--re` for a regex) |
 | Value of signals at time t | `value F sigA sigB @1234ns` |
-| When did a signal change? | `changes F sig -b 1us -e 3us` |
+| When did signals change? | `changes F sigA sigB -b 1us -e 3us` (several: a `signal` column, time order) |
 | Clock-by-clock table | `sample F --clk tb_top.clk sigA sigB -b 1us -e 2us` |
 | Only cycles where a handshake fired | `sample F --clk tb_top.clk --when 'tb_top.dut.v && tb_top.dut.r' sigs...` |
-| First time sig == value / has X | `find F sig --eq 1a2b` / `find F sig --x` (`--all` for every hit) |
+| First time sig == value / has X | `find F sig --eq "16'h1a2b"` / `find F sig --x` (`--all` for every hit) |
 | Valid/ready throughput, longest stall, stuck at end? | `hs F --clk C --valid V --ready R` |
-| Which signals stopped changing first (hang) | `last-activity F tb_top.dut.u_core` |
-| Which signals are X at t, oldest first | `xscan F tb_top.dut @t` |
-| Which RTL line drives sig (file:line) | `drivers F sig` |
+| Which signals stopped changing first (hang) | `last-activity F tb_top.dut.u_core` (`--depth N`, `--recursive` for all levels) |
+| Which signals are X at t, oldest first | `xscan F tb_top.dut @T` |
+| Which RTL line drives sig (file:line) | `drivers F sig` (several: `drivers F sigA sigB`) |
 | Which RTL lines read sig | `loads F sig` |
 | Which signals drive sig, and how each changed in a window | `fanin F sig -b 1us -e 2us` |
-| Follow an X back to its source | `xtrace F sig @t` |
-| Errors in run.log, their counts, and the DUT signals they name | `errors run.log` (`--vif`/`--dut` if not `tb_top.vif`/`tb_top.dut`) |
+| Follow an X back to its source | `xtrace F sig @T` (`--depth N`, default 20) |
+| Errors in run.log, their counts, and the DUT signals they name | `errors run.log` (`--vif`/`--dut` if not `tb_top.vif`/`tb_top.dut`; `\| tee $O/err.tsv` for fsdbrc) |
 | Static register path upstream of sig (stage = register count) | `path F sig` (`--to SIG` for the count) |
-| One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @t --clk C` (`--follow X`, `--stop X`) |
-| Verdi signal.rc from timelines, checked in headless Verdi | `rc F --timeline tl.tsv --clk C -o OUT --check` (`--log`, `--group N=s1,s2`, `--marker t:label`, `--note WHERE TEXT`, `--color COLOR=s1,s2`) |
+| One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @T --clk C` (`--follow X`, `--stop X`) |
+| Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
+| Value of a class variable (UVM component member, transaction field) | `objs F`, then `value F my_sb@1.match_cnt @T` — see the fsdb-class-objects skill |
 
 `drivers`/`loads`/`fanin`/`xtrace`/`path`/`timeline` read `simv.daidir/` next to the FSDB. Array elements: `tb_top.dut.u_core.regs[16]`. Bit slices: `tb_top.dut.cnt[3:0]`.
 
@@ -63,27 +98,19 @@ level further, run `fanin` on a driver. For a register, the value written at edg
 the driver rows *before* t, not from driver rows stamped t (those feed the next edge).
 
 `timeline`: `produced` = when that stage's current value was written (its last change at or
-before the probe time); `inputs@produce` = the statement's reads just before that edge (`reg`) or
-at it (`comb`). It walks **one** chain — by default the input equal to the row's value, else the
+before the probe time); `produced_rel` = cycles from @T to that write; `inputs@produce` = the
+statement's reads just before that edge (`reg`) or at it (`comb`). It walks **one** chain — by default the input equal to the row's value, else the
 latest produced; `--follow X` switches to input X where a stage reads it, `--stop X` ends there.
+`--follow`/`--stop` names must exist (exit 2); a `--follow` no stage reads prints a `# note:`.
 Value correctness is yours to judge. Same-value writes leave no edge, so a chain may reach an
-older transaction with the same value: check seq/tag. `rc --check` prints `resolved a/b` and
-exits 5 with the unresolved names, 4 when Verdi could not run (no check: say so).
-
-`rc --note WHERE 'TEXT'` writes a comment into the waveform view. WHERE = `T` (box pointing at T)
-or `T1-T2` (box over the range), then `@SIG` (row under that signal), `@GROUP` (group-name prefix:
-row at its end) or nothing (top `BUG STORY` group). TEXT: one short ASCII sentence. `--check` adds `notes n/n`.
-
-`rc --color COLOR=s1,s2` colors signals already in the rc: timeline rows and `--group`/`--log` lists.
-Any other signal exits 2: add it to a `--group` first. Convention: `purple` =
-handshake (valid/ready, req/ack, gnt), `green` = data/payload on the chain, `yellow` = control and
-state (FSM state, counters, pointers, flags). Red marks DIVERGENCE and orange the notes: do not use them.
+older transaction with the same value: check seq/tag. `loc` = file:line of the stage's data
+statement(s); the first lines `# fsdb …` and `# at … period …` are what fsdbrc reads.
 
 ## Timing rule (read this)
 
 `sample` shows the value **just before** each rising edge — what flops and UVM monitors see.
 A UVM error stamped `@ 1234000` was sampled just before that edge, so query
-`value ... @1233999` (or `sample`), not `@1234000`, which shows the value *after* the edge.
+`value ... @1234000ps-1ps` (or `sample`), not `@1234000ps`, which shows the value *after* the edge.
 
 ## Common mistakes
 
@@ -95,4 +122,18 @@ A UVM error stamped `@ 1234000` was sampled just before that edge, so query
 | Guessing hierarchical names | `sigs F <scope> --grep <name>` first |
 | `SOURCE?` / "no driver statements" | that is a TB/interface signal — rerun on the DUT-side port |
 
-Exit codes: 2 = name not found (stderr lists close matches), 3 = no KDB.
+## Exit codes
+
+| Exit | Meaning | Do next |
+|---|---|---|
+| 0 | ok, also when nothing matched | use the output |
+| 1 | the command is written wrong | fix it as stderr says; a `try:` line is the corrected command, run it as printed |
+| 2 | a name is not in the FSDB | use a `did you mean:` name; none close: the signal was not dumped (debugging-with-waveforms `preparing-dumps.md`) |
+| 3 | KDB, or the class-object helper, is unavailable | `preparing-dumps.md` / fsdb-class-objects |
+| 4 | license, FSDB file or tool failure | retry once; still failing: report it, do not change the command |
+
+stderr starts with `fsdbq <cmd>: error:`; `try:` lines are complete corrected commands.
+Through the MCP tools a failed call's result starts with `exit N`, then that stderr; a `try:`
+line is still written as a command: call its tool with its words as parameters.
+Hints that change how to read a result come on stdout as `# note:` lines before the header;
+lines starting with `#` are comments.

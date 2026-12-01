@@ -1,0 +1,12 @@
+# fsdb /home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb scale 1ps begin 0ps end 5225000ps
+# at 2094999ps clk tb_top.clk period 10000ps
+stage	kind	signal	value	produced	produced_rel	inputs@produce	expected_cyc	actual_cyc	loc	note
+0	comb	tb_top.dut.out_data	16'h97d1	2085000ps	0cyc	tb_top.dut.u_rob.rd_slot=5'h17,tb_top.dut.u_rob.rob_data[23]=16'h97d1	0	11	rtl/soc_rob.sv:20	-
+1	reg	tb_top.dut.u_rob.rob_data[23]	16'h97d1	1975000ps	-11cyc	tb_top.dut.u_rob.w_data[0]=16'hac78,tb_top.dut.u_rob.w_data[1]=16'h56bf,tb_top.dut.u_rob.w_data[2]=16'h0fec,tb_top.dut.u_rob.w_data[3]=16'h97d1	1	1	rtl/soc_rob.sv:33	-
+1	comb	tb_top.dut.g_lane[3].u_lane.out_data	16'h97d1	1965000ps	-12cyc	tb_top.dut.g_lane[3].u_lane.d_q[3]=16'h97d1	0	0	rtl/soc_lane.sv:38	-
+2	reg	tb_top.dut.g_lane[3].u_lane.d_q[3]	16'h97d1	1965000ps	-12cyc	tb_top.dut.g_lane[3].u_lane.d_q[0]=16'h56bf,tb_top.dut.g_lane[3].u_lane.d_q[1]=16'h0fec,tb_top.dut.g_lane[3].u_lane.d_q[2]=16'h97d1,tb_top.dut.g_lane[3].u_lane.d_q[3]=16'h6793	1	1	rtl/soc_lane.sv:31	-
+3	reg	tb_top.dut.g_lane[3].u_lane.d_q[2]	16'h97d1	1955000ps	-13cyc	tb_top.dut.g_lane[3].u_lane.d_q[0]=16'h0fec,tb_top.dut.g_lane[3].u_lane.d_q[1]=16'h97d1,tb_top.dut.g_lane[3].u_lane.d_q[2]=16'h6793,tb_top.dut.g_lane[3].u_lane.d_q[3]=16'habb0	1	1	rtl/soc_lane.sv:31	-
+4	reg	tb_top.dut.g_lane[3].u_lane.d_q[1]	16'h97d1	1945000ps	-14cyc	tb_top.dut.g_lane[3].u_lane.d_q[0]=16'h97d1,tb_top.dut.g_lane[3].u_lane.d_q[1]=16'h6793,tb_top.dut.g_lane[3].u_lane.d_q[2]=16'habb0,tb_top.dut.g_lane[3].u_lane.d_q[3]=16'h267e	1	1	rtl/soc_lane.sv:31	-
+5	reg	tb_top.dut.g_lane[3].u_lane.d_q[0]	16'h97d1	1935000ps	-15cyc	tb_top.dut.g_lane[3].u_lane.d_q[0]=16'h6793,tb_top.dut.g_lane[3].u_lane.d_q[1]=16'habb0,tb_top.dut.g_lane[3].u_lane.d_q[2]=16'h267e,tb_top.dut.g_lane[3].u_lane.d_q[3]=16'h267e,tb_top.dut.g_lane[3].u_lane.in_data=16'h97d1	1	1	rtl/soc_lane.sv:27,31	-
+6	reg	tb_top.dut.u_xform.x_data	16'h97d1	1925000ps	-16cyc	tb_top.dut.u_xform.hi_sub=8'h68,tb_top.dut.u_xform.lo_sub=8'h2e,tb_top.dut.u_xform.a_tag=4'hf	1	1	rtl/soc_xform.sv:26	-
+6	src	tb_top.dut.u_xform.u_lut_hi.val	8'h68	1915000ps	-17cyc	tb_top.dut.u_xform.u_lut_hi.idx=8'h5c	-	-	rtl/soc_lut.sv:8,9,10,11,12,13,14,15,...(+248)	-

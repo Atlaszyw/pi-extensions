@@ -1,0 +1,13 @@
+# fsdb /home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb scale 1ps begin 0ps end 5225000ps
+row	time	sev	id	component	checker	fields	message
+1	2095000ps	UVM_ERROR	SCB	uvm_test_top.env.scb	tb/soc_pkg.sv:120	n=152 exp=87d1 got=97d1	MISMATCH output #152 exp=87d1 got=97d1
+2	2685000ps	UVM_ERROR	SCB	uvm_test_top.env.scb	tb/soc_pkg.sv:120	n=198 exp=28f0 got=28e0	MISMATCH output #198 exp=28f0 got=28e0
+3	3035000ps	UVM_ERROR	SCB	uvm_test_top.env.scb	tb/soc_pkg.sv:120	n=227 exp=fc69 got=fc79	MISMATCH output #227 exp=fc69 got=fc79
+4	3225000ps	UVM_ERROR	SCB	uvm_test_top.env.scb	tb/soc_pkg.sv:120	n=243 exp=8c3c got=8c2c	MISMATCH output #243 exp=8c3c got=8c2c
+5	3675000ps	UVM_ERROR	SCB	uvm_test_top.env.scb	tb/soc_pkg.sv:120	n=279 exp=a529 got=b529	MISMATCH output #279 exp=a529 got=b529
+
+id	count	first	last
+SCB	5	2095000ps	3675000ps
+
+vif_signal	fsdb_path	dut_signal	via	dut_via
+out_data	tb_top.vif.out_data	tb_top.dut.out_data	value	kdb

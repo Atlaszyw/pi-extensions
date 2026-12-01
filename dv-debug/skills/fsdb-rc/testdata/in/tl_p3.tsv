@@ -1,0 +1,7 @@
+# fsdb /home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb scale 1ps begin 0ps end 160000ps
+# at 100000ps clk fixture.clk period 10000ps
+stage	kind	signal	value	produced	produced_rel	inputs@produce	expected_cyc	actual_cyc	loc	note
+0	comb	fixture.p3	8'hdd	55000ps	-4cyc	fixture.p2=8'h22	0	0	fixture.sv:72	-
+1	reg	fixture.p2	8'h22	55000ps	-4cyc	fixture.p1=8'h22	1	3	fixture.sv:71	held 2
+2	reg	fixture.p1	8'h22	25000ps	-7cyc	fixture.p0=8'h22	1	1	fixture.sv:70	-
+2	src	fixture.p0	8'h22	21000ps	-8cyc	-	-	-	fixture.sv:68	-

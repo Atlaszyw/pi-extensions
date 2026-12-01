@@ -6,20 +6,68 @@ always invoke through the `fsdbq` wrapper, which sets VERDI_HOME/PYTHONPATH
 and a scratch cwd. `--serve SOCK` keeps one NPI session (license, open FSDBs,
 loaded KDB) for many commands sent by fsdbq_client.py.
 
-Output is TSV with a header row. Times print once, exact, as an integer in
-the FSDB's own time unit, read from the file: the largest unit holding a whole
-number of ticks (1ps or 10ps -> ps, 1ns -> ns). Every time column names it
-(time_ps, produced_ps, ...); bare numbers in time arguments are read in it.
-Values are hex by default; a nibble holding any x (or z) prints as
-x (or z). Exit codes: 0 ok, 2 signal/scope not found, 3 KDB unavailable.
+Output is TSV with a header row; lines starting with '#' are comments.
+Every time carries its unit, exact, in the FSDB's own unit (the largest
+holding a whole number of ticks: 1ps or 10ps -> ps, 1ns -> ns): 2094999ps.
+Time arguments need a unit (only 0 may be bare): @2094999ps; @T (= --at T)
+stands anywhere; terms add up (@2095000ps-1ps) and +Ncyc/-Ncyc move to the
+Nth rising edge of --clk; with @T, a -b/-e starting with +/- is relative to
+it. A time outside the dump exits 1; a window past it is clipped. Every value carries width
+and radix: one bit 0/1/x/z, wider 16'h97d1 (--bin 4'b1101); a nibble
+holding any x (or z) prints as x (or z). An empty cell is '-'; no rows
+prints '(none)' or '(none in <b>..<e>)'. Exit codes: 0 ok (also when nothing matched), 1 the command is
+written wrong (stderr says how to fix it; a try: line is the corrected
+command), 2 a name is not in the FSDB, 3 KDB unavailable or the fsdbobj
+helper (class object fields) failed to build or run -- the latter only for
+objs and object-shaped names (my_sb@1.x); any other name is then looked up
+as RTL only, after a note --, 4 license, FSDB file or tool failure. Hints
+that change how to read a result print on stdout as '# note:' lines before
+the header.
+
+SystemVerilog class object fields dumped into the FSDB (my_sb@1.match_cnt,
+$unit::my_sb@1.match_cnt, uvm_test_top.env.sb.match_cnt) resolve like
+signals; pynpi cannot read them, so they come from fsdbobj (fsdbobj.cpp,
+compiled on first use by build_fsdbobj.sh). `objs` lists the objects, or
+one object's fields at @t; `value` also follows handle fields
+(my_sb@1.last.addr). Commands that trace RTL drivers reject object fields.
 """
 
 import argparse
+import bisect
 import collections
 import difflib
+import errno
+import fcntl
+import hashlib
+import io
 import os
 import re
+import signal
+import subprocess
 import sys
+import traceback
+
+import fsdbq_core as core
+from fsdbq_core import (  # noqa: F401
+    _UNIT_FS,
+    EXIT_ENV,
+    EXIT_NO_DEP,
+    EXIT_NOT_FOUND,
+    EXIT_USAGE,
+    Clock,
+    EVal,
+    QError,
+    When,
+    emit,
+    fmt_comp,
+    fmt_fs,
+    fmt_val,
+    has_x,
+    none_in,
+    rel_loc,
+    split_braces,
+    to_int,
+)
 
 # pynpi's C layer prints banners and log paths straight to fd 1/2. Keep the
 # real descriptors for Python and point the C-level ones at /dev/null so the
@@ -36,81 +84,33 @@ sys.stderr = os.fdopen(_err_fd, "w")
 # returns statements with an empty line number.
 from pynpi import lang, npisys, waveform  # noqa: E402
 
-BIN = waveform.VctFormat_e.BinStrVal
-EXIT_NOT_FOUND = 2
-EXIT_NO_KDB = 3
+# cov, like lang, must be imported before npisys.init(): the --serve server also
+# runs covq commands in its NPI session, so fsdbq and covq share one license.
+try:
+    from pynpi import cov  # noqa: E402
+except ImportError:  # a Verdi without the coverage API: covq requests exit 3
+    cov = None
 
-_UNIT_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12, "s": 10**15}
+BIN = waveform.VctFormat_e.BinStrVal
+EXIT_NO_KDB = EXIT_NO_DEP
 
 
 # ---------------------------------------------------------------- time/value
 
 
-class Clock(object):
-    """FSDB time unit. One tick = mult x unit, where unit is the largest of
-    s..fs that holds a whole number of ticks (1ps -> ps x1, 10ps -> ps x10,
-    1ns -> ns x1). Times print and bare time arguments read in unit."""
-
-    def __init__(self, scale_unit):
-        m = re.match(r"^\s*([\d.]+)\s*([a-z]+)\s*$", scale_unit)
-        if not m or m.group(2) not in _UNIT_FS:
-            raise SystemExit("unsupported FSDB scale unit: %r" % scale_unit)
-        self.text = scale_unit.strip()
-        self.unit_fs = float(m.group(1)) * _UNIT_FS[m.group(2)]
-        fs = int(round(self.unit_fs))
-        if fs < 1 or abs(fs - self.unit_fs) > 1e-6:
-            raise SystemExit("unsupported FSDB scale unit: %r" % scale_unit)
-        self.unit = next(u for u in ("s", "ms", "us", "ns", "ps", "fs") if fs % _UNIT_FS[u] == 0)
-        self.mult = fs // _UNIT_FS[self.unit]
-
-    def show(self, t):
-        """ticks -> integer in self.unit."""
-        return t * self.mult
-
-    def col(self, name):
-        """column name carrying the unit: time -> time_ps."""
-        return "%s_%s" % (name, self.unit)
-
-    def text_at(self, t):
-        """ticks -> '2094999ps', for messages."""
-        return "%d%s" % (self.show(t), self.unit)
-
-
-def parse_time(tok, clk):
-    """'100ns' / '1.5us' / '25' (bare = clk.unit, as times print) / '@100ns' -> ticks."""
-    tok = tok.lstrip("@").strip()
-    m = re.match(r"^([\d.]+)\s*([a-z]*)$", tok)
-    if not m:
-        raise SystemExit("bad time: %r (use e.g. 100ns, 1.5us, or a bare number in the unit times print in)" % tok)
-    val, unit = float(m.group(1)), m.group(2)
-    if not unit:
-        return int(round(val / clk.mult))
-    if unit not in _UNIT_FS:
-        raise SystemExit("bad time unit in %r" % tok)
-    return int(round(val * _UNIT_FS[unit] / clk.unit_fs))
-
-
-def fmt_val(bits, radix="hex"):
-    """BinStrVal string (MSB first) -> hex, x/z kept per nibble."""
-    if radix == "bin" or not re.match(r"^[01xzXZ]+$", bits or ""):
-        return bits
-    bits = bits.lower()
-    pad = (-len(bits)) % 4
-    bits = "0" * pad + bits
+def member_names(hdl):
+    """Field-name tree of a struct/array signal: [(label, subtree or None)]
+    in member_list() order; label 'a' for a struct field, '[0]' for an
+    array element."""
+    base = hdl.full_name()
     out = []
-    for i in range(0, len(bits), 4):
-        nib = bits[i : i + 4]
-        if "x" in nib:
-            out.append("x")
-        elif "z" in nib:
-            out.append("z")
-        else:
-            out.append("%x" % int(nib, 2))
-    return "".join(out)
-
-
-def has_x(bits):
-    return bool(bits) and any(c in "xzXZ" for c in bits)
+    for m in hdl.member_list() or []:
+        fn = m.full_name()
+        label = fn[len(base):] if fn.startswith(base) else fn
+        if label.startswith("."):
+            label = label[1:]
+        out.append((label, member_names(m) if m.has_member() else None))
+    return out
 
 
 # ---------------------------------------------------------------- signals
@@ -124,10 +124,32 @@ class Sig(object):
         self.name = name  # name as the user should see it
         self.slice = sl  # (msb, lsb) or None
         self.fmt = BIN
+        self._kind = None  # read(): plain / enum / comp, set on first read
         if hdl.is_string():
             self.fmt = waveform.VctFormat_e.StringVal
         elif hdl.is_real():
             self.fmt = waveform.VctFormat_e.RealVal
+
+    def read(self, vct):
+        """The value at vct's position, sliced. For an unsliced enum signal
+        an EVal that also carries the literal name read there; for a struct
+        or array one that carries the enum names and the field names."""
+        raw = self.cut(str(vct.value(self.fmt)))
+        if self._kind is None:
+            self._kind = "plain"
+            if self.slice is None and self.fmt == BIN:
+                if self.hdl.has_member():
+                    self._kind = "comp"
+                    self._names = member_names(self.hdl)
+                    self._has_enum = bool(self.hdl.has_enum())
+                elif self.hdl.has_enum():
+                    self._kind = "enum"
+        if self._kind == "enum":
+            return EVal(raw, vct.value(waveform.VctFormat_e.EnumStrVal) or None)
+        if self._kind == "comp":
+            ev = vct.value(waveform.VctFormat_e.EnumStrVal) if self._has_enum else None
+            return EVal(raw, ev or None, self._names)
+        return raw
 
     def cut(self, raw):
         if self.slice is None or self.fmt != BIN or raw is None:
@@ -159,18 +181,12 @@ def all_sig_names(f):
 
 def die_not_found(f, name, what="signal"):
     pool = (
-        all_sig_names(f)
+        all_sig_names(f) + obj_field_names(f, name)
         if what == "signal"
         else [s.full_name() for s in iter_scopes(f, None, None)]
     )
     near = difflib.get_close_matches(name, pool, n=5, cutoff=0.5)
-    sys.stderr.write("%s not found: %s\n" % (what, name))
-    if near:
-        sys.stderr.write("did you mean:\n")
-        for n in near:
-            sys.stderr.write("  %s\n" % n)
-    sys.stderr.flush()
-    raise SystemExit(EXIT_NOT_FOUND)
+    raise QError(EXIT_NOT_FOUND, "%s not found: %s" % (what, name), near=near)
 
 
 _SEL = re.compile(r"^(.*)\[(\d+)(?::(\d+))?\]$")
@@ -188,14 +204,554 @@ def resolve_sig(f, name):
             lsb = int(m.group(3)) if m.group(3) is not None else msb
             return Sig(hdl, name, (msb, lsb))
     hdl = f.sig_by_name(name)
-    return Sig(hdl, name) if hdl is not None else None
+    return Sig(hdl, name) if hdl is not None else resolve_obj(f, name)
 
 
 def open_sig(f, name):
     s = resolve_sig(f, name)
     if s is None:
+        if is_deref(f, name):
+            raise QError(
+                EXIT_USAGE,
+                "handle dereference works only in value: "
+                "run value FSDB <obj>.<handle> @T first",
+            )
         die_not_found(f, name)
     return s
+
+
+def reject_obj(sig):
+    """Commands that trace RTL drivers (KDB) stop on a class object field."""
+    if isinstance(sig.hdl, ObjHdl):
+        raise QError(
+            EXIT_USAGE, "class object field has no RTL driver: %s (use changes)" % sig.name
+        )
+
+
+# ---------------------------------------------------------------- class objects
+#
+# Class objects live under the $object_root scope, where pynpi lists scopes
+# but no signals; the fsdbobj helper reads them with FsdbReader instead. An
+# object's canonical name is its FSDB name (my_sb@1), or <pkg>::<name> when
+# that name occurs in more than one package (pa::item@1, pb::item@1); <pkg>
+# is the first part of the class scope ($unit, pa, uvm_pkg). Should that
+# still clash (pa.item and pa.outer.item), a longer scope prefix is used.
+
+Obj = collections.namedtuple("Obj", "name cls pkg fields")  # name as in the FSDB
+Field = collections.namedtuple("Field", "idcode kind width")  # kind: vec/string/handle/real
+_OBJ = collections.OrderedDict()  # FSDB path -> (Session._stamp, ObjIndex)
+
+
+class ObjUnavailable(Exception):
+    """fsdbobj cannot be built or run. str() is the full diagnosis (compiler
+    or helper output plus the remedy), short a one-line reason."""
+
+    def __init__(self, text, short):
+        Exception.__init__(self, text)
+        self.short = short
+
+
+# The helper failure of the running command, if any (cleared by main()):
+# later probes fail at once instead of rebuilding, and the note prints once.
+_OBJ_DOWN = {}
+
+_BUILD_FAILED = (
+    "fsdbobj build failed: it needs g++ and Verdi's FsdbReader (VERDI_HOME); "
+    "set FSDBQ_BUILDDIR=<writable dir> to build it elsewhere\n"
+)
+
+
+def _build_dirs(here):
+    """Where fsdbobj is built: $FSDBQ_BUILDDIR alone when it is set, else
+    <tool dir>/build/<sha1(VERDI_HOME)[:12]>, then, for a tool dir the user
+    cannot write, ${XDG_CACHE_HOME:-~/.cache}/fsdbq/<same hash>."""
+    d = os.environ.get("FSDBQ_BUILDDIR")
+    if d:
+        return [os.path.join(os.environ.get("FSDBQ_CWD", os.getcwd()), d)]
+    verdi = os.environ.get("VERDI_HOME", "").encode("utf-8")
+    h = hashlib.sha1(verdi).hexdigest()[:12]
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return [os.path.join(here, "build", h), os.path.join(cache, "fsdbq", h)]
+
+
+def ensure_fsdbobj():
+    """Path of the fsdbobj executable, built first when it is missing or
+    older than fsdbobj.cpp / build_fsdbobj.sh, in the first of _build_dirs
+    that can be written. Builds hold a flock on <dir>/.lock (build_fsdbobj.sh
+    writes a fixed OUT.tmp). A failed build raises ObjUnavailable."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    srcs = [os.path.join(here, n) for n in ("fsdbobj.cpp", "build_fsdbobj.sh")]
+    dirs = _build_dirs(here)
+
+    def fresh(exe):
+        try:
+            built = os.path.getmtime(exe)
+            return all(os.path.getmtime(p) <= built for p in srcs)
+        except OSError:
+            return False
+
+    for d in dirs:
+        if fresh(os.path.join(d, "fsdbobj")):
+            return os.path.join(d, "fsdbobj")
+    log = ""
+    for d in dirs:
+        exe = os.path.join(d, "fsdbobj")
+        try:
+            os.makedirs(d, exist_ok=True)
+            if not os.access(d, os.W_OK):
+                raise OSError("%s: directory not writable" % d)
+            lock = open(os.path.join(d, ".lock"), "a")
+        except OSError as ex:  # next dir; a compiler error does not get here
+            log += "%s\n" % ex
+            continue
+        try:
+            with lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if fresh(exe):
+                    return exe
+                # own process group: a cancelled request (client gone,
+                # SIGTERM) kills bash and its g++/ld together, so no orphan
+                # keeps writing OUT.tmp once the lock is free
+                p = subprocess.Popen(
+                    ["bash", srcs[1], exe],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    log += p.communicate()[0].decode("utf-8", "replace")
+                except BaseException:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    p.wait()
+                    try:
+                        os.unlink(exe + ".tmp")
+                    except OSError:
+                        pass
+                    raise
+                if p.returncode == 0 and os.path.isfile(exe):
+                    return exe
+        except OSError as ex:
+            log += "%s\n" % ex
+        break
+    raise ObjUnavailable(log + _BUILD_FAILED, "fsdbobj build failed")
+
+
+def _fsdbobj(args, stdin=b""):
+    """Run fsdbobj; its TSV stdout as text. Its stderr (FsdbReader's banner)
+    is kept only for a failure, which raises ObjUnavailable; after one, every
+    call of the same command fails the same way without running anything."""
+    if "error" in _OBJ_DOWN:
+        raise _OBJ_DOWN["error"]
+    try:
+        exe = ensure_fsdbobj()
+        p = subprocess.run(
+            [exe] + args,
+            input=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if p.returncode != 0:
+            what = "fsdbobj %s failed" % args[0]
+            raise ObjUnavailable(
+                "%s%s (rc %d)\n"
+                % (p.stderr.decode("utf-8", "replace"), what, p.returncode),
+                what,
+            )
+    except ObjUnavailable as ex:
+        _OBJ_DOWN["error"] = ex
+        raise
+    return p.stdout.decode("utf-8", "replace")
+
+
+def die_obj_unavailable(ex):
+    """Exit EXIT_NO_DEP for ObjUnavailable ex: its last line (the remedy, or
+    which helper call failed) is the error; FSDBQ_DEBUG=1 also prints the full
+    diagnosis (compiler or helper output) first."""
+    text = str(ex)
+    if os.environ.get("FSDBQ_DEBUG") == "1":
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    raise QError(EXIT_NO_DEP, lines[-1] if lines else ex.short)
+
+
+def _obj_probe_failed(ex, name):
+    """The helper failed (ex) while name was looked up as an object. For an
+    object-shaped name (<obj>@<n>.<field>) that is fatal; any other name is
+    just not an object, and the command goes on as for RTL, with one note
+    per command so the cause can be found."""
+    if re.search(r"@\d+\.", name):
+        die_obj_unavailable(ex)
+    if not _OBJ_DOWN.get("noted"):
+        _OBJ_DOWN["noted"] = True
+        core.note("class objects unavailable (%s); objs on this FSDB shows why" % ex.short)
+
+
+_UNESC = {"\\": "\\", "t": "\t", "n": "\n"}
+
+
+def _unescape(text):
+    """Undo fsdbobj's escaping of backslash, TAB and LF in string values."""
+    if "\\" not in text:
+        return text
+    return re.sub(r"\\(.)", lambda m: _UNESC.get(m.group(1), m.group(0)), text, flags=re.S)
+
+
+def _obj_forms(name, cls):
+    """Canonical-name candidates for object name of class scope cls,
+    shortest first: item@1, the class's enclosing scopes (pa::item@1,
+    pa::outer::item@1), then the full class scope (pa::outer::item::item@1),
+    which no other object shares."""
+    parts = cls.split(".")
+    forms = [name, "::".join(parts[:-1] + [name]), "::".join(parts + [name])]
+    return list(collections.OrderedDict.fromkeys(forms))
+
+
+class ObjIndex(object):
+    """The class objects of one FSDB (fsdbobj index), and the value changes
+    of the fields read so far (fsdbobj vc)."""
+
+    def __init__(self, path):
+        self.path = path
+        found = collections.OrderedDict()  # (FSDB name, class) -> fields
+        for row in _fsdbobj(["index", path]).split("\n")[1:]:
+            if not row:
+                continue
+            name, cls, fld, idcode, kind, width = row.split("\t")
+            fields = found.setdefault((name, cls), collections.OrderedDict())
+            if fld not in fields:
+                w = int(width) if width.isdigit() else 0
+                fields[fld] = Field(int(idcode), kind, w)
+        classes = collections.defaultdict(list)  # FSDB name -> class scopes
+        for name, cls in found:
+            classes[name].append(cls)
+        self.objects = collections.OrderedDict()
+        self._alias = collections.defaultdict(list)  # spelling -> canonical names
+        for (name, cls), fields in found.items():
+            forms = _obj_forms(name, cls)
+            taken = set(
+                x for c in classes[name] if c != cls for x in _obj_forms(name, c)
+            )
+            canon = next((x for x in forms if x not in taken), forms[-1])
+            pkg = cls.split(".", 1)[0]
+            self.objects[canon] = Obj(name, cls, pkg, fields)
+            for x in collections.OrderedDict.fromkeys(forms + ["%s::%s" % (pkg, name)]):
+                self._alias[x].append(canon)
+        self._vc = {}  # idcode -> [(time, value)]
+        self._uvm = None
+        self.want = set()  # idcodes of fields resolved so far, read on the first vc()
+
+    def lookup(self, text):
+        """Object name in any spelling (_obj_forms) -> canonical name, or
+        None. A spelling shared by several objects (a bare name held in two
+        packages) is an error (EXIT_NOT_FOUND)."""
+        if text in self.objects:
+            return text
+        hits = self._alias.get(text, [])
+        if len(hits) > 1:
+            raise QError(EXIT_NOT_FOUND, "ambiguous object %s: %s" % (text, " ".join(hits)), near=hits)
+        return hits[0] if hits else None
+
+    def vc(self, idcodes):
+        """idcode -> [(time, value)], the whole history. The idcodes not
+        cached yet, together with every field resolved so far (want), are
+        read with one fsdbobj call, so a command pays for one helper run."""
+        need = sorted((set(idcodes) | self.want) - set(self._vc))
+        if need:
+            got = dict((i, []) for i in need)
+            text = _fsdbobj(
+                ["vc", self.path, "-"], "\n".join(str(i) for i in need).encode()
+            )
+            for row in text.split("\n")[1:]:
+                if row:
+                    idcode, t, v = row.split("\t", 2)
+                    got[int(idcode)].append((int(t), _unescape(v)))
+            self._vc.update(got)
+        return dict((i, self._vc[i]) for i in idcodes)
+
+    def canon(self, handle):
+        """Handle value ($unit::my_item@2, uvm_pkg.uvm_domain@2; null or
+        empty) -> canonical name."""
+        if handle in ("", "null"):
+            return "null"
+        hits = self._alias.get(handle, [])
+        if not hits and "." in handle:  # <pkg>.<name>: as <pkg>::<name>
+            hits = self._alias.get(handle.replace(".", "::", 1), [])
+        return hits[0] if len(hits) == 1 else handle
+
+    def uvm_paths(self):
+        """UVM path -> canonical name, for objects with m_name and m_parent
+        fields (uvm_component): in UVM 1.2 the last m_name is the full path."""
+        if self._uvm is None:
+            named = []
+            for canon, obj in self.objects.items():
+                fld = self.field(obj, "m_name")
+                if fld is not None and self.field(obj, "m_parent") is not None:
+                    named.append((canon, fld.idcode))
+            hist = self.vc([i for _, i in named])
+            self._uvm = {}
+            for canon, i in named:
+                if hist[i] and hist[i][-1][1]:
+                    self._uvm.setdefault(hist[i][-1][1], canon)
+        return self._uvm
+
+    @staticmethod
+    def field(obj, name):
+        """Field of obj named name, else the one named super.[super. ...]name
+        with the fewest super. prefixes; None if there is none."""
+        fld = obj.fields.get(name)
+        if fld is not None:
+            return fld
+        best = None
+        for key, fld in obj.fields.items():
+            depth = 0
+            while key.startswith("super."):
+                key, depth = key[6:], depth + 1
+            if key == name and (best is None or depth < best[0]):
+                best = (depth, fld)
+        return best[1] if best else None
+
+
+class ObjHdl(object):
+    """A class object field in place of a pynpi signal handle (the subset
+    Sig and the commands use)."""
+
+    def __init__(self, idx, fld):
+        self.idx = idx
+        self.fld = fld
+
+    def create_vct(self):
+        return ObjVct(self.idx, self.fld)
+
+    def is_string(self):
+        return self.fld.kind in ("string", "handle")
+
+    def is_real(self):
+        return self.fld.kind == "real"
+
+    def range_size(self):
+        return self.fld.width if self.fld.kind == "vec" else 1
+
+    def left_range(self):
+        return max(self.fld.width - 1, 0)
+
+    def right_range(self):
+        return 0
+
+    def has_member(self):
+        return False
+
+    def has_enum(self):
+        return False
+
+
+class ObjVct(object):
+    """Value-change cursor over a field's history, like a pynpi VCT."""
+
+    def __init__(self, idx, fld):
+        self.idx = idx
+        self.kind = fld.kind
+        self.hist = idx.vc([fld.idcode])[fld.idcode]
+        self.times = [t for t, _ in self.hist]
+        self.i = -1
+
+    def goto_time(self, t):
+        """To the last change at or before t; False when there is none."""
+        self.i = bisect.bisect_right(self.times, t) - 1
+        return self.i >= 0
+
+    def goto_first(self):
+        """To the first change (the object's birth); False if none."""
+        self.i = 0 if self.hist else -1
+        return self.i >= 0
+
+    def goto_next(self):
+        if self.i + 1 >= len(self.hist):
+            return False
+        self.i += 1
+        return True
+
+    def goto_prev(self):
+        if self.i <= 0:
+            return False
+        self.i -= 1
+        return True
+
+    def time(self):
+        return self.hist[self.i][0]
+
+    def value(self, fmt=None):
+        """Bit string (vec), object name (handle), or text (string/real).
+        A real keeps its point (10.0) so that it never reads as hex."""
+        v = self.hist[self.i][1]
+        if self.kind == "handle":
+            return self.idx.canon(v)
+        if self.kind == "real":
+            try:
+                return repr(float(v))
+            except ValueError:
+                return v
+        return v
+
+    def release(self):
+        pass
+
+
+def _has_objects(f):
+    """The FSDB has a $object_root scope; without one fsdbobj never runs."""
+    return any(s.full_name() == "$object_root" for s in f.top_scope_list() or [])
+
+
+def _may_be_obj(f, name):
+    """name could be an object field: the FSDB holds objects ($object_root)
+    and name does not start at an RTL top scope. RTL names, and FSDBs
+    without objects, never run fsdbobj."""
+    tops = [s.full_name() for s in f.top_scope_list() or []]
+    return "$object_root" in tops and name.split(".", 1)[0] not in tops
+
+
+def obj_index(f):
+    """ObjIndex of FSDB f, cached while the file is unchanged."""
+    path = f.name()
+    stamp = Session._stamp(path)
+    hit = _OBJ.pop(path, None)
+    if hit is None or hit[0] != stamp:
+        hit = (stamp, ObjIndex(path))
+    _OBJ[path] = hit
+    while len(_OBJ) > Session.MAX_FSDB:
+        _OBJ.popitem(last=False)
+    return hit[1]
+
+
+def _obj_prefix(f, name):
+    """[<pkg>::]<object>@<n>.<rest> or <uvm_path>.<rest> -> (ObjIndex,
+    canonical object name, rest), or None. Of the UVM paths prefixing name,
+    the longest is the one taken."""
+    if not _may_be_obj(f, name):
+        return None
+    try:
+        idx = obj_index(f)
+        if not idx.objects:
+            return None
+        return _obj_split(idx, name)
+    except ObjUnavailable as ex:
+        _obj_probe_failed(ex, name)
+        return None
+
+
+def _obj_split(idx, name):
+    """_obj_prefix in ObjIndex idx."""
+    for m in re.finditer(r"@\d+\.", name):
+        canon = idx.lookup(name[: m.end() - 1])
+        if canon is not None:
+            return idx, canon, name[m.end() :]
+    paths = idx.uvm_paths()
+    cut = len(name)
+    while True:
+        cut = name.rfind(".", 0, cut)
+        if cut <= 0:
+            return None
+        canon = paths.get(name[:cut])
+        if canon is not None:
+            return idx, canon, name[cut + 1 :]
+
+
+def _obj_sig(idx, fld, name):
+    """Sig of an object field; the field joins idx.want, so all fields a
+    command names load in one vc call."""
+    idx.want.add(fld.idcode)
+    return Sig(ObjHdl(idx, fld), name)
+
+
+def resolve_obj(f, name):
+    """[<pkg>::]<object>@<n>.<field> or <uvm_path>.<field> -> Sig, or None."""
+    hit = _obj_prefix(f, name)
+    if hit is None:
+        return None
+    idx, canon, rest = hit
+    fld = idx.field(idx.objects[canon], rest)
+    return _obj_sig(idx, fld, name) if fld is not None else None
+
+
+def _handle_hop(idx, obj, rest):
+    """rest = <handle field>.<more> -> (handle Field, more), taking the
+    shortest field name that is a handle (field names may hold dots:
+    super.m_parent); None if rest starts with no handle field."""
+    i = rest.find(".")
+    while i > 0:
+        fld = idx.field(obj, rest[:i])
+        if fld is not None and fld.kind == "handle":
+            return fld, rest[i + 1 :]
+        i = rest.find(".", i + 1)
+    return None
+
+
+def is_deref(f, name):
+    """name follows a handle field: <object>.<handle>.<field>..."""
+    hit = _obj_prefix(f, name)
+    if hit is None:
+        return False
+    idx, canon, rest = hit
+    return _handle_hop(idx, idx.objects[canon], rest) is not None
+
+
+def resolve_deref(f, name, t):
+    """<object>.<handle>[.<handle>...].<field> at t -> (Sig, label), each
+    handle replaced by the object it points to at t. The label shows where
+    name led: 'my_sb@1.last.addr (=my_item@2.addr)', or '... (=null)' with
+    Sig None when a handle is null. (None, None): name is no such chain.
+    A handle to an object not in the FSDB exits EXIT_NOT_FOUND."""
+    hit = _obj_prefix(f, name)
+    if hit is None:
+        return None, None
+    idx, canon, rest = hit
+    hops = 0
+    while True:
+        obj = idx.objects[canon]
+        fld = idx.field(obj, rest) if hops else None
+        if fld is not None:
+            return _obj_sig(idx, fld, name), "%s (=%s.%s)" % (name, canon, rest)
+        hop = _handle_hop(idx, obj, rest)
+        if hop is None:
+            return None, None
+        hfld, rest = hop
+        hops += 1
+        target = value_at(Sig(ObjHdl(idx, hfld), name), t)
+        if target in (None, "null"):
+            return None, "%s (=null)" % name
+        canon = idx.lookup(target)
+        if canon is None:
+            raise QError(
+                EXIT_NOT_FOUND,
+                "%s: object %s is not in the FSDB (dump with a higher +object_level)"
+                % (name, target),
+            )
+
+
+def obj_field_names(f, name):
+    """Object field names to suggest for an unknown name that has an @ or
+    starts with a UVM path: <canonical>.<field> and <uvm_path>.<field>."""
+    if not _may_be_obj(f, name):
+        return []
+    try:
+        idx = obj_index(f)
+        paths = idx.uvm_paths() if idx.objects else {}
+    except ObjUnavailable as ex:
+        _obj_probe_failed(ex, name)
+        return []
+    if not idx.objects:
+        return []
+    if "@" not in name and not any(name.startswith(p) for p in paths):
+        return []
+    out = ["%s.%s" % (c, k) for c, o in idx.objects.items() for k in o.fields]
+    for p, c in paths.items():
+        out += ["%s.%s" % (p, k) for k in idx.objects[c].fields]
+    return out
 
 
 def value_at(sig, t):
@@ -203,24 +759,38 @@ def value_at(sig, t):
     try:
         if not vct.goto_time(t):
             return None
-        return sig.cut(str(vct.value(sig.fmt)))
+        return sig.read(vct)
     finally:
         vct.release()
 
 
+def _goto_or_born(vct, t, e):
+    """Put vct at the last change at or before t and return t; for a class
+    object field born after t, at its first change if that is <= e, and
+    return its time. None when there is neither."""
+    if vct.goto_time(t):
+        return t
+    # Objects only: pynpi VCTs also have goto_first, but RTL behavior stays as before.
+    if isinstance(vct, ObjVct) and vct.goto_first() and vct.time() <= e:
+        return vct.time()
+    return None
+
+
 def iter_changes(sig, b, e):
-    """(b, value at b), then every change in (b, e]."""
+    """(b, value at b), then every change in (b, e]. An object born after b
+    starts at (birth, first value): before birth it has no value."""
     vct = sig.hdl.create_vct()
     try:
-        if not vct.goto_time(b):
+        t0 = _goto_or_born(vct, b, e)
+        if t0 is None:
             return
-        prev = sig.cut(str(vct.value(sig.fmt)))
-        yield b, prev
+        prev = sig.read(vct)
+        yield t0, prev
         while vct.goto_next():
             t = vct.time()
             if t > e:
                 break
-            v = sig.cut(str(vct.value(sig.fmt)))
+            v = sig.read(vct)
             if v != prev:  # a slice may not change when the vector does
                 yield t, v
                 prev = v
@@ -255,31 +825,16 @@ def open_scope(f, name):
 # ---------------------------------------------------------------- output
 
 
-def emit(header, rows, max_rows):
-    w = sys.stdout.write
-    w("\t".join(header) + "\n")
-    n = 0
-    extra = 0
-    for r in rows:
-        if max_rows and n >= max_rows:
-            extra += 1
-            continue
-        w("\t".join(str(c) for c in r) + "\n")
-        n += 1
-    if extra:
-        w("... %d more (narrow with -b/-e or raise --max)\n" % extra)
-
-
 # ---------------------------------------------------------------- commands
 
 
 def cmd_info(f, clk, a):
     b, e = f.min_time(), f.max_time()
     rows = [
-        ["file", f.name()],
+        ["file", core.rel_path(f.name(), _cwd())],
         ["unit", clk.text],
-        ["begin_" + clk.unit, clk.show(b)],
-        ["end_" + clk.unit, clk.show(e)],
+        ["begin", clk.fmt(b)],
+        ["end", clk.fmt(e)],
     ]
     rows += [["top", s.full_name()] for s in f.top_scope_list() or []]
     for r in rows:
@@ -295,56 +850,361 @@ def cmd_scopes(f, clk, a):
     )
 
 
+def sig_width(hdl):
+    """Width shown by sigs: a struct's total bits (pynpi gives range_size()
+    1 for a struct), an array's element count, else range_size()."""
+    if hdl.composite_type() == waveform.SigCompositeType_e.Struct:
+        return _bits(hdl)
+    return hdl.range_size()
+
+
+def _bits(hdl):
+    """Total bits of a signal, summed over struct fields and array elements."""
+    if hdl.composite_type() in (waveform.SigCompositeType_e.Struct, waveform.SigCompositeType_e.Array):
+        return sum(_bits(m) for m in hdl.member_list() or [])
+    return hdl.range_size()
+
+
 def cmd_sigs(f, clk, a):
     root = open_scope(f, a.scope)
-    pat = re.compile(a.grep) if a.grep else None
+    if a.grep and a.re:
+        raise QError(EXIT_USAGE, "give --grep TEXT or --re REGEX, not both", usage=True)
+    try:
+        pat = re.compile(a.re) if a.re else None
+    except re.error as ex:
+        raise QError(EXIT_USAGE, "bad --re: %s" % ex)
 
     def rows():
         for sc in iter_scopes(f, root, a.depth):
             for s in sc.sig_list() or []:
                 n = s.full_name()
-                if pat is None or pat.search(n):
-                    yield [n, s.range_size()]
+                if (a.grep is None or a.grep in n) and (pat is None or pat.search(n)):
+                    yield [n, sig_width(s)]
 
     emit(["signal", "width"], rows(), a.max)
 
 
-def split_at(items, clk):
-    """Separate the '@t' token from signal names."""
-    names = [x for x in items if not x.startswith("@")]
-    times = [x for x in items if x.startswith("@")]
-    if len(times) != 1:
-        raise SystemExit("give exactly one time as @<t>, e.g. @100ns")
-    return names, parse_time(times[0], clk)
+Times = collections.namedtuple("Times", "anchor b e")
+
+
+def edge_fn(clk_sig):
+    """edge(x, n) for eval_tspec: the nth rising edge (0 -> 1, as in
+    rising_edges) strictly after tick x for n > 0, the |n|th strictly before
+    it for n < 0; EdgeShort when the dump has fewer."""
+
+    def val(vct):
+        return clk_sig.cut(str(vct.value(BIN)))
+
+    def edge(x, n):
+        vct = clk_sig.hdl.create_vct()
+        try:
+            count = 0
+            if n > 0:
+                # x before the first change: start there (its value is no edge)
+                if not vct.goto_time(x) and not vct.goto_first():
+                    raise core.EdgeShort(0, x, n)
+                prev = val(vct)
+                while vct.goto_next():
+                    v = val(vct)
+                    if prev == "0" and v == "1" and vct.time() > x:
+                        count += 1
+                        if count == n:
+                            return vct.time()
+                    prev = v
+                raise core.EdgeShort(count, x, n)
+            if x <= 0 or not vct.goto_time(x - 1):
+                raise core.EdgeShort(0, x, n)
+            while True:
+                t, v = vct.time(), val(vct)
+                if not vct.goto_prev():
+                    break
+                if v == "1" and val(vct) == "0":
+                    count += 1
+                    if count == -n:
+                        return t
+            raise core.EdgeShort(count, x, n)
+        finally:
+            vct.release()
+
+    return edge
+
+
+def _tick(f, clk, text, token, anchor=None, edge=None, up=False):
+    """One time argument -> ticks; a number without a unit gets try: lines
+    (token with ns / ps) for the values inside the dump."""
+    try:
+        spec = core.parse_tspec(text)
+    except QError as ex:
+        if ex.msg.endswith("give a unit") and token:
+            ex.fix = (token, core.bare_fix(token, clk, f.min_time(), f.max_time()))
+        raise
+    return core.eval_tspec(spec, clk, anchor=anchor, edge=edge, up=up)
+
+
+def times(f, clk, a, clk_sig=None, window=None):
+    """@T and the -b/-e window of a command (spec 6.1, 7.4). @T must lie in
+    the dump; -b/-e default to its begin/end, a leading +/- is relative to
+    @T, and a window running past the dump is clipped (a '# window clipped'
+    comment). cyc terms count edges of clk_sig (--clk)."""
+    begin, end = f.min_time(), f.max_time()
+    edge = edge_fn(clk_sig) if clk_sig is not None else None
+    anchor = None
+    at = getattr(a, "at", None)
+    if at:
+        try:
+            anchor = _tick(f, clk, at, a.at_token, edge=edge)
+        except core.EdgeShort as ex:
+            raise QError(
+                EXIT_USAGE,
+                "%s: only %d rising edges %s %s"
+                % (at, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
+            )
+        core.check_at(anchor, begin, end, at, clk)
+    b, e, clipped = begin, end, False
+    if window is None:  # -b/-e of a command that does not use them are ignored (a note says so)
+        window = "-b" in core.USES.get(a.cmd, ())
+    for name in ("b", "e") if window else ():
+        text = getattr(a, name, None)
+        if not text:
+            continue
+        try:
+            t = _tick(f, clk, text, text, anchor=anchor, edge=edge, up=(name == "b"))
+        except core.EdgeShort as ex:
+            if (name == "b") == (ex.n > 0):  # -b past the last edge, -e before the first: no window
+                raise QError(
+                    EXIT_USAGE,
+                    "-%s %s: only %d rising edges %s %s"
+                    % (name, text, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
+                )
+            t, clipped = (begin if ex.n < 0 else end), True
+        if name == "b":
+            b = t
+        else:
+            e = t
+    b, e, c2 = core.clip_window(b, e, begin, end, clk)
+    if clipped or c2:
+        core.comment("window clipped to %s..%s" % (clk.fmt(b), clk.fmt(e)))
+    return Times(anchor, b, e)
+
+
+def need_clk(a):
+    if not getattr(a, "clk", None):
+        raise QError(EXIT_USAGE, "%s needs --clk" % a.cmd, usage=True)
+
+
+def need_at(a):
+    if not getattr(a, "at", None):
+        raise QError(EXIT_USAGE, "%s needs @T" % a.cmd, usage=True)
+
+
+def _clk_sig(f, a):
+    """The --clk signal when given (cyc terms), else None."""
+    return open_sig(f, a.clk) if getattr(a, "clk", None) else None
+
+
+def fsdb_comment(f, clk, path):
+    """'# fsdb <abspath> scale <s> begin <b> end <e>': what fsdbrc reads to
+    write the rc (absolute: Verdi may open it from another directory)."""
+    core.comment(
+        "fsdb %s scale %s begin %s end %s"
+        % (os.path.abspath(path), re.sub(r"\s+", "", clk.text), clk.fmt(f.min_time()), clk.fmt(f.max_time()))
+    )
+
+
+def anchor_comment(clk, anchor, a, extra=""):
+    """'# at <T>[ clk C]' before the header of a command with an anchor."""
+    name = getattr(a, "clk", None)
+    core.comment("at %s%s%s" % (clk.fmt(anchor), " clk %s" % name if name else "", extra))
+
+
+def window_note(a, anchor):
+    """A window command given @T whose -b/-e are absolute: @T only sets rel."""
+    rel = [x for x in (a.b, a.e) if x and core.parse_tspec(x).rel]
+    if anchor is not None and not rel:
+        core.note("@T sets only the rel column; the window is -b/-e")
+
+
+class Rel(object):
+    """The rel column (spec 5.2): rising edges of clk_sig from the anchor
+    (cyc), or the time difference (time). Edges are read once over
+    [min(anchor, lo), max(anchor, hi)], which must cover every row's time."""
+
+    def __init__(self, clk, a, anchor, clk_sig, lo, hi):
+        self.clk, self.anchor = clk, anchor
+        self.mode = core.rel_mode(getattr(a, "rel", None), anchor is not None, clk_sig is not None)
+        self.on = self.mode is not None
+        self.edges = []
+        if self.mode == "cyc":
+            self.edges = rising_edges(clk_sig, min(anchor, lo), max(anchor, hi))
+
+    def cols(self, name):
+        return [name, "rel"] if self.on else [name]
+
+    def cell(self, t):
+        if t is None:
+            return "-"
+        if self.mode == "cyc":
+            return core.fmt_rel("cyc", core.cyc_offset(self.edges, self.anchor, t), self.clk)
+        return core.fmt_rel("time", t - self.anchor, self.clk)
+
+    def tcells(self, t):
+        """[time] or [time, rel] for row time t."""
+        tt = self.clk.fmt(t) if t is not None else "-"
+        return [tt, self.cell(t)] if self.on else [tt]
 
 
 def cmd_value(f, clk, a):
-    names, t = split_at(a.items, clk)
-    sigs = [open_sig(f, n) for n in names]
+    """Names resolve first, so the object fields among them load in one vc
+    call; then handle chains (my_sb@1.last.addr) are followed at t."""
+    need_at(a)
+    names, t = a.items, times(f, clk, a, _clk_sig(f, a)).anchor
+    anchor_comment(clk, t, a)
+    sigs = [resolve_sig(f, n) for n in names]
+    rows = []
+    for n, s in zip(names, sigs):
+        label = n
+        if s is None:
+            s, label = resolve_deref(f, n, t)
+            if label is None:
+                die_not_found(f, n)
+        rows.append((label, s))
     emit(
         ["signal", "value"],
-        ([s.name, fmt_val(value_at(s, t) or "", a.radix)] for s in sigs),
+        (
+            [label, fmt_val(value_at(s, t) or "", a.radix) if s is not None else ""]
+            for label, s in rows
+        ),
         a.max,
     )
 
 
-def window(f, clk, a):
-    b = parse_time(a.b, clk) if a.b else f.min_time()
-    e = parse_time(a.e, clk) if a.e else f.max_time()
-    return b, e
+def _find_obj(idx, text):
+    """Object name (any spelling ObjIndex.lookup takes) or UVM path ->
+    canonical name; not found exits EXIT_NOT_FOUND with near names."""
+    canon = idx.lookup(text)
+    if canon is None:
+        canon = idx.uvm_paths().get(text)
+    if canon is None:
+        near = difflib.get_close_matches(
+            text, list(idx.objects) + list(idx.uvm_paths()), n=5, cutoff=0.5
+        )
+        raise QError(EXIT_NOT_FOUND, "object not found: %s" % text, near=near)
+    return canon
+
+
+def _obj_fields(idx, canon, t, radix):
+    """[field, width, value at t] of one object: own fields first, then by
+    the number of super. prefixes, index order within each level."""
+    obj = idx.objects[canon]
+    idx.vc([fld.idcode for fld in obj.fields.values()])
+    rows = []
+    for name, fld in obj.fields.items():
+        sig = Sig(ObjHdl(idx, fld), name)
+        width = fld.width if fld.kind == "vec" else fld.kind
+        rows.append([name, width, fmt_val(value_at(sig, t) or "", radix)])
+    rows.sort(key=lambda r: len(re.match(r"(super\.)*", r[0]).group(0)))  # stable
+    return rows
+
+
+def cmd_objs(f, clk, a):
+    """List class objects, or show one object's fields at @t."""
+    names = a.items
+    if len(names) > 1:
+        raise QError(EXIT_USAGE, "give at most one object", usage=True)
+    if names:
+        need_at(a)
+        idx = obj_index(f) if _has_objects(f) else None
+        if idx is None or not idx.objects:
+            raise QError(EXIT_NOT_FOUND, "object not found: %s (no class objects)" % names[0])
+        for opt, v in (("--class", a.cls), ("--grep", a.grep), ("-b", a.b), ("-e", a.e)):
+            if v:
+                core.note("objs OBJ ignores %s" % opt)
+        t = times(f, clk, a, _clk_sig(f, a), window=False).anchor
+        anchor_comment(clk, t, a)
+        canon = _find_obj(idx, names[0])
+        emit(["field", "width", "value"], _obj_fields(idx, canon, t, a.radix), a.max)
+        return
+    if a.at:
+        raise QError(EXIT_USAGE, "@T needs an object: objs FSDB OBJ @T", usage=True)
+    header = ["object", "class", "uvm_path", "born", "fields"]
+    idx = obj_index(f) if _has_objects(f) else None
+    if idx is None:
+        emit(header, [], a.max)
+        return
+    path_of = dict((c, p) for p, c in idx.uvm_paths().items())
+    picked = [
+        (c, o)
+        for c, o in idx.objects.items()
+        if (a.cls is None or a.cls in o.cls)
+        and (a.grep is None or a.grep in c or a.grep in path_of.get(c, ""))
+    ]
+    # born: earliest change of the object's own fields; fields that share an
+    # idcode with another object (static members) say nothing about it
+    owners = collections.Counter(
+        fld.idcode for o in idx.objects.values() for fld in o.fields.values()
+    )
+    own = dict(
+        (c, [fld.idcode for fld in o.fields.values() if owners[fld.idcode] == 1])
+        for c, o in picked
+    )
+    hist = idx.vc([i for c, _ in picked for i in own[c]])
+    tw = times(f, clk, a, _clk_sig(f, a))
+    b = tw.b if a.b else None
+    e = tw.e if a.e else None
+    rows = []
+    for c, o in picked:
+        seen_t = [hist[i][0][0] for i in own[c] if hist[i]]
+        born = min(seen_t) if seen_t else None
+        if (b is not None or e is not None) and (
+            born is None or (b is not None and born < b) or (e is not None and born > e)
+        ):
+            continue
+        rows.append(
+            [
+                c,
+                o.cls,
+                path_of.get(c, "-"),
+                clk.fmt(born) if born is not None else "-",
+                len(o.fields),
+            ]
+        )
+    win = a.b or a.e
+    emit(
+        header,
+        rows,
+        a.max,
+        none_in(f.min_time() if b is None else b, f.max_time() if e is None else e, clk) if win else "(none)",
+    )
+
+
+def _window_rel(f, clk, a, anchor, clk_sig, b, e):
+    """Rel of a window command; '# at' and the @T-only note when anchored."""
+    if anchor is not None:
+        anchor_comment(clk, anchor, a)
+        window_note(a, anchor)
+    return Rel(clk, a, anchor, clk_sig, b, e)
 
 
 def cmd_changes(f, clk, a):
-    s = open_sig(f, a.sig)
-    b, e = window(f, clk, a)
-    rows = (
-        []
-        if b > f.max_time()
-        else (
-            [clk.show(t), fmt_val(v, a.radix)] for t, v in iter_changes(s, b, e)
-        )
+    sigs = [open_sig(f, n) for n in a.sigs]
+    cs = _clk_sig(f, a)
+    anchor, b, e = times(f, clk, a, cs)
+    rel = _window_rel(f, clk, a, anchor, cs, b, e)
+    if len(sigs) == 1:
+        rows = (rel.tcells(t) + [fmt_val(v, a.radix)] for t, v in iter_changes(sigs[0], b, e))
+        emit(rel.cols("time") + ["value"], rows, a.max, none_in(b, e, clk))
+        return
+    # several: merged by time, the argument order within one time
+    merged = sorted(
+        ((t, i, n, v) for i, (n, s) in enumerate(zip(a.sigs, sigs)) for t, v in iter_changes(s, b, e)),
+        key=lambda x: (x[0], x[1]),
     )
-    emit([clk.col("time"), "value"], rows, a.max)
+    emit(
+        rel.cols("time") + ["signal", "value"],
+        (rel.tcells(t) + [n, fmt_val(v, a.radix)] for t, _, n, v in merged),
+        a.max,
+        none_in(b, e, clk),
+    )
 
 
 # ---------------------------------------------------------------- clocked
@@ -362,7 +1222,7 @@ class Prober(object):
             vct = self._vct[id(sig)] = sig.hdl.create_vct()
         if not vct.goto_time(t):
             return None
-        return sig.cut(str(vct.value(sig.fmt)))
+        return sig.read(vct)
 
     def close(self):
         for v in self._vct.values():
@@ -374,7 +1234,7 @@ def rising_edges(clk_sig, b, e):
     vct = clk_sig.hdl.create_vct()
     out = []
     try:
-        if not vct.goto_time(max(b - 1, 0)):
+        if _goto_or_born(vct, max(b - 1, 0), e) is None:
             return out
         prev = clk_sig.cut(str(vct.value(BIN)))
         while vct.goto_next():
@@ -390,112 +1250,14 @@ def rising_edges(clk_sig, b, e):
     return out
 
 
-def to_int(bits):
-    if bits is None or has_x(bits) or not re.match(r"^[01]+$", bits):
-        return None
-    return int(bits, 2)
-
-
-_TOK = re.compile(
-    r"\s*(\|\||&&|==|!=|!|\(|\)|0x[0-9a-fA-F]+|\d+|[A-Za-z_$][\w$.\[\]:]*)"
-)
-
-
-class When(object):
-    """Tiny boolean filter: names, ints, == != && || ! ( ). Unknown (x/z)
-    operands make the result unknown, and unknown counts as false."""
-
-    def __init__(self, text):
-        self.toks = []
-        pos = 0
-        text = text.strip()
-        while pos < len(text):
-            m = _TOK.match(text, pos)
-            if not m or m.end() == pos:
-                raise SystemExit("bad --when near: %r" % text[pos:])
-            self.toks.append(m.group(1))
-            pos = m.end()
-        self.names = [t for t in self.toks if re.match(r"^[A-Za-z_$]", t)]
-
-    def eval(self, env):
-        self.i = 0
-        self.env = env
-        v = self._or()
-        if self.i != len(self.toks):
-            raise SystemExit("bad --when: trailing %r" % self.toks[self.i])
-        return v is not None and v != 0
-
-    def _peek(self):
-        return self.toks[self.i] if self.i < len(self.toks) else None
-
-    def _or(self):
-        v = self._and()
-        while self._peek() == "||":
-            self.i += 1
-            r = self._and()
-            if v or r:
-                v = 1
-            elif v is None or r is None:
-                v = None
-            else:
-                v = 0
-        return v
-
-    def _and(self):
-        v = self._not()
-        while self._peek() == "&&":
-            self.i += 1
-            r = self._not()
-            if v == 0 or r == 0:
-                v = 0
-            elif v is None or r is None:
-                v = None
-            else:
-                v = 1
-        return v
-
-    def _not(self):
-        if self._peek() == "!":
-            self.i += 1
-            v = self._not()
-            return None if v is None else int(not v)
-        return self._cmp()
-
-    def _cmp(self):
-        v = self._atom()
-        op = self._peek()
-        if op in ("==", "!="):
-            self.i += 1
-            r = self._atom()
-            if v is None or r is None:
-                return None
-            return int((v == r) if op == "==" else (v != r))
-        return v
-
-    def _atom(self):
-        t = self._peek()
-        if t is None:
-            raise SystemExit("bad --when: unexpected end")
-        self.i += 1
-        if t == "(":
-            v = self._or()
-            if self._peek() != ")":
-                raise SystemExit("bad --when: missing )")
-            self.i += 1
-            return v
-        if t.startswith("0x"):
-            return int(t, 16)
-        if t.isdigit():
-            return int(t)
-        return to_int(self.env[t])
-
-
 def cmd_sample(f, clk, a):
+    need_clk(a)
     clock = open_sig(f, a.clk)
     sigs = [open_sig(f, n) for n in a.sigs]
     when = When(a.when) if a.when else None
     wsigs = dict((n, open_sig(f, n)) for n in (when.names if when else []))
-    b, e = window(f, clk, a)
+    anchor, b, e = times(f, clk, a, clock)
+    rel = _window_rel(f, clk, a, anchor, clock, b, e)
     pr = Prober()
 
     def rows():
@@ -505,39 +1267,50 @@ def cmd_sample(f, clk, a):
                 env = dict((n, pr.at(s, ts)) for n, s in wsigs.items())
                 if not when.eval(env):
                     continue
-            yield [idx, clk.show(t)] + [
+            yield [idx] + rel.tcells(t) + [
                 fmt_val(pr.at(s, ts) or "", a.radix) for s in sigs
             ]
 
     try:
-        emit(["edge", clk.col("time")] + [s.name for s in sigs], rows(), a.max)
+        emit(["edge"] + rel.cols("time") + [s.name for s in sigs], rows(), a.max, none_in(b, e, clk))
     finally:
         pr.close()
 
 
 def cmd_find(f, clk, a):
     if (a.eq is None) == (not a.x):
-        raise SystemExit("give exactly one of --eq V or --x")
+        raise QError(EXIT_USAGE, "give exactly one of --eq V or --x", usage=True)
     s = open_sig(f, a.sig)
-    b, e = window(f, clk, a)
-    want = (
-        a.eq.lower()[2:]
-        if a.eq and a.eq.lower().startswith("0x")
-        else (a.eq.lower() if a.eq else None)
-    )
+    cs = _clk_sig(f, a)
+    anchor, b, e = times(f, clk, a, cs)
+    rel = _window_rel(f, clk, a, anchor, cs, b, e)
+    num = core.parse_number(a.eq, "eq") if a.eq is not None else None  # None: a name / printed value
+
+    seen = []  # enum literal names met while scanning, for the no-match note
+    hits = []
 
     def rows():
-        if b > f.max_time():
-            return
         for t, v in iter_changes(s, b, e):
-            hexv = fmt_val(v)
-            hit = has_x(v) if a.x else hexv.lstrip("0") == want.lstrip("0")
+            name = getattr(v, "enum", None) if getattr(v, "names", None) is None else None
+            if name and name not in seen:
+                seen.append(name)
+            if a.x:
+                hit = has_x(v)
+            else:
+                hit = (
+                    (num is not None and to_int(str(v)) == num)
+                    or (name is not None and name == a.eq)
+                    or a.eq in (fmt_val(v), fmt_val(v, "bin"))  # a value as printed
+                )
             if hit:
-                yield [clk.show(t), fmt_val(v, a.radix)]
+                hits.append(t)
+                yield rel.tcells(t) + [fmt_val(v, a.radix)]
                 if not a.all:
                     return
 
-    emit([clk.col("time"), "value"], rows(), a.max)
+    emit(rel.cols("time") + ["value"], rows(), a.max, none_in(b, e, clk))
+    if a.eq is not None and not hits and seen:
+        core.note("no match; literals seen: %s" % ", ".join(seen))
 
 
 def x_since(sig, t):
@@ -567,7 +1340,10 @@ def scope_sigs(f, root, depth):
 
 def cmd_xscan(f, clk, a):
     root = open_scope(f, a.scope)
-    _, t = split_at([a.at], clk)
+    need_at(a)
+    cs = _clk_sig(f, a)
+    t = times(f, clk, a, cs).anchor
+    anchor_comment(clk, t, a)
     found = []
     for s in scope_sigs(f, root, a.depth):
         if s.fmt != BIN:
@@ -576,35 +1352,41 @@ def cmd_xscan(f, clk, a):
         if xs is not None:
             found.append((xs, s.name, value_at(s, t)))
     found.sort()
+    rel = Rel(clk, a, t, cs, found[0][0] if found else t, t)
     emit(
-        ["signal", clk.col("x_since"), "value"],
-        ([n, clk.show(xs), fmt_val(v, a.radix)] for xs, n, v in found),
+        ["signal"] + rel.cols("x_since") + ["value"],
+        ([n] + rel.tcells(xs) + [fmt_val(v, a.radix)] for xs, n, v in found),
         a.max,
     )
 
 
 def cmd_last_activity(f, clk, a):
     root = open_scope(f, a.scope)
-    end = f.max_time()
+    cs = _clk_sig(f, a)
+    end = times(f, clk, a, cs).anchor if a.at else f.max_time()  # default anchor: end of dump
+    anchor_comment(clk, end, a)
     found = []
-    for s in scope_sigs(f, root, None if a.recursive else 0):
+    for s in scope_sigs(f, root, a.depth):
         vct = s.hdl.create_vct()
         try:
             if vct.goto_time(end):
-                found.append((vct.time(), s.name, str(vct.value(s.fmt))))
+                found.append((vct.time(), s.name, s.read(vct)))
         finally:
             vct.release()
     found.sort()
+    rel = Rel(clk, a, end, cs, found[0][0] if found else end, end)
     emit(
-        ["signal", clk.col("last_change"), "value"],
-        ([n, clk.show(t), fmt_val(v, a.radix)] for t, n, v in found),
+        ["signal"] + rel.cols("last_change") + ["value"],
+        ([n] + rel.tcells(t) + [fmt_val(v, a.radix)] for t, n, v in found),
         a.max,
     )
 
 
 def cmd_hs(f, clk, a):
+    need_clk(a)
     clock, valid, ready = (open_sig(f, n) for n in (a.clk, a.valid, a.ready))
-    b, e = window(f, clk, a)
+    anchor, b, e = times(f, clk, a, clock)
+    rel = _window_rel(f, clk, a, anchor, clock, b, e)
     pr = Prober()
     xfer = []
     best = (0, None, None)  # (cycles, begin, end)
@@ -629,15 +1411,15 @@ def cmd_hs(f, clk, a):
         pr.close()
 
     def tt(t):
-        return [clk.show(t) if t is not None else "-"]
+        return rel.tcells(t)
 
     rows = [
         ["transfers", len(xfer)],
-        [clk.col("first_transfer")] + tt(xfer[0] if xfer else None),
-        [clk.col("last_transfer")] + tt(xfer[-1] if xfer else None),
+        ["first_transfer"] + tt(xfer[0] if xfer else None),
+        ["last_transfer"] + tt(xfer[-1] if xfer else None),
         ["longest_stall_cycles", best[0]],
-        [clk.col("longest_stall_begin")] + tt(best[1]),
-        [clk.col("longest_stall_end")] + tt(best[2]),
+        ["longest_stall_begin"] + tt(best[1]),
+        ["longest_stall_end"] + tt(best[2]),
         ["pending_at_end", last_pending],
     ]
     for r in rows:
@@ -706,13 +1488,7 @@ def load_kdb(a, quiet=False):
     _KDB.clear()
     ok = bool(names) and bool(npisys.load_design([sys.argv[0], "-dbdir", kdb]))
     if not ok:
-        if not quiet:
-            sys.stderr.write(
-                "KDB not available at %s\n"
-                "compile with -kdb -lca\n" % kdb
-            )
-            sys.stderr.flush()
-        raise SystemExit(EXIT_NO_KDB)
+        raise QError(EXIT_NO_DEP, "KDB not available at %s (compile with -kdb -lca)" % kdb)
     _KDB.update(dir=key, stamp=stamp)
 
 
@@ -745,23 +1521,37 @@ NO_DRV_HINT = (
 )
 
 
-def cmd_drivers(f, clk, a):
-    open_sig(f, a.sig)
+def _cwd():
+    """The caller's cwd (R5 makes file:line relative to it)."""
+    return os.environ.get("FSDBQ_CWD", os.getcwd())
+
+
+def _rel_rows(rows):
+    """stmt_rows rows with file:line relative to the caller's cwd."""
+    return [[r[0], rel_loc(r[1], _cwd())] + list(r[2:]) for r in rows]
+
+
+def _stmt_cmd(f, a, trace, last, hint):
+    """drivers / loads of one or more SIGs; several add a leading signal column."""
+    for n in a.sigs:
+        reject_obj(open_sig(f, n))
     load_kdb(a)
-    rows = stmt_rows(lang.trace_driver2(a.sig))
-    if not rows:
-        sys.stderr.write(NO_DRV_HINT % a.sig)
-    emit(["kind", "file:line", "statement", "reads"], rows, a.max)
+    rows = []
+    for n in a.sigs:
+        rs = _rel_rows(stmt_rows(trace(n)))
+        if not rs and hint:
+            core.note((NO_DRV_HINT % n).strip())
+        rows += [([n] if len(a.sigs) > 1 else []) + r for r in rs]
+    head = (["signal"] if len(a.sigs) > 1 else []) + ["kind", "file:line", "statement", last]
+    emit(head, rows, a.max)
+
+
+def cmd_drivers(f, clk, a):
+    _stmt_cmd(f, a, lang.trace_driver2, "reads", True)
 
 
 def cmd_loads(f, clk, a):
-    open_sig(f, a.sig)
-    load_kdb(a)
-    emit(
-        ["kind", "file:line", "statement", "drives"],
-        stmt_rows(lang.trace_load2(a.sig)),
-        a.max,
-    )
+    _stmt_cmd(f, a, lang.trace_load2, "drives", False)
 
 
 _IDX = re.compile(r"^(.*?)\[(.+)\]$")
@@ -818,7 +1608,10 @@ def last_change(sig, t):
 
 def cmd_xtrace(f, clk, a):
     root = open_sig(f, a.sig)
-    _, t = split_at([a.at], clk)
+    reject_obj(root)
+    need_at(a)
+    cs = _clk_sig(f, a)
+    t = times(f, clk, a, cs).anchor
     if not has_x(value_at(root, t)):
         sys.stdout.write("no X on %s at %s\n" % (a.sig, clk.text_at(t)))
         return
@@ -834,7 +1627,7 @@ def cmd_xtrace(f, clk, a):
         best_loc, nxt = "", []
         stmts = stmt_rows(lang.trace_driver2(name))
         if not stmts:
-            sys.stderr.write(NO_DRV_HINT % name)
+            core.note((NO_DRV_HINT % name).strip())
         for kind, loc, text, reads in stmts:
             if kind == "port":
                 continue
@@ -846,19 +1639,26 @@ def cmd_xtrace(f, clk, a):
                     hit = next((p for p in probes if has_x(value_at(rs, p))), None)
                     if hit is not None and rn not in seen:
                         nxt.append((rn, hit, loc))
-        row = [name, clk.show(tc)]
+        row = [name, tc]
         if not nxt:
-            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [best_loc])
-        elif depth >= a.depth_limit:
-            sources.append(["SOURCE?"] + row + [best_loc])
+            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
+        elif depth >= a.depth:
+            sources.append(["SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
         else:
-            chain.append([depth] + row + [nxt[0][2]])
+            chain.append([depth] + row + [rel_loc(nxt[0][2], _cwd())])
             for rn, hit, _ in nxt:
                 if rn not in seen:
                     visit(rn, hit, depth + 1)
 
     visit(a.sig, t, 0)
-    emit(["depth", "signal", clk.col("changed_at"), "file:line"], chain + sources, a.max)
+    anchor_comment(clk, t, a)
+    rows = chain + sources
+    rel = Rel(clk, a, t, cs, min([r[2] for r in rows] + [t]), t)
+    emit(
+        ["depth", "signal"] + rel.cols("changed") + ["file:line"],
+        ([r[0], r[1]] + rel.tcells(r[2]) + [r[3]] for r in rows),
+        a.max,
+    )
 
 
 def _split_reads(reads):
@@ -989,6 +1789,7 @@ def walk_upstream(
     radix="hex",
     budget=0,
     trunc=None,
+    seen_reads=None,
 ):
     """Walk the KDB driver graph upstream of `sig`.
     t=None: static, breadth-first over all data reads (path).
@@ -1031,7 +1832,7 @@ def walk_upstream(
             done.add(name)
             main, reads, is_reg, ctrl, has, data = info[name]
             if not has:
-                sys.stderr.write(NO_DRV_HINT % name)
+                core.note((NO_DRV_HINT % name).strip())
             kind = _kind(is_reg, bool(reads))
             stage = dist[name]
             rows.append(
@@ -1074,10 +1875,11 @@ def walk_upstream(
         s = resolve_sig(f, name)
         tc = last_change(s, tprobe)
         val = value_at(s, tprobe)
-        main, reads, is_reg, ctrl, has, _ = _drv_info(name)
+        main, reads, is_reg, ctrl, has, data = _drv_info(name)
         if not has:
-            sys.stderr.write(NO_DRV_HINT % name)
+            core.note((NO_DRV_HINT % name).strip())
         text = main[2] if main else ""
+        locs = _locs([r for r in data if r[3]] or data)
         kind = _kind(is_reg, bool(reads))
         tin = (tc - 1 if tc > 0 else tc) if kind == "reg" else tc
         if kind == "reg" and not (prev and _vec_base(prev) == _vec_base(name)):
@@ -1151,10 +1953,14 @@ def walk_upstream(
                 "expected": exp,
                 "actual": act,
                 "note": ",".join(note),
+                "locs": locs,
             }
         )
         if name in stop or kind == "src" or stage >= max_stages:
             break
+        if seen_reads is not None:  # every name a stage could follow (--follow note)
+            seen_reads.update(cand)
+            seen_reads.update(ctrl_c)
         nxt = next((x for x in follow if x in cand or x in ctrl_c), None) or up
         if nxt is None or nxt in seen:
             break
@@ -1169,14 +1975,14 @@ def _budget(a):
 
 
 def cmd_path(f, clk, a):
-    open_sig(f, a.sig)
+    reject_obj(open_sig(f, a.sig))
     load_kdb(a)
     trunc = []
     rows = walk_upstream(f, a.sig, None, a.max_stages, budget=_budget(a), trunc=trunc)
     emit(
         ["stage", "kind", "signal", "file:line", "statement", "ctrl"],
         [
-            [r["stage"], r["kind"], r["signal"], r["loc"], r["stmt"], r["ctrl"]]
+            [r["stage"], r["kind"], r["signal"], rel_loc(r["loc"], _cwd()), r["stmt"], r["ctrl"]]
             for r in rows
         ],
         a.max,
@@ -1192,9 +1998,16 @@ def cmd_path(f, clk, a):
 
 
 def cmd_timeline(f, clk, a):
-    open_sig(f, a.sig)
-    _, t = split_at([a.at], clk)
+    reject_obj(open_sig(f, a.sig))
+    need_at(a)
+    need_clk(a)
     clk_sig = open_sig(f, a.clk)
+    for n in (a.follow or []) + (a.stop or []):
+        open_sig(f, n)
+    t = times(f, clk, a, clk_sig).anchor
+    fsdb_comment(f, clk, os.path.join(_cwd(), a.fsdb))
+    anchor_comment(clk, t, a, " period %s" % clk.fmt(_clock_period(f, clk_sig)))
+    seen_reads = set()
     load_kdb(a)
     trunc = []
     rows = walk_upstream(
@@ -1209,29 +2022,30 @@ def cmd_timeline(f, clk, a):
         a.radix,
         budget=_budget(a),
         trunc=trunc,
+        seen_reads=seen_reads,
     )
+    for x in a.follow or []:
+        if x not in seen_reads:
+            core.note("--follow %s: no stage of this chain reads it" % x)
+    prods = [r["produced"] for r in rows if r["produced"] != ""]
+    rel = Rel(clk, a, t, clk_sig, min(prods + [t]), max(prods + [t]))
     emit(
-        [
-            "stage",
-            "kind",
-            "signal",
-            "value",
-            clk.col("produced"),
-            "inputs@produce",
-            "expected_cyc",
-            "actual_cyc",
-            "note",
-        ],
+        ["stage", "kind", "signal", "value", "produced"]
+        + (["produced_rel"] if rel.on else [])
+        + ["inputs@produce", "expected_cyc", "actual_cyc", "loc", "note"],
         [
             [
                 r["stage"],
                 r["kind"],
                 r["signal"],
                 r["value"],
-                clk.show(r["produced"]) if r["produced"] != "" else "",
+            ]
+            + rel.tcells(r["produced"] if r["produced"] != "" else None)
+            + [
                 r["inputs"],
                 r["expected"],
                 r["actual"],
+                rel_loc(r["locs"], _cwd()),
                 r["note"],
             ]
             for r in rows
@@ -1270,12 +2084,15 @@ def cmd_fanin(f, clk, a):
     """SIG and the signals its driver statements read (one level), every
     change in the window, merged in time order (drivers before SIG)."""
     target = open_sig(f, a.sig)
-    b, e = window(f, clk, a)
+    reject_obj(target)
+    cs = _clk_sig(f, a)
+    anchor, b, e = times(f, clk, a, cs)
+    rel = _window_rel(f, clk, a, anchor, cs, b, e)
     load_kdb(a)
     net = _through_ports(f, a.sig, set())
     stmts = [r for r in stmt_rows(lang.trace_driver2(_vec_base(net))) if r[0] != "port"]
     if not stmts:
-        sys.stderr.write(NO_DRV_HINT % net)
+        core.note((NO_DRV_HINT % net).strip())
     own = set([_vec_base(a.sig), _vec_base(net)])
     drv = collections.OrderedDict()  # name -> {"roles": [...], "rows": [...]}
     budget, cut = _budget(a), False
@@ -1298,21 +2115,21 @@ def cmd_fanin(f, clk, a):
     ]
     sigs.append((a.sig, "target", _locs(data or stmts), 1))
     rows = []
-    if b <= f.max_time():
-        for i, (n, role, loc, last) in enumerate(sigs):
-            s = target if last else resolve_sig(f, n)
-            for t, v in iter_changes(s, b, e):
-                rows.append(
-                    (
-                        (t, last, i),
-                        [clk.show(t), n, fmt_val(v, a.radix), role, loc],
-                    )
+    for i, (n, role, loc, last) in enumerate(sigs):
+        s = target if last else resolve_sig(f, n)
+        for t, v in iter_changes(s, b, e):
+            rows.append(
+                (
+                    (t, last, i),
+                    rel.tcells(t) + [n, fmt_val(v, a.radix), role, rel_loc(loc, _cwd())],
                 )
+            )
     rows.sort(key=lambda x: x[0])
     emit(
-        [clk.col("time"), "signal", "value", "role", "file:line"],
+        rel.cols("time") + ["signal", "value", "role", "file:line"],
         [r for _, r in rows],
         a.max,
+        none_in(b, e, clk),
     )
     if net != a.sig:
         sys.stdout.write("via port: %s is driven by %s\n" % (a.sig, net))
@@ -1376,8 +2193,8 @@ def _log_fs(num, unit):
 def _log_text(fs, clk):
     """Femtoseconds -> '245000ps': in the FSDB's unit, or ps without an FSDB."""
     if clk is not None:
-        return clk.text_at(int(round(fs / clk.unit_fs)))
-    return "%sps" % _log_time(fs, None)
+        return clk.fmt(int(round(fs / clk.unit_fs)))
+    return fmt_fs(fs)
 
 
 def _log_time(fs, clk):
@@ -1475,7 +2292,7 @@ def _dut_map(f, a):
     the KDB (S1). {} when the KDB or the instance is unavailable."""
     try:
         load_kdb(a)
-    except SystemExit:
+    except QError:
         return {}
     out = {}
     L = lang.lang_l0
@@ -1575,184 +2392,60 @@ def cmd_errors(f, clk, a):
     base = os.environ.get("FSDBQ_CWD", os.getcwd())
     log = os.path.join(base, a.log)
     if not os.path.isfile(log):
-        raise SystemExit("no such log: %s" % log)
+        raise QError(EXIT_USAGE, "no such log: %s" % log)
     unparsed = []
     with open(log, errors="replace") as fh:
         errs = parse_log(fh.readlines(), clk, unparsed)
     w = sys.stdout.write
+    if f is not None:
+        fsdb_comment(f, clk, os.path.join(base, a.fsdb))
     if clk is None:
-        sys.stderr.write("note: no FSDB, log times assumed in ps\n")
+        core.note("no FSDB, log times assumed in ps")
     if unparsed:
-        sys.stderr.write(
-            "errors: %d UVM_ERROR/FATAL lines not parsed (first: %s)\n"
+        core.note(
+            "%d UVM_ERROR/FATAL lines not parsed (first: %s)"
             % (len(unparsed), unparsed[0].strip())
         )
 
-    unit = clk.unit if clk is not None else "ps"
+    def show(e):
+        """R1: in the FSDB's unit, or (no FSDB) the log's stamp in ps/fs."""
+        return clk.fmt(e["time"]) if clk is not None else fmt_fs(e["fs"])
 
-    def show(t):
-        return clk.show(t) if clk is not None else t
-
-    w("#\ttime_%s\tsev\tid\tcomponent\tchecker\tfields\tmessage\n" % unit)
-    for n, e in enumerate(errs[: a.first], 1):
-        chk = "%s:%d" % (e["file"], e["line"]) if e["file"] else "-"
-        w(
-            "%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n"
-            % (
+    emit(
+        ["row", "time", "sev", "id", "component", "checker", "fields", "message"],
+        (
+            [
                 n,
-                show(e["time"]),
+                show(e),
                 e["sev"],
                 e["id"],
                 e["comp"],
-                chk,
+                "%s:%d" % (e["file"], e["line"]) if e["file"] else "-",
                 e["fields"],
                 e["msg"],
-            )
-        )
+            ]
+            for n, e in enumerate(errs[: a.first], 1)
+        ),
+        0,
+    )
     w("\n")
-    w("id\tcount\tfirst_%s\tlast_%s\n" % (unit, unit))
     ids = collections.OrderedDict()
     for e in errs:
-        ids.setdefault(e["id"], []).append(e["time"])
-    for k, ts in ids.items():
-        w("%s\t%d\t%s\t%s\n" % (k, len(ts), show(min(ts)), show(max(ts))))
+        ids.setdefault(e["id"], []).append(e)
+    emit(
+        ["id", "count", "first", "last"],
+        (
+            [k, len(es), show(min(es, key=lambda x: x["fs"])), show(max(es, key=lambda x: x["fs"]))]
+            for k, es in ids.items()
+        ),
+        0,
+    )
     w("\n")
-    w("vif_signal\tfsdb_path\tdut_signal\tvia\tdut_via\n")
-    if f is not None and errs:
-        for r in _map_signals(f, clk, a, errs[0], os.path.dirname(log)):
-            w("\t".join(r) + "\n")
+    rows = _map_signals(f, clk, a, errs[0], os.path.dirname(log)) if f is not None and errs else []
+    emit(["vif_signal", "fsdb_path", "dut_signal", "via", "dut_via"], rows, 0)
 
 
-# ---------------------------------------------------------------- rc
-
-EXIT_RC_UNRESOLVED = 5
-EXIT_RC_NOCHECK = 4
-RC_MAX_SIGNALS = 40
-RC_TIMEOUT = 120  # S3: load+save ~3.7 s, so max(2 x 3.7, 120)
-RC_RED = "ID_RED5"
-RC_YELLOW = "ID_YELLOW5"
-PLAIN_COLORS = dict(
-    (c, "ID_%s5" % c.upper())
-    for c in ("red", "orange", "yellow", "green", "cyan", "blue", "purple", "gray")
-)
-# a literal id must name a color Verdi has: an unknown one (ID_PINK5) hides the row's name
-_COLOR_ID = re.compile(
-    r"^ID_(%s)[0-9]*$" % "|".join(c.upper() for c in tuple(PLAIN_COLORS) + ("white",))
-)
-# --note layout (docs/rc-comment-spike.md): Verdi draws comment text ~15px per
-# char, 24px per line; layout assumes a 1000px waveform area (docked nWave).
-NOTE_COLOR = "ID_ORANGE5"
-NOTE_WAVE_PX = 1000
-NOTE_CHAR_PX = 15
-NOTE_LINE_PX = 24
-NOTE_MIN_CHARS = 12
-NOTE_ROWS_WARN = 4
-NOTE_VIEW_H_MAX = 1000
-Note = collections.namedtuple("Note", "idx t0 t1 anchor text")
-_NOTE_WHERE = re.compile(r"^(?P<t0>[^@-]+)(?:-(?P<t1>[^@]+))?(?:@(?P<anchor>.+))?$")
-RC_HEAD = """Magic 271485
-Revision Verdi_S-2021.09-SP2-9
-
-; Window Layout <x> <y> <width> <height> <signalwidth> <valuewidth>
-viewPort 0 29 1920 %(vh)d 496 34
-
-; File list:
-; openDirFile [-d delimiter] [-s time_offset] [-rf auto_bus_rule_file] path_name file_name
-openDirFile -d / "" "%(fsdb)s"
-
-; file time scale:
-; fileTimeScale ### s|ms|us|ns|ps
-
-; signal spacing:
-signalSpacing 5
-
-; windowTimeUnit is used for zoom, cursor & marker
-; waveform viewport range
-zoom %(z0).6f %(z1).6f
-cursor %(cur).6f
-marker 0.000000
-
-; user define markers
-; userMarker time_pos marker_name color linestyle
-"""
-RC_MID = """
-; visible top row signal index
-top 0
-; marker line index
-markerPos 1
-
-; event list
-; addEvent event_name event_expression
-; curEvent event_name
-
-
-
-COMPLEX_EVENT_BEGIN
-
-
-COMPLEX_EVENT_END
-
-
-
-; toolbar current search type
-; curSTATUS search_type
-curSTATUS ByChange
-
-
-"""
-RC_TAIL = """
-; getSignalForm Scope Hierarchy Status
-; active file of getSignalForm
-"""
-
-
-def _rc_entry(f, name):
-    """FSDB name -> (rc path, is_bus). Bus names carry their [msb:lsb]."""
-    hdl = f.sig_by_name(name)
-    if hdl is None:
-        m = _SEL.match(name)
-        if m and f.sig_by_name(m.group(1)) is not None:
-            name, hdl = m.group(1), f.sig_by_name(m.group(1))
-    rng, bus = "", False
-    if hdl is not None and hdl.range_size() > 1 and not hdl.has_member():
-        m = _SEL.match(name)
-        if not (m and m.group(3) is not None):  # 'rd_ptr[1:0]' already carries it
-            rng = "[%d:%d]" % (hdl.left_range(), hdl.right_range())
-        bus = True
-    return "/" + name.replace(".", "/") + rng, bus
-
-
-def _read_timeline(path, clk):
-    """Timeline TSV -> row dicts, columns read by header name; "produced" in
-    ticks. produced_<unit> (fs..s) is converted; a bare "produced" column (TSVs
-    written before times carried a unit) already holds ticks."""
-    with open(path) as fh:
-        lines = fh.read().split("\n")
-    hdr = None
-    rows = []
-    for ln in lines:
-        c = ln.split("\t")
-        if hdr is None:
-            if "stage" in c and "signal" in c:
-                hdr = c
-            continue
-        if len(c) < len(hdr) or not c[0].strip().lstrip("-").isdigit():
-            continue
-        r = dict(zip(hdr, c))
-        r["stage"] = int(r["stage"])
-        pcol = next((h for h in hdr if h == "produced" or (h.startswith("produced_") and h[9:] in _UNIT_FS)), None)
-        try:
-            v = float(r[pcol])
-            if pcol == "produced":
-                r["produced"] = int(round(v))
-            else:
-                r["produced"] = int(round(v * _UNIT_FS[pcol[9:]] / clk.unit_fs))
-        except (KeyError, TypeError, ValueError):
-            r["produced"] = None
-        rows.append(r)
-    if hdr is None:
-        raise SystemExit("not a timeline TSV: %s" % path)
-    return rows
+# ---------------------------------------------------------------- rc (moved to fsdbrc)
 
 
 def _clock_period(f, clk_sig):
@@ -1768,507 +2461,9 @@ def _clock_period(f, clk_sig):
         span *= 10
 
 
-def clean_note_text(text, idx):
-    """--note text -> what Verdi can show: ASCII only, no double quotes, one line."""
-    s = text.replace('"', "'")
-    s = re.sub(r"[\t\r\n\v\f]", " ", s).strip()
-    if any(ord(c) > 126 for c in s):
-        sys.stderr.write(
-            "rc: note %d has non-ASCII text, Verdi cannot show it; replaced with ?\n" % idx
-        )
-        s = "".join(c if ord(c) <= 126 else "?" for c in s)
-    s = "".join(c for c in s if ord(c) >= 32)
-    return s
-
-
-def parse_notes(pairs, f, clk):
-    """[[WHERE, TEXT], ...] from --note -> [Note]. WHERE = T or T1-T2, then
-    an optional @ANCHOR (signal or group-name prefix)."""
-    notes = []
-    for i, (where, text) in enumerate(pairs or [], 1):
-        m = _NOTE_WHERE.match(where.strip())
-        if not m:
-            raise SystemExit("rc: note %d: bad WHERE %r (use T, T1-T2, optionally @SIGNAL or @GROUP)" % (i, where))
-        t0 = parse_time(m.group("t0"), clk)
-        t1 = parse_time(m.group("t1"), clk) if m.group("t1") else None
-        for t in (t0, t1):
-            if t is not None and not (f.min_time() <= t <= f.max_time()):
-                raise SystemExit(
-                    "rc: note %d: time %s outside the FSDB (%s..%s)"
-                    % (i, clk.text_at(t), clk.text_at(f.min_time()), clk.text_at(f.max_time()))
-                )
-        if t1 is not None and t1 <= t0:
-            raise SystemExit("rc: note %d: range end must be after its start" % i)
-        s = clean_note_text(text, i)
-        if not s:
-            raise SystemExit("rc: note %d: empty text" % i)
-        anchor = m.group("anchor").strip() if m.group("anchor") else None
-        notes.append(Note(i, t0, t1, anchor, s))
-    return notes
-
-
-def parse_colors(specs, groups):
-    """--color COLOR=s1,s2 list -> {rc signal name: Verdi color id}; the last
-    one wins. Exit 1 on a bad COLOR, 2 on a signal the rc does not show."""
-    have = [s for g in groups for s in g[1]]
-    colors = {}
-    for spec in specs or []:
-        if "=" not in spec:
-            raise SystemExit("bad --color %r (use COLOR=sig1,sig2)" % spec)
-        c, sl = spec.split("=", 1)
-        c = c.strip()
-        cid = PLAIN_COLORS.get(c.lower()) or (c if _COLOR_ID.match(c) else None)
-        if cid is None:
-            raise SystemExit(
-                "bad --color COLOR %r (use %s or ID_...)" % (c, "|".join(PLAIN_COLORS))
-            )
-        for s in (x.strip() for x in sl.split(",")):
-            if not s:
-                continue
-            if s not in have:
-                leaf = re.sub(r"\[[^\]]*\]$", "", s).rsplit(".", 1)[-1]
-                near = [h for h in collections.OrderedDict.fromkeys(have)
-                        if re.sub(r"\[[^\]]*\]$", "", h).rsplit(".", 1)[-1] == leaf][:5]
-                sys.stderr.write(
-                    "rc: --color: %s is not in the rc; add it to a --group (e.g. EVIDENCE) to color it\n" % s
-                )
-                if near:
-                    sys.stderr.write("rc signals named %s: %s\n" % (leaf, " ".join(near)))
-                raise SystemExit(EXIT_NOT_FOUND)
-            colors[s] = cid
-    return colors
-
-
-def resolve_note_anchor(f, note, groups):
-    """Where a note goes: ("story", None), ("signal", rc signal name: its
-    first occurrence), ("group", group name: its end; a prefix that ends at a
-    space), ("added", FSDB signal the rc lacks: added to BUG STORY)."""
-    a = note.anchor
-    if a is None or a == "BUG STORY":
-        return ("story", None)
-    for g in groups:
-        for s in g[1]:
-            m = _SEL.match(s)
-            if s == a or (m and m.group(1) == a):
-                return ("signal", s)
-    for g in groups:
-        if g[0] == a or g[0].startswith(a + " "):
-            return ("group", g[0])
-    if resolve_sig(f, a) is not None:
-        return ("added", a)
-    sys.stderr.write(
-        "rc: note %d: no signal or group '%s'; groups: %s\n"
-        % (note.idx, a, " | ".join(g[0] for g in groups))
-    )
-    die_not_found(f, a)
-
-
-def _note_legend(kind, key):
-    if kind == "story":
-        return "story"
-    if kind == "group":
-        return "note"
-    return "^ " + key.rsplit(".", 1)[-1]
-
-
-def _wrap_lines(text, chars):
-    """Lines Verdi needs for text wrapped at word boundaries, chars per line."""
-    chars = max(1, chars)
-    lines, cur = 1, 0
-    for w in text.split(" "):
-        while len(w) > chars:  # a word longer than a line breaks anywhere
-            if cur:
-                lines, cur = lines + 1, 0
-            w = w[chars:]
-            lines += 1
-        need = len(w) + (1 if cur else 0)
-        if cur + need > chars:
-            lines, cur = lines + 1, len(w)
-        else:
-            cur += need
-    return lines
-
-
-def _note_box(kind, l, r, a, txt, chars):
-    h = NOTE_LINE_PX * _wrap_lines(txt, chars) + 12
-    return dict(t=kind, l=int(l), r=int(r), a=None if a is None else int(a), h=h, dy=h + 5, txt=txt)
-
-
-def _point_box(a, txt, px, z1):
-    """ATTACHED box pointing at tick a: right of it, or left when it would
-    run past the right edge of the first view."""
-    chars = min(len(txt), 30)
-    w = (chars * NOTE_CHAR_PX + 10) / px
-    g = 20 / px
-    l, r = a + g, a + g + w
-    if r > z1:
-        r, l = a - g, a - g - w
-    return _note_box("ATTACHED", l, r, a, txt, chars)
-
-
-def layout_notes(notes, anchors, z0, z1):
-    """{(kind, key): [row, ...]}, row = [box, ...], box = dict(t, l, r, a, h,
-    dy, txt). Sized for the first view (zoom z0..z1 over NOTE_WAVE_PX pixels);
-    boxes that overlap in time go to the next row of the same anchor."""
-    px = NOTE_WAVE_PX / float(max(1, z1 - z0))
-    pad = 5 / px
-    rows = collections.OrderedDict()
-    for n, an in zip(notes, anchors):
-        if n.t1 is None:
-            boxes = [_point_box(n.t0, n.text, px, z1)]
-        else:
-            chars = int(((n.t1 - n.t0) * px - 10) // NOTE_CHAR_PX)
-            if chars >= NOTE_MIN_CHARS:
-                boxes = [_note_box("SQUARE", n.t0, n.t1, None, n.text, chars)]
-            else:  # too narrow for text: mark the range, put the text beside it
-                tag = "[%d]" % n.idx
-                boxes = [
-                    _note_box("PERIOD", n.t0, n.t1, None, tag, len(tag)),
-                    _point_box((n.t0 + n.t1) // 2, "%s %s" % (tag, n.text), px, z1),
-                ]
-        lst = rows.setdefault(an, [])
-        for b in boxes:
-            x0 = min(b["l"], b["a"] if b["a"] is not None else b["l"]) - pad
-            x1 = max(b["r"], b["a"] if b["a"] is not None else b["r"]) + pad
-            for row in lst:
-                if all(x1 <= o["_x0"] or o["_x1"] <= x0 for o in row):
-                    break
-            else:
-                row = []
-                lst.append(row)
-            b["_x0"], b["_x1"] = x0, x1
-            row.append(b)
-    return rows
-
-
-def note_rows_text(legend, rows):
-    """CMT_NODE blocks for one anchor (format as Verdi re-saves it)."""
-    out = []
-    for row in rows:
-        rh = max(b["h"] for b in row) + 20
-        out.append('CMT_NODE_BEGIN\n-legendcmt  "%s"  -color %s -h %d\n' % (legend, NOTE_COLOR, rh))
-        for b in row:
-            att = (" -a %d -ady %d" % (b["a"], rh // 2)) if b["t"] == "ATTACHED" else ""
-            out.append(
-                'CMT_BOX  -txt  "%s"  -t %s  -l %d -r %d -dy %d -h %d%s -lock on\n'
-                % (b["txt"], b["t"], b["l"], b["r"], b["dy"], b["h"], att)
-            )
-        out.append("CMT_NODE_END\n")
-    return "".join(out)
-
-
-def gen_rc(f, clk, a, base):
-    """Build the rc text for the parsed args (see cmd_rc)."""
-    notes = parse_notes(getattr(a, "note", None), f, clk)
-    clk_sig = open_sig(f, a.clk)
-    period = _clock_period(f, clk_sig)
-    markers = []  # (ticks, label)
-    for m in a.marker or []:
-        if ":" not in m:
-            raise SystemExit("bad --marker %r (use <time>:<label>)" % m)
-        t, label = m.split(":", 1)
-        markers.append((parse_time(t, clk), label.strip().replace(" ", "_")))
-    prio = {"first_error": 0, "divergence": 1}
-    markers = sorted(markers, key=lambda x: prio.get(x[1], 2))
-    if len(markers) > 3:
-        sys.stderr.write(
-            "rc: %d markers given, kept 3; dropped: %s\n"
-            % (len(markers), " ".join("%s@%s" % (lab, clk.text_at(t)) for t, lab in markers[3:]))
-        )
-        markers = markers[:3]
-    mt = dict((lab, t) for t, lab in reversed(markers))
-
-    groups = []  # [name, [signal names], red?, mandatory?]
-    # A signal may appear in several groups (a group never loses a signal it
-    # owns); only repeats inside one group are removed.
-
-    def add_group(name, sigs, red=False, essential=True, opt=()):
-        """opt: signals listed after `sigs` that are second-tier trimmable."""
-        out = []
-        for s in list(sigs) + list(opt):
-            if s not in out:
-                out.append(s)
-        if not out:
-            return
-        n, k = name, 2
-        while any(g[0] == n for g in groups):
-            n, k = "%s #%d" % (name, k), k + 1
-        groups.append([n, out, red, essential, set(opt) - set(sigs)])
-
-    def inputs_of(r):
-        res = []
-        for item in r.get("inputs@produce", "-").split(","):
-            nm = item.split("=")[0].strip()
-            if nm and nm != "-":
-                res.append(nm)
-        return res
-
-    add_group("CLK_RST", [a.clk] + ([a.rst] if a.rst else []))
-
-    if a.log:
-        log = os.path.join(base, a.log)
-        if not os.path.isfile(log):
-            raise SystemExit("no such log: %s" % log)
-        with open(log, errors="replace") as fh:
-            errs = parse_log(fh.readlines(), clk)
-        if errs:
-            e = errs[0]
-            rows = _map_signals(f, clk, a, e, os.path.dirname(log))
-            sigs = []
-            for r in rows:
-                sigs += [r[1]] + ([r[2]] if r[2] != "-" else [])
-            add_group("ERROR %s @%s" % (e["id"], clk.text_at(e["time"])), sigs, essential=False)
-
-    tls = []
-    for tl in a.timeline or []:
-        p = os.path.join(base, tl)
-        if not os.path.isfile(p):
-            raise SystemExit("no such timeline: %s" % p)
-        tls.append(_read_timeline(p, clk))
-    allrows = [r for rows in tls for r in rows]
-
-    div_stage, div_rows = None, []
-    if "divergence" in mt:
-        hit = [r for r in allrows if r["produced"] == mt["divergence"]]
-        if hit:
-            div_stage = max(r["stage"] for r in hit)
-            div_rows = [r for r in allrows if r["stage"] == div_stage]
-        else:
-            sys.stderr.write(
-                "rc: divergence marker @%s matches no timeline row's produced "
-                "time; DIVERGENCE and ROOT CAUSE groups omitted\n" % clk.text_at(mt["divergence"])
-            )
-            seen, cand = set(), []
-            for r in sorted((r for r in allrows if r["produced"] is not None), key=lambda r: -r["produced"]):
-                if r["signal"] not in seen:
-                    seen.add(r["signal"])
-                    cand.append("%s@%s" % (r["signal"], clk.text_at(r["produced"])))
-            if cand:
-                sys.stderr.write("rc:   rows produced: %s%s\n" % (" ".join(cand[:8]), " ..." if len(cand) > 8 else ""))
-            sys.stderr.write(
-                "rc:   set the marker to the divergence signal's produced time above (a value held wrong "
-                "keeps its earlier time); if its row is missing or produced too early, tee a timeline "
-                "of it, rerun drivers/value on it, then rc\n"
-            )
-
-    for rows in tls:
-        for st in sorted(set(r["stage"] for r in rows), reverse=True):
-            sr = [r["signal"] for r in rows if r["stage"] == st]
-            scopes = []
-            for s in sr:
-                sc = s.rsplit(".", 1)[0] if "." in s else s
-                if sc not in scopes:
-                    scopes.append(sc)
-            ins = [i for r in rows if r["stage"] == st for i in inputs_of(r)]
-            add_group("STAGE %d %s" % (st, ",".join(scopes)), sr, opt=ins)
-
-    if div_rows:
-        sigs = []
-        for r in div_rows:
-            sigs.append(r["signal"])
-            sigs += inputs_of(r)
-        add_group(">> DIVERGENCE stage %d" % div_stage, sigs, red=True)
-        title = None
-        try:
-            load_kdb(a, quiet=True)
-            for r in div_rows:
-                if r["produced"] != mt["divergence"]:
-                    continue
-                data = [d for d in _drv_info(r["signal"])[5] if ":" in d[1]]
-                if not data:
-                    continue
-                with_reads = [d for d in data if d[3]]
-                if len(with_reads) == 1:
-                    fn, ln = with_reads[0][1].rsplit(":", 1)
-                    title = "ROOT CAUSE %s:%s" % (os.path.basename(fn), ln)
-                else:  # several assignments: the bug may be any of them
-                    title = "ROOT CAUSE %s (%d stmts: %s)" % (
-                        r["signal"],
-                        len(data),
-                        _locs(data, base=True),
-                    )
-                break
-        except SystemExit:
-            title = None
-            sys.stderr.write("rc: no KDB, ROOT CAUSE group skipped\n")
-        if title:
-            add_group(title, sigs)
-
-    extra = []
-    for g in a.group or []:
-        if "=" not in g:
-            raise SystemExit("bad --group %r (use NAME=sig1,sig2)" % g)
-        nm, sl = g.split("=", 1)
-        extra.append((nm, [s.strip() for s in sl.split(",") if s.strip()]))
-    extra.sort(key=lambda x: 0 if x[0].startswith("ROOT CAUSE") else 1)
-    for nm, sl in extra:
-        add_group(nm, sl)
-
-    # Cap at RC_MAX_SIGNALS unique signals. Mandatory: everything except the
-    # ERROR group (tier 1, trimmed first) and stage inputs that no mandatory
-    # group lists (tier 2, trimmed next); both are cut from the end.
-    dropped = []
-    mand = set()
-    for g in groups:
-        if g[3]:
-            mand.update(s for s in g[1] if s not in g[4])
-    tier2 = [s for g in groups if g[3] for s in g[1] if s in g[4] and s not in mand]
-    tier1 = [s for g in groups if not g[3] for s in g[1] if s not in mand]
-    trim = list(collections.OrderedDict.fromkeys(tier2 + tier1))
-    total = len(mand) + len(trim)
-    if total > RC_MAX_SIGNALS:
-        dropped = trim[max(0, RC_MAX_SIGNALS - len(mand)) :]
-        for g in groups:
-            g[1] = [x for x in g[1] if x not in dropped]
-        groups = [g for g in groups if g[1]]
-        if dropped:
-            sys.stderr.write(
-                "rc: %d signals > %d, dropped %d: %s\n"
-                % (total, RC_MAX_SIGNALS, len(dropped), " ".join(dropped))
-            )
-        if len(mand) > RC_MAX_SIGNALS:
-            sys.stderr.write(
-                "rc: %d mandatory signals exceed %d, kept all\n"
-                % (len(mand), RC_MAX_SIGNALS)
-            )
-
-    anchors = [resolve_note_anchor(f, n, groups) for n in notes]
-    if notes:
-        added = []
-        for kind, key in anchors:
-            if kind == "added" and key not in added:
-                added.append(key)
-        groups.insert(0, ["BUG STORY", added, False, True, set()])
-    colors = parse_colors(getattr(a, "color", None), groups)
-
-    # zoom / cursor
-    prod = [r["produced"] for r in allrows if r["produced"] is not None]
-    prod += [t for n in notes for t in (n.t0, n.t1) if t is not None]
-    lo = min(prod) if prod else f.min_time()
-    hi = max([t for t, _ in markers] + prod) if (markers or prod) else f.max_time()
-    z0, z1 = max(f.min_time(), lo - 5 * period), hi + 5 * period
-    cur = mt.get("first_error", 0)
-
-    fsdb = os.path.abspath(os.path.join(base, a.fsdb))
-    nrows = layout_notes(notes, anchors, z0, z1) if notes else {}
-    nrow_total = sum(len(v) for v in nrows.values())
-    if nrow_total > NOTE_ROWS_WARN:
-        sys.stderr.write("rc: %d note rows; the first view may not show the signals\n" % nrow_total)
-    # docked height = BUG STORY (story rows, added signals and their rows) on top of the default
-    story_rows = list(nrows.get(("story", None), []))
-    for s in (groups[0][1] if notes else []):
-        story_rows += nrows.get(("added", s), [])
-    vh = 489 + 25 * (len(groups[0][1]) if notes else 0)
-    vh += sum(max(b["h"] for b in row) + 20 for row in story_rows)
-    vh = min(NOTE_VIEW_H_MAX, vh)
-    out = [RC_HEAD % {"fsdb": fsdb, "z0": z0, "z1": z1, "cur": cur, "vh": vh}]
-    cols = {"divergence": RC_RED}
-    for t, lab in markers:
-        out.append(
-            "userMarker %d %s %s long_dashed\n" % (t, lab, cols.get(lab, RC_YELLOW))
-        )
-    out.append(RC_MID)
-    done = set()
-
-    def emit_notes(key):
-        if key in nrows and key not in done:
-            done.add(key)
-            out.append(note_rows_text(_note_legend(*key), nrows[key]))
-
-    first = True
-    for gi, (name, sigs, red, _, _) in enumerate(groups):
-        out.append('addGroup "%s"\n' % name)
-        if first:
-            out.append('activeDirFile "" "%s"\n' % fsdb)
-            first = False
-        story = bool(notes) and gi == 0
-        if story:
-            emit_notes(("story", None))
-        for s in sigs:
-            path, bus = _rc_entry(f, s)
-            cid = colors.get(s) or (RC_RED if red else None)
-            opt = ("-c %s -ls solid -lw 1 " % cid) if cid else ""
-            out.append(
-                "addSignal %s-h 25 %s%s\n"
-                % (opt, "-UNSIGNED -HEX " if bus else "", path)
-            )
-            emit_notes(("added", s) if story else ("signal", s))
-        if not story:
-            emit_notes(("group", name))
-    if dropped:
-        out.append(
-            "; dropped (more than %d signals): %s\n"
-            % (RC_MAX_SIGNALS, " ".join(dropped))
-        )
-    out.append(RC_TAIL)
-    return "".join(out)
-
-
-_CMT_TXT = re.compile(r'^CMT_BOX\s+-txt\s+"([^"]*)"\s+-t\s+(\S+)')
-
-
-def parse_rc(text):
-    """rc text -> (signal paths without bus ranges, [(time, marker name)],
-    [(note text, box type)]; a CMT_BOX without quoted text gives (None, None))."""
-    sigs, marks, notes, scope = [], [], [], ""
-    for ln in text.splitlines():
-        t = ln.split()
-        if not t:
-            continue
-        if t[0] == "CMT_BOX":
-            m = _CMT_TXT.match(ln)
-            notes.append((m.group(1), m.group(2)) if m else (None, None))
-            continue
-        if t[0] == "addSignal" and len(t) >= 2:
-            name = re.sub(r"\[\d+:\d+\]$", "", t[-1])
-            if "-holdScope" in t[1:-1]:
-                name = scope + "/" + name
-            scope = name.rsplit("/", 1)[0]
-            sigs.append(name)
-        elif t[0] == "userMarker" and len(t) >= 3:
-            try:
-                marks.append((int(float(t[1])), t[2]))
-            except ValueError:
-                pass
-    return sigs, marks, notes
-
-
-def _pick_display():
-    start = os.getpid() % 80
-    for k in range(80):
-        n = 120 + (start + k) % 80
-        if not os.path.exists("/tmp/.X%d-lock" % n) and not os.path.exists(
-            "/tmp/.X11-unix/X%d" % n
-        ):
-            yield n
-
-
-_PRCTL = []
-
-
-def _die_with_parent():
-    """preexec_fn: PR_SET_PDEATHSIG(SIGKILL), so a child never outlives
-    fsdbq even when fsdbq itself is SIGKILLed."""
-    if _PRCTL:
-        _PRCTL[0](1, 9)  # PR_SET_PDEATHSIG = 1, SIGKILL = 9
-
-
-_STOP = []  # TERM/HUP/INT seen while rc --check ran: --serve exits after the command
-
-
-def _exit_on_signal(signum, frame):
-    _STOP.append(signum)
-    raise SystemExit(128 + signum)  # unwinds through run_verdi's finally
-
-
-def _note_signal(signum, frame):
-    _STOP.append(signum)  # during cleanup: remember it, do not interrupt
-
-
 # Cancelling a --serve command: SIGUSR1 raises _Cancelled at the next bytecode,
 # except inside `with _NoCancel()`, where it waits for the block to end, so an
-# FSDB handle is never left half-registered and run_verdi's cleanup is never
-# cut short.
+# FSDB handle is never left half-registered.
 _CANCEL = {"armed": False, "hold": 0, "pending": False}
 
 
@@ -2303,406 +2498,11 @@ class _NoCancel(object):
             raise _Cancelled()
 
 
-def run_verdi(fsdb, rc):
-    """Load fsdb+rc in headless Verdi, return the re-saved rc text or None
-    when Verdi could not be run (caller exits 4). Xvfb and Verdi run in their
-    own process groups; SIGTERM/SIGHUP/SIGINT to fsdbq and fsdbq's own death
-    both take them down (no orphaned Xvfb, no Verdi holding a licence)."""
-    import shutil
-    import signal
-    import subprocess
-    import tempfile
-    import time
-
-    if not _PRCTL:
-        try:
-            import ctypes
-
-            _PRCTL.append(ctypes.CDLL("libc.so.6", use_errno=True).prctl)
-        except (OSError, AttributeError):
-            pass
-    here = os.path.dirname(os.path.abspath(__file__))
-    tcl = os.path.join(here, "rc_check.tcl")
-    if not os.path.isfile(tcl):
-        sys.stderr.write("rc check unavailable: %s missing (reinstall fsdbq)\n" % tcl)
-        return None
-    vhome = os.environ.get("VERDI_HOME") or os.environ.get("NOVAS_HOME") or ""
-    verdi = os.path.join(vhome, "bin", "verdi")
-    if not os.path.isfile(verdi):
-        verdi = shutil.which("verdi")
-    if not verdi or not shutil.which("Xvfb"):
-        sys.stderr.write("rc check unavailable: verdi or Xvfb not found\n")
-        return None
-    sigs = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
-    old = dict((sg, signal.signal(sg, _exit_on_signal)) for sg in sigs)
-    work = tempfile.mkdtemp(prefix="fsdbq_rc.")
-    export = os.path.join(work, "out.rc")
-    procs, locks = [], []
-    res = None
-    try:
-        disp = None
-        for n in _pick_display():
-            xv = subprocess.Popen(
-                ["Xvfb", ":%d" % n, "-screen", "0", "1920x1200x24", "-nolisten", "tcp"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                preexec_fn=_die_with_parent,
-            )
-            procs.append(xv)
-            for _ in range(100):
-                if xv.poll() is not None or os.path.exists("/tmp/.X11-unix/X%d" % n):
-                    break
-                time.sleep(0.1)
-            if xv.poll() is None and os.path.exists("/tmp/.X11-unix/X%d" % n):
-                disp = n
-                # only the display whose Xvfb we started is ours to clean up
-                locks.append("/tmp/.X%d-lock" % n)
-                break
-        if disp is None:
-            sys.stderr.write("rc check unavailable: Xvfb did not start\n")
-            return None
-        env = dict(os.environ)
-        lic = os.environ.get("FSDBQ_VERDI_LICENSE") or os.environ.get(
-            "SNPSLMD_LICENSE_FILE", ""
-        )
-        if lic:
-            env["SNPSLMD_LICENSE_FILE"] = lic
-            env["LM_LICENSE_FILE"] = lic
-        env["DISPLAY"] = ":%d" % disp
-        env["FSDBQ_RC_OUT"] = export
-        env.pop("PYTHONPATH", None)
-        vlog = open(os.path.join(work, "verdi.out"), "w")
-        vp = subprocess.Popen(
-            [verdi, "-ssf", fsdb, "-sswr", rc, "-play", tcl, "-nologo"],
-            cwd=work,
-            env=env,
-            stdout=vlog,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            preexec_fn=_die_with_parent,
-        )
-        procs.append(vp)
-        deadline = time.time() + RC_TIMEOUT
-        while time.time() < deadline:
-            if os.path.exists(export):
-                txt = open(export).read()
-                if "active file of getSignalForm" in txt:
-                    res = txt
-                    break
-            if vp.poll() is not None and not os.path.exists(export):
-                break
-            time.sleep(0.2)
-        if res is None:
-            tail = ""
-            try:
-                tail = open(os.path.join(work, "verdi.out")).read()[-400:]
-            except (IOError, OSError):
-                pass
-            sys.stderr.write(
-                "rc check unavailable: Verdi produced no rc (%s)\n"
-                % tail.strip().replace("\n", " | ")
-            )
-    finally:
-        with _NoCancel():
-            for sg in sigs:  # a second signal must not cut the cleanup short
-                signal.signal(sg, _note_signal)
-            # only groups whose leader is still running: a reaped pid may be reused
-            live = [p for p in reversed(procs) if p.poll() is None]
-            for p in live:
-                try:
-                    os.killpg(p.pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            if live:
-                time.sleep(0.3)
-            for p in live:
-                # not polled since: a leader that died on SIGTERM is an unreaped
-                # zombie, so its pgid is still ours and catches leftover members
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                try:
-                    p.wait()
-                except OSError:
-                    pass
-            for lk in locks:
-                for path in (
-                    lk,
-                    lk.replace("/tmp/.X", "/tmp/.X11-unix/X").replace("-lock", ""),
-                ):
-                    try:
-                        os.remove(path)
-                    except OSError:
-                        pass
-            shutil.rmtree(work, ignore_errors=True)
-            for sg, h in old.items():
-                signal.signal(sg, h)
-    return res
-
-
-def verify_rc(fsdb, rcfile, clk=None):
-    """Section 4.3 check: load rcfile in Verdi, compare what it kept with what
-    the file asked for. Prints three lines; exits 5 / 4 as documented."""
-    with open(rcfile) as fh:
-        want_s, want_m, want_n = parse_rc(fh.read())
-    got = run_verdi(fsdb, rcfile)
-    if got is None:
-        raise SystemExit(EXIT_RC_NOCHECK)
-    got_s, got_m, got_n = parse_rc(got)
-    # notes: (text, box type) multiset; Verdi keeps a box of unknown type as
-    # APERIOD, so the type is what shows a box it could not read
-    pool = collections.Counter(n for n in got_n if n[0] is not None)
-    missn = []
-    for n in want_n:
-        if n[0] is not None and pool[n] > 0:
-            pool[n] -= 1
-        else:
-            missn.append(n)
-    gs, gm = set(got_s), set(t for t, _ in got_m)
-    ws = list(collections.OrderedDict.fromkeys(want_s))
-    wm = list(collections.OrderedDict.fromkeys(want_m))
-    miss = [s for s in ws if s not in gs]
-    missm = [(t, n) for t, n in wm if t not in gm]
-    w = sys.stdout.write
-    w("resolved\t%d/%d\n" % (len(ws) - len(miss), len(ws)))
-    w("markers\t%d/%d\n" % (len(wm) - len(missm), len(wm)))
-    w("notes\t%d/%d\n" % (len(want_n) - len(missn), len(want_n)))
-    bad = (
-        [s.strip("/").replace("/", ".") for s in miss]
-        + ["marker:%s@%s" % (n, clk.text_at(t) if clk is not None else t) for t, n in missm]
-        + ['note:"%s"' % (n[0] or "")[:30] for n in missn]
-    )
-    w("unresolved\t%s\n" % (" ".join(bad) if bad else "(none)"))
-    sys.stdout.flush()
-    if bad:
-        raise SystemExit(EXIT_RC_UNRESOLVED)
-
-
-def cmd_rc(f, clk, a):
-    base = os.environ.get("FSDBQ_CWD", os.getcwd())
-    fsdb = os.path.abspath(os.path.join(base, a.fsdb))
-    if a.verify:
-        verify_rc(fsdb, os.path.join(base, a.verify), clk)
-        return
-    if not a.timeline or not a.clk or not a.out:
-        raise SystemExit("rc needs --timeline, --clk and -o (or --verify RCFILE)")
-    text = gen_rc(f, clk, a, base)
-    out = os.path.join(base, a.out)
-    with open(out, "w") as fh:
-        fh.write(text)
-    sys.stderr.write("wrote %s\n" % out)
-    if a.check:
-        verify_rc(fsdb, out, clk)
-
-
-def build_parser():
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("fsdb", help="FSDB file")
-    common.add_argument(
-        "--max",
-        type=int,
-        default=200,
-        help="max data rows (0 = unlimited, default 200)",
-    )
-    common.add_argument(
-        "--bin",
-        dest="radix",
-        action="store_const",
-        const="bin",
-        default="hex",
-        help="binary values",
-    )
-    win = argparse.ArgumentParser(add_help=False)
-    win.add_argument("-b", help="window begin (e.g. 100ns)")
-    win.add_argument("-e", help="window end")
-
-    p = argparse.ArgumentParser(
-        prog="fsdbq",
-        description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-    )
-    sub = p.add_subparsers(dest="cmd")
-    sp = sub.add_parser("info", parents=[common], help="time range, unit, tops")
-    sp.set_defaults(fn=cmd_info)
-    sp = sub.add_parser("scopes", parents=[common], help="scope hierarchy")
-    sp.add_argument("scope", nargs="?")
-    sp.add_argument("--depth", type=int)
-    sp.set_defaults(fn=cmd_scopes)
-    sp = sub.add_parser(
-        "sigs", parents=[common], help="signals under a scope (recursive)"
-    )
-    sp.add_argument("scope")
-    sp.add_argument("--grep", help="regex on full name")
-    sp.add_argument("--depth", type=int)
-    sp.set_defaults(fn=cmd_sigs)
-    sp = sub.add_parser("value", parents=[common], help="values at one time: SIG... @t")
-    sp.add_argument("items", nargs="+", metavar="SIG|@t")
-    sp.set_defaults(fn=cmd_value)
-    sp = sub.add_parser(
-        "changes", parents=[common, win], help="transitions of one signal"
-    )
-    sp.add_argument("sig")
-    sp.set_defaults(fn=cmd_changes)
-    sp = sub.add_parser(
-        "sample",
-        parents=[common, win],
-        help="per-rising-edge table (value just BEFORE the edge)",
-    )
-    sp.add_argument("--clk", required=True)
-    sp.add_argument("--post", action="store_true", help="value just after the edge")
-    sp.add_argument(
-        "--when", help="keep edges where expr holds, e.g. 'a.valid && a.ready'"
-    )
-    sp.add_argument("sigs", nargs="+")
-    sp.set_defaults(fn=cmd_sample)
-    sp = sub.add_parser(
-        "find", parents=[common, win], help="first (or --all) time SIG == V or has X"
-    )
-    sp.add_argument("sig")
-    sp.add_argument("--eq", help="hex value, e.g. 5a")
-    sp.add_argument("--x", action="store_true", help="value contains x/z")
-    sp.add_argument("--all", action="store_true")
-    sp.set_defaults(fn=cmd_find)
-    sp = sub.add_parser(
-        "xscan", parents=[common], help="signals holding x/z at @t, earliest first"
-    )
-    sp.add_argument("scope")
-    sp.add_argument("at", metavar="@t")
-    sp.add_argument("--depth", type=int)
-    sp.set_defaults(fn=cmd_xscan)
-    sp = sub.add_parser(
-        "last-activity",
-        parents=[common],
-        help="last change time per signal, oldest first",
-    )
-    sp.add_argument("scope")
-    sp.add_argument("--recursive", action="store_true")
-    sp.set_defaults(fn=cmd_last_activity)
-    sp = sub.add_parser(
-        "hs", parents=[common, win], help="valid/ready handshake statistics"
-    )
-    sp.add_argument("--clk", required=True)
-    sp.add_argument("--valid", required=True)
-    sp.add_argument("--ready", required=True)
-    sp.set_defaults(fn=cmd_hs)
-    kdb = argparse.ArgumentParser(add_help=False)
-    kdb.add_argument("--kdb", help="simv.daidir (default: next to the FSDB)")
-    tbn = argparse.ArgumentParser(add_help=False)
-    tbn.add_argument("--tb", default="tb_top", help="testbench top (default tb_top)")
-    tbn.add_argument("--vif", help="virtual-interface instance (default <tb>.vif)")
-    tbn.add_argument("--dut", help="DUT instance (default <tb>.dut)")
-    sp = sub.add_parser(
-        "drivers", parents=[common, kdb], help="statements driving SIG (file:line)"
-    )
-    sp.add_argument("sig")
-    sp.set_defaults(fn=cmd_drivers)
-    sp = sub.add_parser(
-        "loads", parents=[common, kdb], help="statements reading SIG (file:line)"
-    )
-    sp.add_argument("sig")
-    sp.set_defaults(fn=cmd_loads)
-    sp = sub.add_parser(
-        "fanin",
-        parents=[common, win, kdb],
-        help="SIG and its driver signals (one level): every change in -b/-e, time order",
-    )
-    sp.add_argument("sig")
-    sp.set_defaults(fn=cmd_fanin)
-    sp = sub.add_parser(
-        "xtrace",
-        parents=[common, kdb],
-        help="follow X on SIG at @t back through drivers to its source",
-    )
-    sp.add_argument("sig")
-    sp.add_argument("at", metavar="@t")
-    sp.add_argument("--depth-limit", dest="depth_limit", type=int, default=20)
-    sp.set_defaults(fn=cmd_xtrace)
-    sp = sub.add_parser(
-        "path",
-        parents=[common, kdb],
-        help="static data upstream of SIG (stages, ctrl) from the KDB",
-    )
-    sp.add_argument("sig")
-    sp.add_argument("--to", help="report register stages to this upstream signal")
-    sp.add_argument("--max-stages", dest="max_stages", type=int, default=8)
-    sp.set_defaults(fn=cmd_path)
-    sp = sub.add_parser(
-        "timeline",
-        parents=[common, kdb],
-        help="one upstream chain of SIG at @t with produce times",
-    )
-    sp.add_argument("sig")
-    sp.add_argument("at", metavar="@t")
-    sp.add_argument("--clk", required=True)
-    sp.add_argument("--follow", action="append", help="switch to this input where read")
-    sp.add_argument("--stop", action="append", help="end the chain at this signal")
-    sp.add_argument("--max-stages", dest="max_stages", type=int, default=8)
-    sp.set_defaults(fn=cmd_timeline)
-    sp = sub.add_parser(
-        "rc",
-        parents=[common, kdb, tbn],
-        help="generate a Verdi signal.rc from timeline TSV(s); --check/--verify load it headless",
-    )
-    sp.add_argument("--timeline", action="append", help="timeline TSV (repeatable)")
-    sp.add_argument("--clk", help="clock signal")
-    sp.add_argument("--rst", help="reset signal")
-    sp.add_argument("--log", help="run.log: add a group for the first error's signals")
-    sp.add_argument(
-        "--group",
-        action="append",
-        metavar="NAME=s1,s2",
-        help="extra group, names written verbatim (repeatable)",
-    )
-    sp.add_argument(
-        "--marker",
-        action="append",
-        metavar="T:LABEL",
-        help="userMarker; labels first_error / divergence are special (max 3)",
-    )
-    sp.add_argument(
-        "--note",
-        nargs=2,
-        action="append",
-        metavar=("WHERE", "TEXT"),
-        help="note: WHERE = T or T1-T2, optional @SIGNAL or @GROUP prefix; ASCII text (repeatable)",
-    )
-    sp.add_argument(
-        "--color",
-        action="append",
-        metavar="COLOR=SIG,...",
-        help="color these signals' rows (%s or ID_...; repeatable)" % "|".join(PLAIN_COLORS),
-    )
-    sp.add_argument("-o", dest="out", help="output rc file")
-    sp.add_argument(
-        "--check", action="store_true", help="load the generated rc in headless Verdi"
-    )
-    sp.add_argument(
-        "--verify",
-        metavar="RCFILE",
-        help="only verify an existing rc (exit 5 unresolved, 4 not run)",
-    )
-    sp.set_defaults(fn=cmd_rc)
-    sp = sub.add_parser(
-        "errors",
-        parents=[tbn],
-        help="UVM/SVA errors of a run.log and the vif signals involved",
-    )
-    sp.add_argument("log", help="simulation run.log")
-    sp.add_argument("--fsdb", help="FSDB (default: novas.fsdb next to the log)")
-    sp.add_argument("--kdb", help="simv.daidir (default: next to the FSDB)")
-    sp.add_argument(
-        "--first", type=int, default=5, help="error rows to list (default 5)"
-    )
-    sp.set_defaults(fn=cmd_errors, log_tool=True)
-    return p
-
-
 class Session(object):
     """npisys and the FSDBs it has open. A plain fsdbq call uses one for a
     single command; --serve keeps one, so the NPI license, the open FSDBs and
-    the loaded KDB (_KDB) carry over from one command to the next."""
+    the loaded KDB (_KDB) carry over from one command to the next (covq
+    commands run in it too, see _run_covq)."""
 
     MAX_FSDB = 4
 
@@ -2749,53 +2549,162 @@ class Session(object):
             waveform.close(f)
         self.fsdbs.clear()
         _KDB.clear()
+        _OBJ.clear()
         if self.up:
             npisys.end()
             self.up = False
 
 
+CMDS = {
+    "info": cmd_info,
+    "scopes": cmd_scopes,
+    "sigs": cmd_sigs,
+    "value": cmd_value,
+    "changes": cmd_changes,
+    "sample": cmd_sample,
+    "find": cmd_find,
+    "xscan": cmd_xscan,
+    "last-activity": cmd_last_activity,
+    "hs": cmd_hs,
+    "objs": cmd_objs,
+    "drivers": cmd_drivers,
+    "loads": cmd_loads,
+    "fanin": cmd_fanin,
+    "xtrace": cmd_xtrace,
+    "path": cmd_path,
+    "timeline": cmd_timeline,
+    "errors": cmd_errors,
+}
+
+
 def main(argv, sess):
-    p = build_parser()
-    a = p.parse_args(argv)
-    if not getattr(a, "fn", None):
-        p.print_help()
+    """Run one command; return its exit code. stdout is buffered and written
+    only when the command succeeds ('# note:'/'#' lines first); a QError
+    writes the spec 7.2 block to stderr and nothing to stdout; any other
+    exception is one 'internal error' line, exit 4 (FSDBQ_DEBUG=1: traceback).
+    SystemExit (argparse -h, rc's own exits) keeps what was printed."""
+    _OBJ_DOWN.clear()
+    core.reset_head()
+    real = sys.stdout
+    buf = sys.stdout = io.StringIO()
+    prog = prog_name()
+
+    def flush():
+        """Write the buffered result. A reader that went away (| head, | true)
+        is not an error of the command; any other write failure is."""
+        try:
+            real.write(core.head_text() + buf.getvalue())
+            real.flush()
+        except (BrokenPipeError, IOError, OSError) as ex:
+            if getattr(ex, "errno", None) != errno.EPIPE:
+                raise
+            _drop_stdout(real)
+
+    try:
+        try:
+            rc = _run(argv, sess)
+        finally:
+            sys.stdout = real
+    except QError as ex:
+        sys.stderr.write(core.format_error(ex, argv, prog) + core.notes_text())
+        sys.stderr.flush()
+        return ex.code
+    except SystemExit as ex:
+        return _internal(argv, flush) or exit_code(ex)
+    except Exception as ex:  # noqa: BLE001 -- one line instead of a traceback
+        return _report_internal(argv, ex)
+    return _internal(argv, flush) or rc
+
+
+def _report_internal(argv, ex):
+    if os.environ.get("FSDBQ_DEBUG") == "1":
+        traceback.print_exc()
+    sys.stderr.write(core.format_internal(argv, ex))
+    sys.stderr.flush()
+    return EXIT_ENV
+
+
+def _internal(argv, step):
+    """step(); 0, or EXIT_ENV after the internal-error line when it raises."""
+    try:
+        step()
+    except Exception as ex:  # noqa: BLE001 -- e.g. UnicodeEncodeError on a log message
+        return _report_internal(argv, ex)
+    return 0
+
+
+def _drop_stdout(stream):
+    """The reader of stream is gone: point fd 1 at /dev/null so the final
+    flushes at exit do not fail again."""
+    try:
+        fd = stream.fileno()
+        os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def prog_name():
+    """How the caller ran fsdbq (try: lines start with it)."""
+    return os.environ.get("FSDBQ_PROG") or "fsdbq"
+
+
+def fsdbrc_prog():
+    """fsdbrc as the caller would type it: beside fsdbq in a flat tool
+    directory, in ../fsdb-rc in the skills (beside fsdbq when neither exists)."""
+    d = os.path.dirname(prog_name())
+    if not d:
+        return "fsdbrc"
+    base = os.environ.get("FSDBQ_CWD", os.getcwd())
+    for cand in (os.path.join(d, "fsdbrc"), os.path.normpath(os.path.join(d, "..", "fsdb-rc", "fsdbrc"))):
+        if os.path.isfile(os.path.join(base, os.path.expanduser(cand))):
+            return cand
+    return os.path.join(d, "fsdbrc")
+
+
+def _run(argv, sess):
+    a = core.parse_argv(argv, description=__doc__)
+    if not getattr(a, "cmd", None):
+        core.build_parser(__doc__).print_help()
         return 1
+    if os.environ.get("FSDBQ_FAULT") == "internal":  # test hook: the internal-error path
+        raise RuntimeError("fault injected")
+    if a.cmd == "rc":  # removed: say what fsdbrc command does the same (spec 9.5)
+        raise core.rc_migration(argv, prog_name(), fsdbrc_prog())
+    fn = CMDS[a.cmd]
+    for opt in core.ignored(a):
+        core.note("%s ignores %s" % (a.cmd, opt))
     base = os.environ.get("FSDBQ_CWD", os.getcwd())
     if getattr(a, "log_tool", False):
         # log tool: the FSDB is optional
         given = a.fsdb
         cand = a.fsdb or os.path.join(os.path.dirname(a.log), "novas.fsdb")
         a.fsdb = cand
-        sess.start()
         f = None
         if os.path.isfile(os.path.join(base, cand)):
+            if not sess.start():
+                raise QError(EXIT_ENV, "cannot start NPI (license or VERDI_HOME?)")
             f = sess.fsdb(os.path.join(base, cand))
             if f is None:
-                sys.stderr.write(
-                    "errors: cannot open FSDB %s; signal block left empty\n" % cand
-                )
+                core.note("cannot open FSDB %s; signal block left empty" % cand)
         elif given:
-            sys.stderr.write(
-                "errors: no such FSDB %s; signal block left empty\n" % given
-            )
+            raise QError(EXIT_USAGE, "no such FSDB: %s" % given)
         try:
-            a.fn(f, Clock(f.scale_unit()) if f is not None else None, a)
-        finally:
-            sys.stdout.flush()
+            fn(f, Clock(f.scale_unit()) if f is not None else None, a)
+        except ObjUnavailable as ex:
+            die_obj_unavailable(ex)
         return 0
     path = os.path.join(base, a.fsdb)
     if not os.path.isfile(path):
-        sys.stderr.write("no such FSDB: %s\n" % path)
-        return 1
-    sess.start()
+        raise QError(EXIT_USAGE, "no such FSDB: %s" % path)
+    if not sess.start():
+        raise QError(EXIT_ENV, "cannot start NPI (license or VERDI_HOME?)")
     f = sess.fsdb(path)
     if f is None:
-        sys.stderr.write("cannot open FSDB: %s\n" % path)
-        return 1
+        raise QError(EXIT_ENV, "cannot open FSDB: %s" % path)
     try:
-        a.fn(f, Clock(f.scale_unit()), a)
-    finally:
-        sys.stdout.flush()
+        fn(f, Clock(f.scale_unit()), a)
+    except ObjUnavailable as ex:  # objs, or a field already resolved
+        die_obj_unavailable(ex)
     return 0
 
 
@@ -2855,6 +2764,44 @@ def _send(conn, obj):
         pass
 
 
+_COVQ = {}  # covq.py path -> ((mtime_ns, size), module)
+
+
+def _covq_module(path):
+    """covq.py at path, loaded on first use and again after it changes: a
+    covq update needs no restart (an fsdb_tool.py update restarts the server)."""
+    import importlib.util
+
+    st = os.stat(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    hit = _COVQ.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    spec = importlib.util.spec_from_file_location("covq_served", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _COVQ[path] = (stamp, mod)
+    return mod
+
+
+def _run_covq(req):
+    """One covq command in this server's NPI session: the license is already
+    checked out, the vdb is opened and closed per command (covq changes the
+    test handles it reads). Exit codes and output as a direct covq run."""
+    if cov is None:
+        sys.stderr.write("covq: pynpi cov is not available in this Verdi\n")
+        return EXIT_NO_DEP
+    mod = _covq_module(req["covq"])
+    mod._npi = (cov, npisys)
+    try:
+        return mod.run(req["argv"], guard=_NoCancel)
+    except SystemExit as ex:  # die(), argparse
+        return exit_code(ex)
+    except Exception:  # noqa: BLE001 -- as a direct run: the traceback, exit 1
+        traceback.print_exc()
+        return 1
+
+
 def _run_request(conn, sess, req, fds):
     """Run one command with the client's fds as stdout/stderr; the reply is
     its exit code. The watcher cancels the command if the client hangs up."""
@@ -2862,12 +2809,14 @@ def _run_request(conn, sess, req, fds):
     import signal
     import socket
     import threading
-    import traceback
 
-    for k in [k for k in os.environ if k.startswith("FSDBQ_")]:
+    for k in [k for k in os.environ if k.startswith(("FSDBQ_", "COVQ_"))]:
         del os.environ[k]
     os.environ.update(req.get("env") or {})
     os.environ["FSDBQ_CWD"] = req["cwd"]
+    covq = req.get("tool") == "covq"
+    if covq:
+        os.environ["COVQ_CWD"] = req["cwd"]
     out = os.fdopen(fds[0], "w")
     err = os.fdopen(fds[1], "w")
     keep = sys.stdout, sys.stderr
@@ -2892,16 +2841,16 @@ def _run_request(conn, sess, req, fds):
             # armed before the watcher starts: a client already gone cancels at once
             _CANCEL.update(armed=True, hold=0, pending=False)
             w.start()
-            rc = main(req["argv"], sess)
+            rc = _run_covq(req) if covq else main(req["argv"], sess)
         finally:
             _CANCEL["armed"] = False
     except SystemExit as ex:
         rc = exit_code(ex)
     except _Cancelled:
         rc = 128 + signal.SIGTERM
-    except Exception:
-        traceback.print_exc()
-        rc = 1
+    except Exception as ex:  # main() catches these; a failure in main itself
+        sys.stderr.write(core.format_internal(req.get("argv") or [], ex))
+        rc = EXIT_ENV
     finally:
         done.set()
         for fh in (out, err):
@@ -2924,9 +2873,9 @@ def _run_request(conn, sess, req, fds):
 
 
 def serve(sock_path, idle, stamp):
-    """Answer fsdbq_client.py requests on the Unix socket sock_path, one at a
-    time, until idle seconds pass without a run request, a stop request, a client of
-    another fsdb_tool.py version (stamp), or SIGTERM/SIGHUP."""
+    """Answer fsdbq_client.py requests (fsdbq and covq commands) on the Unix
+    socket sock_path, one at a time, until idle seconds pass without a run request,
+    a stop request, a client of another fsdb_tool.py version (stamp), or SIGTERM/SIGHUP."""
     import fcntl
     import select
     import signal
@@ -2936,7 +2885,7 @@ def serve(sock_path, idle, stamp):
     sess = Session()
     if not sess.start():
         sys.stderr.write("npisys.init failed (license or VERDI_HOME?)\n")
-        return 1
+        return EXIT_ENV
     signal.signal(signal.SIGUSR1, _cancel)
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGHUP, _shutdown)
@@ -3011,8 +2960,6 @@ def serve(sock_path, idle, stamp):
                     os.close(fd)
             finally:
                 conn.close()
-            if _STOP:  # TERM/HUP arrived while rc --check ran
-                break
     except _Shutdown:
         pass
     finally:

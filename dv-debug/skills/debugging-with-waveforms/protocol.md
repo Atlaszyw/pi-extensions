@@ -4,12 +4,12 @@
    `offending` expression; block 3 maps its signals to DUT signals. Read the property: the
    ±15-line window of the checker line `errors` printed.
 2. Tabulate the interface across the window:
-   `$Q sample $F --clk tb_top.clk <valid> <ready> <data> -b <started - 2 clocks> -e <failed + 1 clock>`
+   `$Q sample $F --clk tb_top.clk <valid> <ready> <data> @<failed> -b <started>-2cyc -e <failed>+1cyc`
    Check the rule edge by edge (valid must stay high until ready; payload stable while
    valid && !ready; no valid during reset; one request in flight at a time). Name the edge
    where it breaks, the signal that broke it, and which side drives it (DUT or TB).
 3. Timeline that offending DUT signal at the failing edge:
-   `$Q timeline $F <signal> @<failed-1> --clk tb_top.clk | tee $O/tl.tsv`
+   `$Q timeline $F <signal> @<failed>-1ps --clk tb_top.clk | tee $O/tl.tsv`
    If row 0's `produced` is before `started`, the signal never changed for this transaction:
    read row 0's `inputs@produce` for the input that holds it (e.g. `stall_q=1` keeping
    `o_vld` low) and `--follow` that input (tee to `$O/tl2.tsv`).
@@ -19,7 +19,7 @@
    output: that is the real latency. More or fewer than N → the first row (from the input side)
    that the plain N-stage pipeline would not have is the timing divergence; `path` on the output
    lists the alternatives.
-5. Confirm it (loop step 4, the last query before the rc): `$Q drivers $F <divergence signal>`,
-   `$Q value $F <its reads> @<produced-1>`, the ±15-line window.
+5. Confirm it (loop step 4, the last query before fsdbrc): `$Q drivers $F <divergence signal>`,
+   `$Q value $F <its reads> @<produced>-1ps | tee -a $O/ev.tsv`, the ±15-line window.
 6. If the assertion fires many times, show it is periodic (`changes` on the culprit) —
    same root cause, not many bugs.

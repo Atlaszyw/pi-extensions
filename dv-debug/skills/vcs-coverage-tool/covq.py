@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+"""covq: facts from a VCS coverage database (simv.vdb) as TSV, via pynpi cov.
+
+Every command prints a header row, then one row per item. covq reports what
+the database says; it does not judge reachability.
+
+Exit codes: 1 usage error, 2 not found (vdb, test, scope, id),
+3 dependency unavailable (Verdi, npisys.init, cov.open).
+
+Standard library + pynpi only, Python 3.6+ (Verdi's bundled Python).
+"""
+import argparse
+import collections
+import hashlib
+import os
+import sys
+
+EXIT_USAGE = 1
+EXIT_NOT_FOUND = 2
+EXIT_NO_DEP = 3
+METRICS = ["line", "cond", "branch", "fsm", "tgl", "assert", "group"]
+GETTERS = [("line", "line_metric_handle"), ("cond", "condition_metric_handle"),
+           ("branch", "branch_metric_handle"), ("fsm", "fsm_metric_handle"),
+           ("tgl", "toggle_metric_handle"), ("assert", "assert_metric_handle")]
+ASSERT_TYPES = ("npiCovAssert", "npiCovCoverProperty", "npiCovCoverSequence")
+# Depth (below the metric handle) of each metric's group layer: the block,
+# branch, condition, signal, state machine or assertion; for covergroups
+# (under the test's testbench metric) the coverpoint or cross.
+GROUP_DEPTH = {"line": 1, "branch": 1, "cond": 1, "tgl": 1, "fsm": 1, "assert": 1, "group": 2}
+ITEM_HEADER = ["id", "metric", "instance", "file", "line", "group", "item", "status", "count", "goal"]
+
+Leaf = collections.namedtuple("Leaf", "id metric instance file line group item status count goal handle key")
+
+_npi = None  # (cov, npisys) once imported and initialized
+
+
+def die(code, msg):
+    sys.stderr.write("covq: %s\n" % msg)
+    sys.stderr.flush()
+    sys.exit(code)
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error; covq keeps 2 for 'not found'."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        die(EXIT_USAGE, message)
+
+
+def user_path(p):
+    """A path as the caller typed it, relative to the caller's cwd."""
+    return os.path.join(os.environ.get("COVQ_CWD") or os.getcwd(), os.path.expanduser(p))
+
+
+def parse_list(s):
+    """'a,b' -> ['a', 'b']; '@file' -> the file's non-blank lines, stripped."""
+    if s.startswith("@"):
+        with open(user_path(s[1:]), encoding="utf-8") as fh:
+            return [ln.strip() for ln in fh if ln.strip()]
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def npi():
+    """pynpi (cov imported before npisys.init) with the C layer's stdout and
+    stderr sent to /dev/null; Python keeps writing to the saved descriptors."""
+    global _npi
+    if _npi is None:
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        try:
+            from pynpi import cov, npisys
+        except ImportError as ex:
+            die(EXIT_NO_DEP, "cannot import pynpi (%s); run through the covq wrapper" % ex)
+        if npisys.init([sys.argv[0]]) != 1:
+            die(EXIT_NO_DEP, "npisys.init failed (license or VERDI_HOME?)")
+        _npi = (cov, npisys)
+    return _npi
+
+
+def make_key(metric, instance, chain, file, line):
+    """The semantic key of a coverage item: metric|instance|n1/../nk|file:line."""
+    return "%s|%s|%s|%s:%s" % (metric, instance, "/".join(chain),
+                               os.path.basename(file or ""), line if line and line > 0 else "-")
+
+
+def make_id(key):
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
+
+
+def status_of(excluded, illegal, ignored, unreachable, coverable, covered):
+    """First that holds: excluded (by an exclusion file), illegal, ignored
+    (excluded by the model itself: ignore_bins, default bins), unreachable,
+    uncoverable (not coverable), covered, uncovered."""
+    if excluded:
+        return "excluded"
+    if illegal:
+        return "illegal"
+    if ignored:
+        return "ignored"
+    if unreachable:
+        return "unreachable"
+    if not coverable:
+        return "uncoverable"
+    return "covered" if covered else "uncovered"
+
+
+def bin_name(name):
+    """pynpi brackets an uncovered automatic bin: '[auto[1]]' -> 'auto[1]',
+    '[hi|one]' -> 'hi|one'; covered, it drops the brackets. One name for both."""
+    return name[1:-1] if len(name) > 1 and name[0] == "[" and name[-1] == "]" else name
+
+
+def fmt_pct(covered, coverable):
+    return "%.1f" % (100.0 * covered / coverable) if coverable else "-"
+
+
+def assert_verdict(kind, attempts, success, vacuous, failure):
+    """never_attempted / failed / vacuous_only / no_success / uncovered / ok.
+    vacuous is None when the database records no vacuous count (VCS default)."""
+    if not attempts:
+        return "never_attempted"
+    if failure:
+        return "failed"
+    if kind == "assert" and not success:
+        return "vacuous_only" if vacuous else "no_success"
+    if kind != "assert" and not success:
+        return "uncovered"
+    return "ok"
+
+
+def delta(old_rows, new_rows):
+    """[(id, change)] between two items tables (lists of dicts): newly_covered,
+    lost, new_item, gone_item. Cross bins have no stable name once covered
+    (pynpi calls every covered automatic bin 'auto'): an uncovered group item
+    that disappears while its group remains counts as newly covered, and
+    'auto' bins themselves are never reported as new or gone."""
+    old = collections.OrderedDict((r["id"], r) for r in old_rows)
+    new = collections.OrderedDict((r["id"], r) for r in new_rows)
+    groups = set((r["metric"], r["instance"], r["group"]) for r in new_rows)
+
+    def auto(r):
+        return r["metric"] == "group" and r["item"] == "auto"
+
+    out = []
+    for i, r in new.items():
+        o = old.get(i)
+        if o is None:
+            if not auto(r):
+                out.append((i, "new_item"))
+        elif o["status"] == "uncovered" and r["status"] == "covered":
+            out.append((i, "newly_covered"))
+        elif o["status"] == "covered" and r["status"] == "uncovered":
+            out.append((i, "lost"))
+    for i, o in old.items():
+        if i in new or auto(o):
+            continue
+        if o["metric"] == "group" and o["status"] == "uncovered" and (o["metric"], o["instance"], o["group"]) in groups:
+            out.append((i, "newly_covered"))
+        else:
+            out.append((i, "gone_item"))
+    return out
+
+
+def read_items(path):
+    """Rows (dicts) of an items TSV; a file with another header is a usage error."""
+    with open(user_path(path), encoding="utf-8") as fh:
+        lines = [ln.rstrip("\n") for ln in fh]
+    if not lines or lines[0].split("\t") != ITEM_HEADER:
+        die(EXIT_USAGE, "%s is not a covq items table (header: %s)" % (path, "\t".join(ITEM_HEADER)))
+    return [dict(zip(ITEM_HEADER, ln.split("\t"))) for ln in lines[1:] if ln]
+
+
+def cmd_delta(a):
+    old, new = read_items(a.old), read_items(a.new)
+    for path, rows in ((a.old, old), (a.new, new)):
+        if rows and all(r["status"] == "uncovered" for r in rows):
+            sys.stderr.write("covq: warning: %s holds only uncovered items (an items --holes table?); "
+                             "a covered hole then reads as gone_item: compare full items tables "
+                             "taken with the same --scope/--metric/--el\n" % path)
+    rows = dict((r["id"], r) for r in old)
+    rows.update((r["id"], r) for r in new)
+    emit(["id", "change", "metric", "instance", "file", "line", "item"],
+         ([i, ch] + [rows[i][k] for k in ("metric", "instance", "file", "line", "item")] for i, ch in delta(old, new)))
+
+
+def _c(h, name, *args):
+    """A pynpi property, or None when the call fails for this handle type."""
+    try:
+        return getattr(h, name)(*args)
+    except Exception:  # noqa: BLE001 - pynpi raises assorted errors for unsupported properties
+        return None
+
+
+def _kids(h):
+    k = _c(h, "child_handles")
+    return k if isinstance(k, list) else []
+
+
+def _flag(h, t, name):
+    return _c(h, "has_status_" + name, t) == 1
+
+
+def _loc(h, inherited):
+    f, ln = _c(h, "file_name"), _c(h, "line_no")
+    if f and isinstance(ln, int) and ln > 0:
+        return str(f), ln
+    return inherited
+
+
+def _leaf_state(h, t, is_assert):
+    """(status, count, goal) of a leaf for test t (rules: docs/covq-spike-notes.md)."""
+    cb = _c(h, "coverable", t)
+    cb = cb if isinstance(cb, int) else -1
+    if is_assert:
+        succ = [_c(b, "count", t) for b in _kids(h) if _c(b, "type") == "npiCovSuccessBin"]
+        count = succ[0] if succ and isinstance(succ[0], int) and succ[0] >= 0 else 0
+        covered, coverable = count > 0, True
+    else:
+        cv = _c(h, "covered", t)
+        covered, coverable = isinstance(cv, int) and cv > 0, cb > 0
+        n = _c(h, "count", t)
+        count = n if isinstance(n, int) and n >= 0 else (1 if _flag(h, t, "covered") else 0)
+    excluded = _flag(h, t, "excluded_at_report_time")
+    ignored = not excluded and _flag(h, t, "excluded") and cb > 0
+    status = status_of(excluded, _flag(h, t, "illegal"), ignored, _flag(h, t, "unreachable"), coverable, covered)
+    g = _c(h, "count_goal", t)
+    return status, count, g if isinstance(g, int) and g >= 0 else "-"
+
+
+def _metric_leaves(metric, inst, h, t, chain, loc, group, out):
+    depth = len(chain)
+    for k in _kids(h):
+        name = str(_c(k, "name"))
+        typ = str(_c(k, "type"))
+        if metric == "group" and typ.endswith("Bin"):
+            name = bin_name(name)
+        kchain = chain + [name]
+        kloc = _loc(k, loc)
+        kgroup = name if depth + 1 == GROUP_DEPTH[metric] else group
+        is_assert = metric == "assert" and typ in ASSERT_TYPES
+        if is_assert or (metric != "assert" and typ.endswith("Bin")):
+            gi = GROUP_DEPTH[metric]
+            item = "/".join(kchain[gi:])
+            st, cnt, goal = _leaf_state(k, t, is_assert)
+            out.append((make_key(metric, inst, kchain, kloc[0], kloc[1]), metric, inst, kloc[0], kloc[1],
+                        kgroup, item, st, cnt, goal, k))
+        elif metric != "assert" or depth == 0:
+            _metric_leaves(metric, inst, k, t, kchain, kloc, kgroup, out)
+
+
+def _in_scope(name, scopes):
+    return not scopes or any(name == s or name.startswith(s + ".") for s in scopes)
+
+
+def _instances(db, scopes):
+    """Instance handles (pre-order), only the subtrees named by scopes when given."""
+    roots = []
+    if scopes:
+        for s in scopes:
+            h = _c(db, "handle_by_name", s)
+            if not h or _c(h, "full_name") != s:
+                die(EXIT_NOT_FOUND, "no instance %s in the vdb" % s)
+            roots.append(h)
+    else:
+        roots = _c(db, "instance_handles") or []
+    seen = set()
+    stack = list(reversed(roots))
+    while stack:
+        h = stack.pop()
+        fn = str(_c(h, "full_name"))
+        if fn in seen:
+            continue
+        seen.add(fn)
+        yield fn, h
+        stack.extend(reversed(_c(h, "instance_handles") or []))
+
+
+def merge(tests):
+    """One test handle for the selection: the test itself, or the merge of
+    all. merge_test rewrites its first argument: the originals are not used
+    afterwards."""
+    cov, _ = npi()
+    t = tests[0]
+    for o in tests[1:]:
+        t = cov.merge_test(t, o)
+    return t
+
+
+def prepare(tests, els=()):
+    """The one test handle the statuses are read from: the selected tests
+    merged, with the exclusion files loaded."""
+    if not tests:
+        die(EXIT_NOT_FOUND, "the vdb has no tests")
+    t = merge(tests)
+    for el in els:
+        if _c(t, "load_exclude_file", el) != 1:
+            die(EXIT_USAGE, "could not load exclusion file %s" % el)
+    return t
+
+
+def assert_success(db, t, scopes):
+    """{(instance, assertion name): success count} of test t."""
+    out = {}
+    for inst, h in _instances(db, scopes):
+        am = _c(h, "assert_metric_handle")
+        for a in _kids(am) if am else []:
+            if str(_c(a, "type")) in ASSERT_TYPES:
+                succ = [_c(b, "count", t) for b in _kids(a) if _c(b, "type") == "npiCovSuccessBin"]
+                out[(inst, str(_c(a, "name")))] = succ[0] if succ and isinstance(succ[0], int) else 0
+    return out
+
+
+def walk(db, t, scopes, metrics):
+    """Leaf items of test handle t (see prepare) in the scopes and metrics."""
+    rows = []
+    for inst, h in _instances(db, scopes):
+        for m, getter in GETTERS:
+            if m in metrics:
+                mh = _c(h, getter)
+                if mh:
+                    _metric_leaves(m, inst, mh, t, [], (None, 0), None, rows)
+    if "group" in metrics:
+        # A module's covergroup is named <instance path>::<name> and follows its
+        # instance; one in a package or class belongs to no instance and is
+        # reported under every scope.
+        insts = set(fn for fn, _ in _instances(db, [])) if scopes else set()
+        tb = _c(t, "testbench_metric_handle")
+        for cg in _kids(tb) if tb else []:
+            name = str(_c(cg, "name"))
+            inst = name.split("::")[0]
+            if _in_scope(inst, scopes) or inst not in insts:
+                tmp = []
+                sub = _Single(cg)
+                _metric_leaves("group", inst, sub, t, [], _loc(cg, (None, 0)), None, tmp)
+                rows.extend(tmp)
+    seen = {}
+    for r in rows:
+        key = r[0]
+        n = seen.get(key, 0) + 1
+        seen[key] = n
+        if n > 1:
+            key = "%s#%d" % (key, n)
+        yield Leaf(make_id(key), r[1], r[2], r[3] or "", r[4] or "", r[5] or "", r[6], r[7], r[8], r[9], r[10], key)
+
+
+class _Single(object):
+    """A parent whose only child is h, so a covergroup enters the chain."""
+
+    def __init__(self, h):
+        self.h = h
+
+    def child_handles(self):
+        return [self.h]
+
+
+def test_name(t):
+    """'<vdb>/t_a' -> 't_a'."""
+    return str(t.name()).split("/")[-1]
+
+
+def open_db(vdb):
+    path = user_path(vdb)
+    if not os.path.isdir(path):
+        die(EXIT_NOT_FOUND, "no such vdb directory: %s" % vdb)
+    cov, _ = npi()
+    db = cov.open(path)
+    if not db:
+        die(EXIT_NO_DEP, "cov.open could not open %s" % vdb)
+    return db
+
+
+def select_tests(db, names):
+    """Test handles for names (all tests when names is empty), in the order given."""
+    tests = db.test_handles() or []
+    if not names:
+        return tests
+    by = dict((test_name(t), t) for t in tests)
+    missing = [n for n in names if n not in by]
+    if missing:
+        die(EXIT_NOT_FOUND, "no test %s in the vdb; tests: %s"
+            % (", ".join(missing), ", ".join(sorted(by)) or "(none)"))
+    return [by[n] for n in names]
+
+
+def emit(header, rows):
+    w = sys.stdout.write
+    w("\t".join(header) + "\n")
+    for r in rows:
+        w("\t".join(str(c) for c in r) + "\n")
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_tests(db, a):
+    emit(["test"], ([test_name(t)] for t in db.test_handles() or []))
+
+
+def _leaves(db, a):
+    return walk(db, prepare(select_tests(db, a.test_names), a.el_paths), a.scope, a.metrics)
+
+
+def read_ids(path):
+    """Ids from the first column of a TSV file (a header 'id' is skipped)."""
+    with open(user_path(path), encoding="utf-8") as fh:
+        ids = [ln.split("\t")[0].strip() for ln in fh if ln.strip()]
+    return [i for i in ids if i and i != "id"]
+
+
+def hits(db, a):
+    """[(leaf, [test names])] for every covered leaf. Assertion hits are read
+    per test before the merge (covered_test_handles gives none for them);
+    the other metrics ask the merged test. Covergroups are never walked per
+    test before merge_test: that crashes pynpi."""
+    tests = select_tests(db, a.test_names)
+    names = [test_name(x) for x in tests]
+    per_assert = {}
+    if len(tests) > 1 and "assert" in a.metrics:
+        for x, n in zip(tests, names):
+            for k, cnt in assert_success(db, x, a.scope).items():
+                if cnt > 0:
+                    per_assert.setdefault(k, []).append(n)
+    t = prepare(tests, a.el_paths)
+    out = []
+    for lf in walk(db, t, a.scope, a.metrics):
+        if lf.status != "covered":
+            out.append((lf, []))
+        elif len(tests) == 1:
+            out.append((lf, names))
+        elif lf.metric == "assert":
+            out.append((lf, per_assert.get((lf.instance, lf.group), [])))
+        else:
+            cth = _c(lf.handle, "covered_test_handles", t) or []
+            got = set(test_name(x.test_handle()) for x in cth)
+            if got - set(names):
+                die(EXIT_NO_DEP, "pynpi names covering tests outside the selection (%s) for %s"
+                    % (", ".join(sorted(got - set(names))), lf.id))
+            out.append((lf, [n for n in names if n in got]))
+    return names, out
+
+
+def cmd_hits(db, a):
+    _, rows = hits(db, a)
+    if a.ids:
+        want = read_ids(a.ids)
+        have = set(lf.id for lf, _ in rows)
+        missing = [i for i in want if i not in have]
+        if missing:
+            die(EXIT_NOT_FOUND, "no item with id %s" % ", ".join(missing))
+        keep = set(want)
+        rows = [(lf, ts) for lf, ts in rows if lf.id in keep]
+    emit(["id", "test"], ([lf.id, n] for lf, ts in rows for n in ts))
+
+
+def read_reasons(path):
+    """[(id, reason)] from a TSV whose header is exactly id<TAB>reason and whose
+    rows have exactly those two fields; anything else (an items table, a
+    missing header, an empty reason) is a usage error."""
+    with open(user_path(path), encoding="utf-8") as fh:
+        lines = [ln.rstrip("\n") for ln in fh]
+    if not lines or lines[0] != "id\treason":
+        die(EXIT_USAGE, "%s: the first line must be id<TAB>reason" % path)
+    out = []
+    for ln in lines[1:]:
+        if not ln.strip():
+            continue
+        f = ln.split("\t")
+        if len(f) != 2:
+            die(EXIT_USAGE, "%s: a row needs exactly id<TAB>reason: %r" % (path, ln))
+        if not f[1].strip():
+            die(EXIT_USAGE, "no reason given for %s" % f[0])
+        out.append((f[0].strip(), f[1].strip()))
+    return out
+
+
+def cmd_exclude(db, a):
+    """Exclude items in the flow's own exclusion file (never a project's):
+    OUT.el is written only when it is new or covq wrote it (OUT.el.reasons.tsv
+    exists), and --el may only name OUT.el itself, to append."""
+    want = read_reasons(a.ids)
+    out = os.path.realpath(user_path(a.out))
+    side = out + ".reasons.tsv"
+    if os.path.exists(out) and not os.path.exists(side):
+        die(EXIT_USAGE, "%s exists and was not written by covq (no %s); give a new file" % (a.out, os.path.basename(side)))
+    if any(os.path.realpath(p) != out for p in a.el_paths):
+        die(EXIT_USAGE, "--el may only name the --out file itself")
+    # an existing (covq-written) OUT is always loaded first, so its exclusions are kept
+    t = prepare(select_tests(db, a.test_names), [out] if os.path.exists(out) else [])
+    leaves = dict((lf.id, lf) for lf in walk(db, t, a.scope, a.metrics))
+    missing = [i for i, _ in want if i not in leaves]
+    if missing:
+        die(EXIT_NOT_FOUND, "no item with id %s" % ", ".join(missing))
+    covered = [i for i, _ in want if leaves[i].status == "covered"]
+    if covered:
+        die(EXIT_USAGE, "%s covered in the selected tests; only holes can be excluded" % ", ".join(covered))
+    new = [i for i, _ in want if leaves[i].status != "excluded"]
+    for i in new:
+        if _c(leaves[i].handle, "set_status_excluded", t, 1) != 1:
+            die(EXIT_NO_DEP, "pynpi could not exclude %s" % i)
+    if _c(t, "save_exclude_file", out, "w") != 1:
+        die(EXIT_NO_DEP, "pynpi could not write %s" % a.out)
+    reasons = collections.OrderedDict()
+    if os.path.exists(side):
+        with open(side, encoding="utf-8") as fh:
+            for ln in list(fh)[1:]:
+                f = ln.rstrip("\n").split("\t")
+                if len(f) >= 3:
+                    reasons[f[0]] = (f[1], f[2])
+    for i, r in want:
+        reasons[i] = (leaves[i].key, r)
+    tmp = side + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("id\tkey\treason\n")
+        for i, (k, r) in reasons.items():
+            fh.write("%s\t%s\t%s\n" % (i, k, r))
+    os.rename(tmp, side)
+    emit(["excluded", str(len(new))], [])
+
+
+ASSERT_KIND = {"npiCovAssert": "assert", "npiCovCoverProperty": "cover_property",
+               "npiCovCoverSequence": "cover_sequence"}
+
+
+def cmd_asserts(db, a):
+    t = prepare(select_tests(db, a.test_names), a.el_paths)
+
+    def rows():
+        for lf in walk(db, t, a.scope, ["assert"]):
+            n = {}
+            for b in _kids(lf.handle):
+                c = _c(b, "count", t)
+                n[str(_c(b, "type"))] = c if isinstance(c, int) and c >= 0 else 0
+            kind = ASSERT_KIND.get(str(_c(lf.handle, "type")), "assert")
+            vac = n.get("npiCovVacuousBin")
+            att, suc, fail = n.get("npiCovAttemptBin", 0), n.get("npiCovSuccessBin", 0), n.get("npiCovFailureBin", 0)
+            yield [lf.id, lf.instance, lf.group, kind, lf.file, lf.line, att, suc,
+                   "-" if vac is None else vac, fail, assert_verdict(kind, att, suc, vac, fail)]
+
+    emit(["id", "instance", "name", "kind", "file", "line", "attempts", "success", "vacuous", "failure", "verdict"], rows())
+
+
+def cmd_grade(db, a):
+    names, rows = hits(db, a)
+    cov_n = dict((n, 0) for n in names)
+    uniq = dict((n, 0) for n in names)
+    for _, ts in rows:
+        for n in ts:
+            cov_n[n] += 1
+        if len(ts) == 1:
+            uniq[ts[0]] += 1
+    order = sorted(names, key=lambda n: (-uniq[n], n))
+    emit(["test", "covered", "unique"], ([n, cov_n[n], uniq[n]] for n in order))
+
+
+def cmd_items(db, a):
+    emit(ITEM_HEADER, (list(lf[:10]) for lf in _leaves(db, a) if not a.holes or lf.status == "uncovered"))
+
+
+def cmd_summary(db, a):
+    n = dict((m, [0, 0]) for m in a.metrics)
+    for lf in _leaves(db, a):
+        if lf.status in ("covered", "uncovered"):
+            n[lf.metric][1] += 1
+            if lf.status == "covered":
+                n[lf.metric][0] += 1
+    emit(["metric", "covered", "coverable", "pct"],
+         ([m, n[m][0], n[m][1], fmt_pct(n[m][0], n[m][1])] for m in METRICS if m in n))
+
+
+def filters():
+    """The filter options shared by the database commands."""
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--tests", default=None, help="comma list or @file; default all tests")
+    p.add_argument("--el", action="append", default=[], help="exclusion file to load first (repeatable)")
+    p.add_argument("--scope", action="append", default=[], help="instance subtree (repeatable)")
+    p.add_argument("--metric", default="", help="comma list of " + ",".join(METRICS))
+    return p
+
+
+def build_parser():
+    p = Parser(prog="covq", description=__doc__.split("\n\n")[0],
+               formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", parser_class=Parser)
+    sp = sub.add_parser("tests", help="the tests in a vdb")
+    sp.add_argument("vdb")
+    flt = filters()
+    sp = sub.add_parser("items", parents=[flt], help="coverage items (leaf bins) with stable ids")
+    sp.add_argument("vdb")
+    sp.add_argument("--holes", action="store_true", help="only uncovered items")
+    sp = sub.add_parser("summary", parents=[flt], help="covered/coverable per metric")
+    sp.add_argument("vdb")
+    sp = sub.add_parser("hits", parents=[flt], help="which tests covered each covered item")
+    sp.add_argument("vdb")
+    sp.add_argument("--ids", help="only these ids (first column of a TSV file)")
+    sp = sub.add_parser("grade", parents=[flt], help="per test: items covered, items only it covers")
+    sp.add_argument("vdb")
+    sp = sub.add_parser("asserts", parents=[flt], help="per assertion: attempts, successes, verdict")
+    sp.add_argument("vdb")
+    sp = sub.add_parser("exclude", parents=[flt], help="exclude holes into the flow's own exclusion file")
+    sp.add_argument("vdb")
+    sp.add_argument("--ids", required=True, help="TSV: id<TAB>reason")
+    sp.add_argument("--out", required=True, help="the flow's exclusion file (new, or written by covq)")
+    sp = sub.add_parser("delta", help="status changes between two items tables (no Verdi needed)")
+    sp.add_argument("old")
+    sp.add_argument("new")
+    return p
+
+
+def check_filters(a):
+    """Parsed lists for the filter options; unknown metric names are a usage error."""
+    if hasattr(a, "metric"):
+        a.metrics = parse_list(a.metric) if a.metric else list(METRICS)
+        bad = [m for m in a.metrics if m not in METRICS]
+        if bad:
+            die(EXIT_USAGE, "unknown metric %s (use %s)" % (", ".join(bad), ",".join(METRICS)))
+        a.test_names = []
+        if a.tests is not None:
+            for n in parse_list(a.tests):
+                if n not in a.test_names:
+                    a.test_names.append(n)
+            if not a.test_names:
+                die(EXIT_USAGE, "--tests %s names no test" % a.tests)
+        a.el_paths = []
+        for el in a.el:
+            path = user_path(el)
+            if not os.path.isfile(path):
+                die(EXIT_NOT_FOUND, "no such exclusion file: %s" % el)
+            a.el_paths.append(path)
+
+
+DB_COMMANDS = {"tests": cmd_tests, "items": cmd_items, "summary": cmd_summary,
+               "hits": cmd_hits, "grade": cmd_grade, "asserts": cmd_asserts, "exclude": cmd_exclude}
+
+
+class _NoGuard(object):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, typ, val, tb):
+        return False
+
+
+def run(argv, guard=_NoGuard):
+    """One command on the current sys.stdout/sys.stderr; 0, or SystemExit
+    (die, argparse). The NPI session stays up: main() ends it, fsdbq's
+    background server keeps it for the next command. guard() wraps opening and
+    closing the vdb (the server's block that defers a cancel)."""
+    a = build_parser().parse_args(argv)
+    if not a.cmd:
+        build_parser().print_usage(sys.stderr)
+        die(EXIT_USAGE, "give a command")
+    if a.cmd == "delta":
+        cmd_delta(a)
+        return 0
+    check_filters(a)
+    with guard():
+        db = open_db(a.vdb)
+    try:
+        DB_COMMANDS[a.cmd](db, a)
+    finally:
+        sys.stdout.flush()
+        with guard():
+            db.close()
+    return 0
+
+
+def main(argv):
+    sys.stdout = os.fdopen(os.dup(1), "w", buffering=1, encoding="utf-8")
+    sys.stderr = os.fdopen(os.dup(2), "w", buffering=1, encoding="utf-8")
+    try:
+        return run(argv)
+    finally:
+        if _npi is not None:
+            _npi[1].end()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

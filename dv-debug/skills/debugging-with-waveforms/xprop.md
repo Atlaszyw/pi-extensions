@@ -1,10 +1,10 @@
 # Playbook: X / Z on data
 
 1. Take time `T` of the first X report. The monitor sampled just before the edge:
-   use `@<T-1>`.
+   use `@<T>-1ps`.
 2. `fsdbq find F <symptom signal> --x` — the first X time overall (X before reset release
    is normal; look for X after reset).
-3. `fsdbq xtrace F <DUT-side signal> @<T-1>` — it follows the X through drivers and
+3. `fsdbq xtrace F <DUT-side signal> @<T>-1ps` — it follows the X through drivers and
    prints a `SOURCE` row with file:line. If it ends at `SOURCE?`, you started on a TB or
    interface signal: rerun on the DUT port (`sigs F tb_top.dut --grep <name>`).
 4. Check the `SOURCE` row: which of these is it?
@@ -13,5 +13,5 @@
    - array read with an out-of-range or X index;
    - two drivers fighting (`drivers` lists more than one data driver);
    - X coming in from the testbench stimulus.
-5. `fsdbq xscan F tb_top.dut @<T-1>` lists everything X at that time, oldest first —
+5. `fsdbq xscan F tb_top.dut @<T>-1ps` lists everything X at that time, oldest first —
    useful when xtrace stops early.

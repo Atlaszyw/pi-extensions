@@ -6,20 +6,20 @@
 2. Find who stopped, in one command block:
    `$Q last-activity $F tb_top.dut` (add `--recursive` for sub-blocks) — signals that stopped
    changing early sit at the top; and for every valid/ready pair in the `sigs` map
-   `$Q hs $F --clk tb_top.clk --valid <v> --ready <r>`.
+   `$Q hs $F --clk tb_top.clk --valid <v> --ready <r> @<T>`.
    Stuck interface = `pending_at_end 1` with a huge `longest_stall_cycles`, or the output whose
    `last_transfer` is long before T. Stall begin = that `longest_stall_begin` / `last_transfer`.
 3. Symptom = that interface's valid (or ready). Timeline it one clock after the stall begins:
-   `$Q timeline $F <valid> @<stall_begin + 1 clock> --clk tb_top.clk | tee $O/tl.tsv`
-   Row 0's `inputs@produce` shows what holds it (e.g. `issue_q=2,txn_vld[2]=0`). Decide which
+   `$Q timeline $F <valid> @<stall_begin>+1cyc --clk tb_top.clk | tee $O/tl.tsv`
+   Row 0's `inputs@produce` shows what holds it (e.g. `issue_q=2'h2,txn_vld[2]=0`). Decide which
    input should have released it — a pointer, slot index or count that points at the wrong
    place, a flag never set — and `--follow` that input (tee to `$O/tl2.tsv`). A row with
    `held N` that never ends is the stage that stopped.
 4. Read the stuck state right after the stall begins:
-   `$Q value $F <full/empty/count/credits/pointers/state regs> @<stall_begin + a few cycles>`
+   `$Q value $F <full/empty/count/credits/pointers/state regs> @<stall_begin>+3cyc --clk tb_top.clk`
    Look for an impossible combination (full and empty both 1, a pointer frozen, a counter that
    disagrees with the pointers, a credit count stuck at 0 with nothing in flight).
 5. Divergence = the row whose inputs are consistent but whose output keeps the interface blocked.
-   Confirm it (loop step 4, the last query before the rc): `$Q drivers $F <signal>`, `$Q value $F <its reads> @<t-1>`,
+   Confirm it (loop step 4, the last query before fsdbrc): `$Q drivers $F <signal>`, `$Q value $F <its reads> @<t>-1ps | tee -a $O/ev.tsv`,
    `$Q changes $F <signal>` around the stall to see the cycle it first went wrong.
 6. Watch for cycles: A waits for B while B waits for A — report both edges.
