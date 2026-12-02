@@ -1,6 +1,6 @@
 # pi-extensions
 
-我的 pi coding agent 扩展合集：数字验证（DV）的一组扩展（接手陌生 RTL、写验证计划、看波形和覆盖率定位问题），压缩模型选择，以及把这些扩展和第三方扩展打成离线包、装到不能联网的服务器上的工具。每个包目录是一个独立的 pi 包。
+我的 pi coding agent 扩展合集：数字验证（DV）的一组扩展（接手陌生 RTL、写验证计划、看波形和覆盖率定位问题）和压缩模型选择。每个包目录是一个独立的 pi 包，都没有 npm 依赖。整个文件夹可以拷到不能联网的服务器上安装。
 
 | 包 | 内容 | 命令 |
 |---|---|---|
@@ -56,17 +56,15 @@ pi install git:github.com/nicobailon/pi-subagents
 - 行为检查器流程在远程机器上调用 `~/Tools/fsdb_tool/fsdbq`，用 `dv-debug/scripts/install-tools.sh [目录]` 在那台机器上平铺安装。
 - 测试：`python3 dv-debug/mcp/test_dv_debug_mcp.py`（不需要 Verdi），`python3 dv-debug/skills/fsdb-tool/test_skill_docs.py`（文档里的每条命令和工具调用都要能被真实 parser 解析）。
 
-## 离线打包
-
-`offline/` 把这里的包和第三方扩展（pi-subagents、pi-goal-x）打成两个离线包，复制到不能联网的服务器上安装（服务器不需要 npm）：
+## 部署到不能联网的服务器
 
 ```sh
-cd offline
-./sync.sh                       # 扩展包：pi-subagents、pi-goal-x、compaction-model
-./sync.sh --conf skills.conf    # skill 包：dv-rampup、dv-vp、dv-debug
+git pull
+# 把整个文件夹拷到服务器，然后在那里：
+./install.sh      # 对每个包执行 pi install，就地加载；以后只需要更新文件夹内容
 ```
 
-配置里本仓库的目录都是相对路径，仓库 clone 到哪里都能打包。在 Mac 上怎么准备、服务器上怎么安装，见 `docs/offline-bundle.md`。
+服务器只需要 pi，不需要联网、node、npm。仓库不负责下载第三方扩展（如 pi-subagents），需要的话自己装。细节见 `docs/deploy.md`；DV 扩展的维护说明见 `docs/dv-extensions.md`。
 
 ## 目录约定
 

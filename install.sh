@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Install every pi package in this folder into pi, in place (compaction-model,
+# bg-process, dv-*, ...). pi loads them from here, so afterwards you only
+# replace this folder's contents (then restart pi or /reload); run this again
+# when a package was added or removed. It is safe to run again: nothing is
+# installed twice.
+#
+#   ./install.sh                  install all
+#   ./install.sh --list           show the packages it would install
+#   ./install.sh --only a,b       only these   (--skip a,b: all but these)
+#   ./install.sh --dry-run        print the pi commands only
+#   ./install.sh --uninstall      remove them from pi again
+#   ./install.sh --pi /path/pi    the pi to use (default: pi on PATH)
+#
+# The pi config dir is PI_CODING_AGENT_DIR (default ~/.pi/agent). Needs only pi:
+# no network, no node, no npm.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+PI=pi ONLY="" SKIP="" MODE=install DRY=0
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case $1 in
+		--list) MODE=list ;;
+		--uninstall) MODE=uninstall ;;
+		--dry-run) DRY=1 ;;
+		--only) ONLY=${2:?--only needs names}; shift ;;
+		--skip) SKIP=${2:?--skip needs names}; shift ;;
+		--pi) PI=${2:?--pi needs a command}; shift ;;
+		-h | --help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		*) die "unknown argument $1 (see --help)" ;;
+	esac
+	shift
+done
+
+# A directory is a pi package when its package.json has a "pi" manifest (or
+# the pi-package keyword).
+is_package() {
+	[ -f "$1/package.json" ] && grep -qE '"pi"[[:space:]]*:|"pi-package"' "$1/package.json"
+}
+# Runtime npm dependencies declared but not installed: the packages here are
+# meant to have none, and the server has no npm to fetch them.
+missing_deps() {
+	[ ! -d "$1/node_modules" ] && tr -d ' \t\r\n' <"$1/package.json" | grep -q '"dependencies":{"'
+}
+selected() {
+	[ -n "$ONLY" ] && [[ ",$ONLY," != *",$1,"* ]] && return 1
+	[ -n "$SKIP" ] && [[ ",$SKIP," == *",$1,"* ]] && return 1
+	return 0
+}
+
+PKGS=() # name<TAB>path
+for d in "$ROOT"/*/; do
+	[ -d "$d" ] || continue
+	d=${d%/}
+	is_package "$d" || continue
+	PKGS+=("$(basename "$d")	$d")
+done
+[ ${#PKGS[@]} -gt 0 ] || die "no pi package found under $ROOT"
+if [ -n "$ONLY" ]; then
+	for n in ${ONLY//,/ }; do
+		printf '%s\n' "${PKGS[@]}" | cut -f1 | grep -qxF "$n" || die "no package named $n (see --list)"
+	done
+fi
+
+if [ "$MODE" = list ]; then
+	for p in "${PKGS[@]}"; do
+		n=${p%%	*} d=${p#*	}
+		selected "$n" || continue
+		printf '%-20s %s\n' "$n" "$d"
+	done
+	exit 0
+fi
+
+command -v "$PI" >/dev/null 2>&1 || die "'$PI' not found: install pi first, or pass --pi /path/to/pi"
+AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+# A package inside the agent dir is stored as a bare relative path, which
+# pi-subagents does not resolve: it would silently skip the package's agents.
+if [ -d "$AGENT_DIR" ]; then
+	agent_real=$(cd "$AGENT_DIR" && pwd -P)
+	case "$ROOT/" in "$agent_real"/*) die "this folder is inside $AGENT_DIR: move it out (e.g. ~/pi-extensions), then run install.sh again" ;; esac
+fi
+
+export PI_OFFLINE=1 # never reach the network
+run() { if [ $DRY -eq 1 ]; then say "+ $*"; else "$@" </dev/null; fi; }
+found=0
+for p in "${PKGS[@]}"; do
+	n=${p%%	*} d=${p#*	}
+	selected "$n" || continue
+	found=1
+	if [ "$MODE" = uninstall ]; then
+		say "== $n: remove"
+		run "$PI" remove "$d" || warn "$n was not installed"
+	else
+		say "== $n"
+		missing_deps "$d" && warn "$n declares npm dependencies but has no node_modules: it may fail to load"
+		run "$PI" install "$d"
+	fi
+done
+[ $found -eq 1 ] || die "no package matched --only/--skip"
+
+if [ $DRY -eq 0 ]; then
+	say ""
+	"$PI" list </dev/null || true
+	[ "$MODE" = install ] && say "" && say "Restart pi (or /reload in a running session) to load them."
+fi
+exit 0

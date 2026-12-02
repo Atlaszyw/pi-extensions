@@ -61,7 +61,7 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 
 ## 当前状态（2026-12-01）
 
-- 扩展以本地包形式安装：在 pi-extensions 仓库根目录执行 `pi install ./compaction-model`，写入 `~/.pi/agent/settings.json` 的 `packages`。pi 直接从这个目录加载，不复制文件，修改代码后重启 pi（或执行 `/reload`）即可生效。下面的 `npm run …` 都在 `compaction-model/` 目录里执行。离线打包见仓库的 `docs/offline-bundle.md`。
+- 扩展以本地包形式安装：在 pi-extensions 仓库根目录执行 `pi install ./compaction-model`，写入 `~/.pi/agent/settings.json` 的 `packages`。pi 直接从这个目录加载，不复制文件，修改代码后重启 pi（或执行 `/reload`）即可生效。下面的 `npm run …` 都在 `compaction-model/` 目录里执行。部署到服务器见仓库的 `docs/deploy.md`。
 - `~/.pi/agent/compaction-model.json` 已设置为 `deepseek-anthropic/deepseek-v4-flash`。
 - 真实 API 测试已通过（`npm run test:real`）：对话回复全部来自 `deepseek/deepseek-flash`，压缩摘要由 `deepseek-anthropic/deepseek-v4-flash` 生成，是 pi 标准的结构化格式。一次压缩约消耗 600 个输入 token 和 650 个输出 token。
 

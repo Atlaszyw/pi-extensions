@@ -1,0 +1,59 @@
+# 部署：clone、整个文件夹拷到服务器
+
+这个仓库就是一个可以整体拷走的文件夹：
+
+- 所有扩展（compaction-model、bg-process、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
+- 仓库不再下载第三方扩展（原来的 `sync.sh` / `third-party.conf` 已删除）。需要第三方扩展时自己装，见下面的“注意”。
+- 整个文件夹拷到服务器后，`./install.sh` 对每个包执行一次 `pi install <目录>`。pi 直接从这个文件夹加载，以后只需要更新文件夹的内容。
+
+服务器上只需要 pi（单文件版即可），不需要联网，也不需要 node 和 npm。
+
+## 在 Mac 上
+
+第一次：
+
+1. `xcode-select --install`（git）。系统自带的 bash 3.2 就够用，不需要 node。
+2. `git clone https://github.com/Atlaszyw/pi-extensions.git ~/Projects/pi-extensions`
+
+每次更新：
+
+```bash
+cd ~/Projects/pi-extensions
+git pull
+```
+
+## 拷到服务器
+
+把整个 `pi-extensions` 文件夹拷过去，可以放在 `~/.pi/agent` 以外的任何位置，例如 `~/pi-extensions`。在 Mac 上用 tar 打包时加 `COPYFILE_DISABLE=1`，免得带上 `._*` 文件：
+
+```bash
+COPYFILE_DISABLE=1 tar czf pi-extensions.tgz -C ~/Projects pi-extensions
+```
+
+## 在服务器上
+
+第一次：
+
+```bash
+cd ~/pi-extensions
+./install.sh          # 对每个包执行 pi install（就地加载，不复制）
+```
+
+然后：
+
+- 配好服务器上能用的模型 provider（仓库里不带任何 key），再用 `/compaction-model` 选一个压缩用的模型。
+- dv-debug 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-debug: connected, 28 tools (deferred)`。
+- 在服务器上跑行为检查器流程时，执行 `dv-debug/scripts/install-tools.sh`，把工具装到它默认用的 `~/Tools/fsdb_tool`。
+
+**以后更新**：用新文件夹替换旧的，保持路径不变，然后重启 pi，或在会话里执行 `/reload`。只有增加或删除了包时，才需要再运行一次 `./install.sh`；它可以重复运行，不会重复安装。
+
+install.sh 的选项：`--list`、`--only a,b`、`--skip a,b`、`--dry-run`、`--uninstall`、`--pi /path/to/pi`。pi 的配置目录取 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
+
+## 注意
+
+- **文件夹不能放在 `~/.pi/agent` 里面**：那样 pi 会把包路径记成不带前缀的相对路径，pi-subagents（如果装了）不认这种写法，会悄悄跳过包里的子代理。install.sh 发现这种情况会拒绝安装。
+- pi 记下的是这个文件夹的路径。要换位置，先在旧位置运行 `./install.sh --uninstall`，再在新位置运行 `./install.sh`。
+- 脚本调用 pi 时都带 `</dev/null`：某个 provider 没配凭据时，pi 会停下来等终端输入 key，不加的话在脚本里看起来就像卡住了。
+- 增加自己的扩展：在仓库根目录新建一个目录，放一个带 `"pi"` 清单的 `package.json`，install.sh 会自动找到它。不要加 npm 依赖：服务器上没有 npm，install.sh 发现声明了依赖却没有 `node_modules` 的包会给出警告。
+- 本机（开发机）：pi 已经用本地路径装上了仓库里的包，改完代码重启 pi 就生效。
+- 第三方扩展（例如 dv-rampup / dv-vp 派发子代理要用的 pi-subagents）不归这个仓库管：能联网的机器上用 `pi install git:github.com/nicobailon/pi-subagents` 安装；不能联网的服务器上要自己把它和它的 `node_modules` 拷过去，再 `pi install <目录>`。
