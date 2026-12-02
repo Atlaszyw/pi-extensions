@@ -1,0 +1,15 @@
+{
+  "name": "pi-subagents-lite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: delegate tasks to named agents in their own pi process (parallel runs, nesting, resume). No npm dependencies.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/subagents/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:integration": "node --test test/integration.mjs"
+  }
+}

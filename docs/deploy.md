@@ -2,7 +2,7 @@
 
 这个仓库就是一个可以整体拷走的文件夹：
 
-- 所有扩展（compaction-model、bg-process、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
+- 所有扩展（compaction-model、subagents、bg-process、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
 - 仓库不再下载第三方扩展（原来的 `sync.sh` / `third-party.conf` 已删除）。需要第三方扩展时自己装，见下面的“注意”。
 - 整个文件夹拷到服务器后，`./install.sh` 对每个包执行一次 `pi install <目录>`。pi 直接从这个文件夹加载，以后只需要更新文件夹的内容。
 
@@ -51,9 +51,10 @@ install.sh 的选项：`--list`、`--only a,b`、`--skip a,b`、`--dry-run`、`-
 
 ## 注意
 
-- **文件夹不能放在 `~/.pi/agent` 里面**：那样 pi 会把包路径记成不带前缀的相对路径，pi-subagents（如果装了）不认这种写法，会悄悄跳过包里的子代理。install.sh 发现这种情况会拒绝安装。
+- **文件夹不能放在 `~/.pi/agent` 里面**：那样 pi 会把包路径记成不带前缀的相对路径，有的扩展不认这种写法（pi-subagents 会悄悄跳过包里的子代理）。install.sh 发现这种情况会拒绝安装。
 - pi 记下的是这个文件夹的路径。要换位置，先在旧位置运行 `./install.sh --uninstall`，再在新位置运行 `./install.sh`。
 - 脚本调用 pi 时都带 `</dev/null`：某个 provider 没配凭据时，pi 会停下来等终端输入 key，不加的话在脚本里看起来就像卡住了。
 - 增加自己的扩展：在仓库根目录新建一个目录，放一个带 `"pi"` 清单的 `package.json`，install.sh 会自动找到它。不要加 npm 依赖：服务器上没有 npm，install.sh 发现声明了依赖却没有 `node_modules` 的包会给出警告。
 - 本机（开发机）：pi 已经用本地路径装上了仓库里的包，改完代码重启 pi 就生效。
-- 第三方扩展（例如 dv-rampup / dv-vp 派发子代理要用的 pi-subagents）不归这个仓库管：能联网的机器上用 `pi install git:github.com/nicobailon/pi-subagents` 安装；不能联网的服务器上要自己把它和它的 `node_modules` 拷过去，再 `pi install <目录>`。
+- dv-rampup / dv-vp 派发子代理用的是仓库里的 `subagents` 包（原来要第三方的 pi-subagents，它有 npm 依赖，已不再需要）。
+- 其他第三方扩展不归这个仓库管：能联网的机器上用 `pi install git:…` 安装；不能联网的服务器上要自己把它和它的 `node_modules` 拷过去，再 `pi install <目录>`。

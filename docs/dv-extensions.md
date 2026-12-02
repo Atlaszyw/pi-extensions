@@ -1,6 +1,6 @@
 # DV 扩展：dv-rampup、dv-vp、dv-debug
 
-skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`dv-debug/`。每个目录本身就是一个完整的 pi 包：`package.json`、`skills/`、`agents/`（pi-subagents 子代理）、`prompts/`（编排命令），dv-debug 还有 `extensions/` 和 `mcp/`。部署方式和其他包一样，见 `deploy.md`。
+skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`dv-debug/`。每个目录本身就是一个完整的 pi 包：`package.json`、`skills/`、`agents/`（子代理，由 `subagents` 包派发）、`prompts/`（编排命令），dv-debug 还有 `extensions/` 和 `mcp/`。部署方式和其他包一样，见 `deploy.md`。
 
 | extension | skill | 子代理 | 编排命令 | 依赖 |
 |---|---|---|---|---|
@@ -11,14 +11,14 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
 - **本机直接改仓库就行**：本机 pi 已经用 `pi install` 把 `~/Projects/pi-extensions` 下的 compaction-model、dv-rampup、dv-vp、dv-debug、thu-eda 作为本地包装上了，pi 直接从这些目录加载，改完重启 pi 或执行 `/reload` 就生效。改完提交并推送，Mac 上 `git pull` 后把文件夹拷到服务器。
 - **仓库的来历**：2026-12-01 新建，原名 dv-extensions，同日改名为 pi-extensions，并把 compaction-model 从 `~/Projects/pi` 移了进来（那个目录不是 git 仓库，现在只留一个说明；GitHub 会把旧仓库地址重定向过来）。2026-12-02 起不再打 tar 包，改为整个文件夹拷到服务器（`deploy.md`）。各个 skill 原来的开发历史没有推到 GitHub，因为旧历史里有清华 license 服务器的地址。这些历史（main、stimulus-skills、feat/behavior-checker-skills 三个分支，共 95 个提交）归档在本机的裸仓库 `~/Projects/dv-skills-history.git`，例如可以用 `git -C ~/Projects/dv-skills-history.git log feat/behavior-checker-skills` 查看。
 - `thu-eda/`、`.superpowers/`、`.removed/`、`__pycache__/` 都写进了 `.gitignore`，不进仓库。
-- **新加 skill**：放进对应 extension 的 `skills/<名字>/` 下，同组内仍按同级目录互相引用。新子代理按 pi-subagents 的格式放进 `agents/`，新编排命令放进 `prompts/`。
+- **新加 skill**：放进对应 extension 的 `skills/<名字>/` 下，同组内仍按同级目录互相引用。新子代理按 `subagents/README.md` 里的格式（与 pi-subagents 相同）放进 `agents/`，新编排命令放进 `prompts/`。
 - **子代理的格式**（从 opencode 一次性转换过来，以后直接维护这个格式）：
   - `tools:` 用逗号分隔，例如 `read, grep, find, ls, bash, edit, write`
   - 需要再派发子代理的，写 `allowNestedSubagents: true`
   - skill 白名单写 `skills: a, b`，同时写 `inheritSkills: false`
   - `systemPromptMode: append`，保留 pi 自带的工具说明
   - 转换时 `plan-review` 原来的 shell="ask" 改成了允许（pi 的子代理不能交互），edit 仍然禁止。
-- **编排命令**：`/ramp-up`、`/vp-orchestrator`、`/dv-mas` 在主会话里运行，用 pi-subagents 派发子代理。命令后面跟的文字会放到提示末尾作为任务，例如 `/ramp-up 分析 rtl/foo.sv`。**本机还没装 pi-subagents**（需要你手动装，见 `deploy.md` 的“注意”），装上之前这些编排命令派发不出子代理。
+- **编排命令**：`/ramp-up`、`/vp-orchestrator`、`/dv-mas` 在主会话里运行，用仓库里的 `subagents` 包派发子代理（2026-12-02 起替代第三方的 pi-subagents）。命令后面跟的文字会放到提示末尾作为任务，例如 `/ramp-up 分析 rtl/foo.sv`。没装 `subagents` 时，这些编排命令派发不出子代理。`/vp-orchestrator` 对 `traceability-audit` 用的“续接”就是 `subagent` 工具的 `resume`。
 - **同级目录在组内依然成立**：`verification-planning/dispatch.py`、`generating-behavior-checkers/dispatch.py` 以及文档里 `../<skill>` 这类路径照常可用。组与组之间只按名字引用。搬迁前后各跑了一遍全部测试，结果完全一致。
 - **dv-debug 带一个 MCP server**（2026-12-01 起；fsdbq/covq 原来在 `~/Projects/fsdb-waveform-skills` 单独开发，已经合并进来，那个仓库只留作历史）：fsdbq、covq、fsdbrc 的 28 个子命令都是工具（`fsdb_value`、`cov_items`、`fsdb_rc` 等），装上 dv-debug 后 pi 自动注册，调试时由 tool_search 按需加载。服务器上需要 Verdi（fsdbq/covq 自己加载 Verdi 环境），以及 3.6 以上的 python3；没有的话会自动改用 Verdi 自带的 Python。用法、ssh 远程配置、Claude Code 配置见仓库根目录的 README。
   - 已验证：本机 pi 能连上 server，28 个工具全部注册；断网安装到全新的 pi 配置目录后同样能连上；在清华服务器上用真实的 Verdi（Python 3.14 和 Verdi 自带的 3.6）跑通了单元测试和波形/覆盖率查询；DeepSeek 在 pi 里自己通过 tool_search 找到工具，答对了一个失败用例的错误、取值和驱动语句。

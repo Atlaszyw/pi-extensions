@@ -5,6 +5,7 @@
 | 包 | 内容 | 命令 |
 |---|---|---|
 | `compaction-model` | 用指定的 provider/模型做上下文压缩（自动压缩和 `/compact`），对话模型不变；说明见 `compaction-model/README.md` | `/compaction-model` |
+| `subagents` | 子代理：`subagent` 工具把任务交给有名字的子代理，每个在单独的 pi 进程里运行，可并行、嵌套、续接；dv-rampup / dv-vp 的子代理和编排命令靠它派发；替代 pi-subagents，无 npm 依赖；说明见 `subagents/README.md` | `/subagents` |
 | `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | `/ps` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
@@ -18,6 +19,7 @@
 git clone https://github.com/Atlaszyw/pi-extensions.git ~/Projects/pi-extensions
 cd ~/Projects/pi-extensions
 pi install ./compaction-model
+pi install ./subagents
 pi install ./bg-process
 pi install ./dv-rampup
 pi install ./dv-vp
@@ -26,11 +28,7 @@ pi install ./dv-debug
 
 pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可生效。按需挑着装，各包互不依赖，只有 `dv-rampup` 和 `dv-vp` 要一起装。
 
-子代理（`agents/`）和编排命令需要 [pi-subagents](https://github.com/nicobailon/pi-subagents)：
-
-```sh
-pi install git:github.com/nicobailon/pi-subagents
-```
+子代理（`agents/`）和编排命令由 `subagents` 包派发，用 dv-rampup / dv-vp 时要一起装。它读的是 pi-subagents 的子代理格式，不要再装 pi-subagents，两者都注册 `subagent` 工具。
 
 ## 依赖
 
@@ -64,7 +62,7 @@ git pull
 ./install.sh      # 对每个包执行 pi install，就地加载；以后只需要更新文件夹内容
 ```
 
-服务器只需要 pi，不需要联网、node、npm。仓库不负责下载第三方扩展（如 pi-subagents），需要的话自己装。细节见 `docs/deploy.md`；DV 扩展的维护说明见 `docs/dv-extensions.md`。
+服务器只需要 pi，不需要联网、node、npm。仓库不负责下载第三方扩展，需要的话自己装。细节见 `docs/deploy.md`；DV 扩展的维护说明见 `docs/dv-extensions.md`。
 
 ## 目录约定
 
@@ -72,7 +70,7 @@ git pull
 dv-xxx/
   package.json   # "pi": {skills, prompts, extensions}；"pi-subagents": {agents}
   skills/        # 每个子目录一个 skill（SKILL.md）
-  agents/        # pi-subagents 子代理定义
+  agents/        # 子代理定义（由 subagents 包派发，格式与 pi-subagents 相同）
   prompts/       # 编排命令（prompt 模板）
 ```
 
