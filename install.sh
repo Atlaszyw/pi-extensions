@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Install every pi package in this folder into pi, in place (compaction-model,
-# bg-process, dv-*, ...). pi loads them from here, so afterwards you only
-# replace this folder's contents (then restart pi or /reload); run this again
-# when a package was added or removed. It is safe to run again: nothing is
-# installed twice.
+# subagents, bg-process, dv-*, ...). pi loads them from here, so afterwards you
+# only replace this folder's contents (then restart pi or /reload); run this
+# again when a package was added or removed. Packages pi already has (as
+# `pi list` shows them) are skipped.
 #
-#   ./install.sh                  install all
-#   ./install.sh --list           show the packages it would install
+#   ./install.sh                  install all that are not installed yet
+#   ./install.sh --list           show the packages, and which are installed
 #   ./install.sh --only a,b       only these   (--skip a,b: all but these)
 #   ./install.sh --dry-run        print the pi commands only
 #   ./install.sh --uninstall      remove them from pi again
@@ -67,11 +67,30 @@ if [ -n "$ONLY" ]; then
 	done
 fi
 
+export PI_OFFLINE=1 # never reach the network
+
+# Packages pi has installed for the user (the "User packages:" section of
+# `pi list`, whose indented lines are resolved paths), one physical path per line.
+installed_paths() {
+	"$PI" list </dev/null 2>/dev/null | awk '
+		/^[^ ].*:$/ { user = ($0 == "User packages:"); next }
+		user && /^    \// { sub(/^    /, ""); print }' |
+		while IFS= read -r p; do
+			if [ -d "$p" ]; then (cd "$p" && pwd -P); else printf '%s\n' "$p"; fi
+		done
+}
+is_installed() { [ -n "$INSTALLED" ] && printf '%s\n' "$INSTALLED" | grep -qxF "$1"; }
+
 if [ "$MODE" = list ]; then
+	# Which are installed is shown when pi is there; the list itself needs no pi.
+	INSTALLED="" HAVE_PI=0
+	if command -v "$PI" >/dev/null 2>&1; then INSTALLED=$(installed_paths) HAVE_PI=1; fi
 	for p in "${PKGS[@]}"; do
 		n=${p%%	*} d=${p#*	}
 		selected "$n" || continue
-		printf '%-20s %s\n' "$n" "$d"
+		state=""
+		[ $HAVE_PI -eq 1 ] && { is_installed "$d" && state=installed || state="-"; }
+		printf '%-20s %-10s %s\n' "$n" "$state" "$d"
 	done
 	exit 0
 fi
@@ -85,25 +104,37 @@ if [ -d "$AGENT_DIR" ]; then
 	case "$ROOT/" in "$agent_real"/*) die "this folder is inside $AGENT_DIR: move it out (e.g. ~/pi-extensions), then run install.sh again" ;; esac
 fi
 
-export PI_OFFLINE=1 # never reach the network
+INSTALLED=$(installed_paths)
 run() { if [ $DRY -eq 1 ]; then say "+ $*"; else "$@" </dev/null; fi; }
-found=0
+found=0 changed=0 skipped=()
 for p in "${PKGS[@]}"; do
 	n=${p%%	*} d=${p#*	}
 	selected "$n" || continue
 	found=1
 	if [ "$MODE" = uninstall ]; then
+		if ! is_installed "$d"; then
+			skipped+=("$n")
+			continue
+		fi
 		say "== $n: remove"
-		run "$PI" remove "$d" || warn "$n was not installed"
+		run "$PI" remove "$d"
 	else
+		if is_installed "$d"; then
+			skipped+=("$n")
+			continue
+		fi
 		say "== $n"
 		missing_deps "$d" && warn "$n declares npm dependencies but has no node_modules: it may fail to load"
 		run "$PI" install "$d"
 	fi
+	changed=1
 done
 [ $found -eq 1 ] || die "no package matched --only/--skip"
+if [ ${#skipped[@]} -gt 0 ]; then
+	if [ "$MODE" = uninstall ]; then say "not installed, skipped: ${skipped[*]}"; else say "already installed, skipped: ${skipped[*]}"; fi
+fi
 
-if [ $DRY -eq 0 ]; then
+if [ $DRY -eq 0 ] && [ $changed -eq 1 ]; then
 	say ""
 	"$PI" list </dev/null || true
 	[ "$MODE" = install ] && say "" && say "Restart pi (or /reload in a running session) to load them."

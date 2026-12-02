@@ -8,9 +8,9 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
 | **dv-vp** | verification-planning、vplan-tools、特征提取、方法分配、覆盖率模型、TB 架构、计划评审、追溯审计、writing-coverage-code、designing-verification-environment，以及 stimulus 规划的 7 个（共 17 个） | feature-extraction、extraction-scout/worker、method-assignment、coverage-planning/worker/implementation/fill、tb-architecture、plan-review、traceability-audit、mas-*（7 个），共 18 个 | `/vp-orchestrator`、`/dv-mas` | dv-rampup（流程里会引用） |
 | **dv-debug** | debugging-with-waveforms、fsdb-tool、fsdb-rc、fsdb-class-objects、vcs-coverage-tool，以及 behavior-checkers 的 5 个（共 10 个） | – | – | – |
 
-- **本机直接改仓库就行**：本机 pi 已经用 `pi install` 把 `~/Projects/pi-extensions` 下的 compaction-model、dv-rampup、dv-vp、dv-debug、thu-eda 作为本地包装上了，pi 直接从这些目录加载，改完重启 pi 或执行 `/reload` 就生效。改完提交并推送，Mac 上 `git pull` 后把文件夹拷到服务器。
+- **本机直接改仓库就行**：本机 pi 已经用 `pi install` 把 `~/Projects/pi-extensions` 下的 compaction-model、dv-rampup、dv-vp、dv-debug 作为本地包装上了，pi 直接从这些目录加载，改完重启 pi 或执行 `/reload` 就生效。改完提交并推送，Mac 上 `git pull` 后把文件夹拷到服务器。
 - **仓库的来历**：2026-12-01 新建，原名 dv-extensions，同日改名为 pi-extensions，并把 compaction-model 从 `~/Projects/pi` 移了进来（那个目录不是 git 仓库，现在只留一个说明；GitHub 会把旧仓库地址重定向过来）。2026-12-02 起不再打 tar 包，改为整个文件夹拷到服务器（`deploy.md`）。各个 skill 原来的开发历史没有推到 GitHub，因为旧历史里有清华 license 服务器的地址。这些历史（main、stimulus-skills、feat/behavior-checker-skills 三个分支，共 95 个提交）归档在本机的裸仓库 `~/Projects/dv-skills-history.git`，例如可以用 `git -C ~/Projects/dv-skills-history.git log feat/behavior-checker-skills` 查看。
-- `thu-eda/`、`.superpowers/`、`.removed/`、`__pycache__/` 都写进了 `.gitignore`，不进仓库。
+- `.superpowers/`、`.removed/`、`__pycache__/` 都写进了 `.gitignore`，不进仓库。
 - **新加 skill**：放进对应 extension 的 `skills/<名字>/` 下，同组内仍按同级目录互相引用。新子代理按 `subagents/README.md` 里的格式（与 pi-subagents 相同）放进 `agents/`，新编排命令放进 `prompts/`。
 - **子代理的格式**（从 opencode 一次性转换过来，以后直接维护这个格式）：
   - `tools:` 用逗号分隔，例如 `read, grep, find, ls, bash, edit, write`
@@ -24,7 +24,7 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
   - 已验证：本机 pi 能连上 server，28 个工具全部注册；断网安装到全新的 pi 配置目录后同样能连上；在清华服务器上用真实的 Verdi（Python 3.14 和 Verdi 自带的 3.6）跑通了单元测试和波形/覆盖率查询；DeepSeek 在 pi 里自己通过 tool_search 找到工具，答对了一个失败用例的错误、取值和驱动语句。
   - 行为检查器流程在远程机器上调用 `~/Tools/fsdb_tool/fsdbq`，要更新那份工具，在那台机器上运行 `dv-debug/scripts/install-tools.sh`。
   - covq 也在 fsdbq 的后台进程里运行（2026-12-01 起），两个工具共用一个 Verdi license：只有第一次调用要签出（清华服务器上约 10 秒），之后每次调用都在 1 秒内。参数里带 `/dev/fd/N`（bash 的 `<(...)`）的调用会改为直接运行，因为后台打不开调用方的文件描述符。
-- **依赖**：dv-rampup 和 dv-vp 互相引用对方的 skill，**应该一起装**；dv-debug 可以单独装。`thu-eda` 只在本机用，不进仓库。
+- **依赖**：dv-rampup 和 dv-vp 互相引用对方的 skill，**应该一起装**；dv-debug 可以单独装。连接 THU 服务器的 `thu-remote-eda` skill 只在本机用，是 pi 的本地 skill（`~/.pi/agent/skills/thu-remote-eda/`，`~/.claude/skills/` 里的链接也指向它），不在这个仓库里。
 - **Claude Code 照常可用**：`~/.claude/skills` 是一个普通目录，里面是指向 `~/Projects/pi-extensions/*/skills/*` 的软链接，Claude Code 自己的 `synced/` 也在里面。以后新加 skill，要在这里补一个软链接，Claude Code 才能看到。
 - analyse-tool 已经删除，其他 skill 里对它的引用也清理掉了。备份在 `~/Projects/pi-extensions/.removed/analyse-tool-20261201.tar.gz`（已加入 `.gitignore`）。
 - opencode 已经从本机删除（2026-12-01）：配置、数据（包括会话记录和 `auth.json`）、state 目录，以及 `config.fish` 里的 PATH 设置。

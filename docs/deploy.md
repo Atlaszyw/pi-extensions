@@ -45,9 +45,9 @@ cd ~/pi-extensions
 - dv-debug 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-debug: connected, 28 tools (deferred)`。
 - 在服务器上跑行为检查器流程时，执行 `dv-debug/scripts/install-tools.sh`，把工具装到它默认用的 `~/Tools/fsdb_tool`。
 
-**以后更新**：用新文件夹替换旧的，保持路径不变，然后重启 pi，或在会话里执行 `/reload`。只有增加或删除了包时，才需要再运行一次 `./install.sh`；它可以重复运行，不会重复安装。
+**以后更新**：用新文件夹替换旧的，保持路径不变，然后重启 pi，或在会话里执行 `/reload`。只有增加或删除了包时，才需要再运行一次 `./install.sh`：`pi list` 里已经有的包会跳过，只装新的（`--uninstall` 也只卸掉确实装着的）。
 
-install.sh 的选项：`--list`、`--only a,b`、`--skip a,b`、`--dry-run`、`--uninstall`、`--pi /path/to/pi`。pi 的配置目录取 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
+install.sh 的选项：`--list`（同时显示哪些已经装了）、`--only a,b`、`--skip a,b`、`--dry-run`、`--uninstall`、`--pi /path/to/pi`。pi 的配置目录取 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
 
 ## 注意
 
