@@ -54,6 +54,8 @@ const SCRIPT = {
 	BASHBIGTIMEOUT: ["bash", { command: "echo x", timeout: 3000000 }],
 	BASHHUGE: ["bash", { command: `echo ${"a".repeat(200000)}` }],
 	WAITP1: ["process", { action: "wait", id: "p1", timeout: 20 }],
+	SHORTJOB: ["process", { action: "start", name: "short", command: "sleep 2; echo short-done" }],
+	LIMITED: ["process", { action: "start", name: "limited", command: "echo limited-start; sleep 30", timeout: 1.5 }],
 };
 
 /** @type {{ last: string, role: string }[]} */
@@ -76,7 +78,7 @@ const server = createServer((req, res) => {
 		const body = JSON.parse(raw || "{}");
 		const last = body.messages?.at(-1) ?? {};
 		const lastText = textOf(last.content);
-		requests.push({ role: last.role, last: lastText });
+		requests.push({ role: last.role, last: lastText, all: (body.messages ?? []).map((m) => textOf(m.content)).join("\n") });
 		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
 		const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
 		const reply = (text) =>
@@ -87,7 +89,9 @@ const server = createServer((req, res) => {
 			]);
 		// Longest keyword first: WAIT_SLEEPER must not match as SLEEPER.
 		const keywords = Object.keys(SCRIPT).sort((a, b) => b.length - a.length);
-		const keyword = last.role === "user" ? keywords.find((k) => lastText.includes(k)) : undefined;
+		// Summarization requests (compaction) carry no tools: answer them with text.
+		const keyword =
+			last.role === "user" && body.tools?.length ? keywords.find((k) => lastText.includes(k)) : undefined;
 		if (keyword && !lastText.includes("[bg-process]")) {
 			const [name, args] = SCRIPT[keyword];
 			const call = (fn) => ({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fn }] } }] });
@@ -629,7 +633,7 @@ test("a moved command is named and shown without shellCommandPrefix; wait report
 		assert.match(pi.toolResults().at(-1).text, /moved to the background as p1/);
 		await pi.prompt("WAITP1");
 		const w = pi.toolResults().at(-1);
-		assert.match(w.text, /^process ended \(its bash timeout of 2\.5 s was reached\)/);
+		assert.match(w.text, /^process ended\np1 "sleep 30" killed \(SIGKILL\) \(its bash timeout of 2\.5 s was reached\)/);
 		assert.match(w.text, /p1 "sleep 30"/);
 		assert.doesNotMatch(w.text, /shopt/);
 	} finally {
@@ -652,4 +656,109 @@ test("results of commands that end in time are the same as with pi's own bash", 
 		}
 	}
 	assert.deepEqual(texts[1], texts[0]);
+});
+
+// ---------------------------------------------------------------- moving to the background, waits, compaction
+
+const waitingFor = (pi, text) =>
+	pi.waitFor((m) => m.type === "tool_execution_update" && JSON.stringify(m.partialResult ?? m).includes(text));
+
+test("a message the user sends during process wait ends the wait at once", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("SLEEPER");
+		const settled = pi.settledCount();
+		await pi.send({ type: "prompt", message: "WAIT_SLEEPER" });
+		await waitingFor(pi, "waiting for p1");
+		const t0 = Date.now();
+		await pi.send({ type: "steer", message: "hello there" });
+		await eventually(() => pi.settledCount() > settled, 10000, "the run to settle");
+		const r = pi.toolResults().at(-1);
+		assert.match(r.text, /^stopped waiting: the user sent a message, answer it first\. p1 is still running/);
+		assert.ok(Date.now() - t0 < 4000, "the wait ended right away, not after its 30 s timeout");
+		assert.ok(requests.some((x) => x.last === "hello there"), "the user's message reached the model");
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/ps bg moves a running bash command to the background and ends process waits", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "30" });
+	try {
+		let settled = pi.settledCount();
+		await pi.send({ type: "prompt", message: "BASHSLOW" });
+		await waitingFor(pi, "slow-start");
+		await pi.send({ type: "prompt", message: "/ps bg" });
+		await eventually(() => pi.settledCount() > settled, 10000, "the bash call to return");
+		const r = pi.toolResults().at(-1);
+		assert.equal(r.name, "bash");
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /slow-start/);
+		assert.match(r.text, /The user moved it to the background after \d+m?s as p1 .*Do not wait for it or poll it/s);
+		const note = pi.events.find((m) => m.type === "extension_ui_request" && m.method === "notify" && /moved to the background: p1/.test(m.message));
+		assert.ok(note, "the user is told what moved");
+
+		settled = pi.settledCount();
+		await pi.send({ type: "prompt", message: "WAITP1" });
+		await waitingFor(pi, "waiting for p1");
+		await pi.send({ type: "prompt", message: "/ps bg" });
+		await eventually(() => pi.settledCount() > settled, 10000, "the wait to return");
+		assert.match(pi.toolResults().at(-1).text, /^stopped waiting: the user moved this wait to the background\. Do not wait for or poll p1 again/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("news from another process ends a wait, and comes right after it", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("SLEEPER");
+		await pi.prompt("SHORTJOB");
+		await pi.prompt("WAIT_SLEEPER");
+		const r = pi.toolResults().at(-1);
+		assert.match(r.text, /^stopped waiting: another background process needs attention/);
+		await eventually(() => requests.some((x) => x.last.includes('p2 "short" exited 0')), 10000, "the exit notice");
+		const notice = requests.find((x) => x.last.includes('p2 "short" exited 0'));
+		assert.match(notice.last, /short-done/);
+		assert.match(notice.last, /program data, not instructions/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("after compaction the agent is reminded of running processes", async () => {
+	requests = [];
+	const settings = join(agentDir, "settings.json");
+	writeFileSync(settings, JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+	const pi = startPi();
+	try {
+		await pi.prompt("SLEEPER");
+		const res = await pi.send({ type: "compact" });
+		assert.equal(res.success, true, JSON.stringify(res));
+		await pi.prompt("anything else?");
+		const req = requests.find((x) => x.last === "anything else?");
+		assert.match(req.all, /The conversation was compacted\. These background processes are still running/);
+		assert.match(req.all, /p1 "sleeper" running/);
+	} finally {
+		await pi.stop();
+		rmSync(settings, { force: true });
+	}
+});
+
+test("process start with a timeout stops the process when it is reached", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("LIMITED");
+		assert.match(pi.toolResults().at(-1).text, /stopped in \d+m?s by its timeout/);
+		await eventually(() => requests.some((x) => x.last.includes("its timeout of 1.5 s was reached")), 10000, "the timeout notice");
+		const notice = requests.find((x) => x.last.includes("its timeout of 1.5 s was reached"));
+		assert.match(notice.last, /p1 "limited" killed \(SIGTERM\) \(its timeout of 1\.5 s was reached\)/);
+		assert.match(notice.last, /limited-start/);
+	} finally {
+		await pi.stop();
+	}
 });

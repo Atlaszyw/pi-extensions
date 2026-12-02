@@ -107,6 +107,10 @@ export interface Snapshot {
 	notify: NotifyMode;
 	/** The leader ended but processes it started still run in its process group. */
 	lingering: boolean;
+	/** When a timeout stops it (epoch ms), while it runs. */
+	deadlineAt?: number;
+	/** Why the extension stopped it, e.g. a timeout. */
+	note?: string;
 	watches: { pattern: string; regex: boolean; stream: StreamFilter; repeat: boolean; fired: number; armed: boolean }[];
 }
 
@@ -215,6 +219,8 @@ export class Proc {
 	hidden: boolean;
 	/** Why the process was stopped, when the extension stopped it on its own. */
 	note?: string;
+	/** When a timeout stops it (epoch ms). */
+	deadlineAt?: number;
 	private readonly onRaw?: (chunk: Buffer) => void;
 	private readonly stdinMode: "pipe" | "ignore";
 	/** What the shell runs (command is what is shown). */
@@ -615,6 +621,8 @@ export class Proc {
 			lines: this.lineCount,
 			notify: this.notify,
 			lingering: this.exitDone && this.lingering,
+			deadlineAt: this.running ? this.deadlineAt : undefined,
+			note: this.note,
 			watches: this.watches.map((w) => ({
 				pattern: w.pattern,
 				regex: !!w.regex,
@@ -722,6 +730,21 @@ export class ProcessManager {
 		proc.hidden = false;
 		this.procs.set(proc.id, proc);
 		this.opts.onChange?.();
+	}
+
+	/**
+	 * Stop the process if it is still running after ms; note says why, in its exit notice.
+	 * The deadline is shown in list and status (deadlineAt).
+	 */
+	setDeadline(proc: Proc, ms: number, note: string, signal: KillSignal = "SIGTERM"): void {
+		proc.deadlineAt = Date.now() + ms;
+		const t = setTimeout(() => {
+			if (!proc.running) return;
+			proc.note = note;
+			void this.kill(proc, "agent", signal);
+		}, ms);
+		t.unref?.();
+		void proc.finished.then(() => clearTimeout(t));
 	}
 
 	/** Forget a finished foreground bash run and its log. */

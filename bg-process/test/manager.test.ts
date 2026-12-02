@@ -510,3 +510,24 @@ test("defaultName picks the first real step of the command", () => {
 	assert.equal(defaultName("echo 'only output'"), "echo only");
 	assert.equal(defaultName("   "), "process");
 });
+
+test("setDeadline stops a process that runs too long and notes why", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "sleep 30", cwd: root });
+	m.setDeadline(p, 300, "its timeout of 0.3 s was reached");
+	assert.ok(p.snapshot().deadlineAt, "the deadline is visible while it runs");
+	await p.finished;
+	await sleep(50);
+	const s = p.snapshot();
+	assert.equal(s.status, "killed");
+	assert.equal(s.note, "its timeout of 0.3 s was reached");
+	assert.equal(s.deadlineAt, undefined);
+	assert.equal(events.filter((e) => e.kind === "exit").length, 1);
+	const quick = m.start({ command: "true", cwd: root });
+	m.setDeadline(quick, 200, "never");
+	await quick.finished;
+	await sleep(300);
+	assert.equal(quick.snapshot().status, "exited");
+	assert.equal(quick.snapshot().note, undefined);
+	await m.shutdown();
+});
