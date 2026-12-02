@@ -1,0 +1,15 @@
+{
+  "name": "pi-bg-process",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: background processes (start, watch, wait, write, kill) with a /ps panel. No npm dependencies.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/bg-process/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:integration": "node --test test/integration.mjs"
+  }
+}

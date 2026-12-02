@@ -5,6 +5,7 @@
 | 包 | 内容 | 命令 |
 |---|---|---|
 | `compaction-model` | 用指定的 provider/模型做上下文压缩（自动压缩和 `/compact`），对话模型不变；说明见 `compaction-model/README.md` | `/compaction-model` |
+| `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | `/ps` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 波形调试（FSDB）、覆盖率库查询（VCS vdb）、Verdi signal.rc 视图，DUT 行为检查器的生成、映射、分诊（10 个 skill），以及把 fsdbq/covq/fsdbrc 包成工具的 MCP server | – |
@@ -17,6 +18,7 @@
 git clone https://github.com/Atlaszyw/pi-extensions.git ~/Projects/pi-extensions
 cd ~/Projects/pi-extensions
 pi install ./compaction-model
+pi install ./bg-process
 pi install ./dv-rampup
 pi install ./dv-vp
 pi install ./dv-debug

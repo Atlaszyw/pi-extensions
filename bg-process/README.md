@@ -1,0 +1,109 @@
+# bg-process：pi 的后台进程管理（单扩展、零依赖）
+
+让 agent 在后台跑开发服务器、watcher、长时间构建、日志 tail，对话不被阻塞。进程退出或输出匹配到关注的模式时，扩展会主动把消息发给 agent，不需要轮询。agent 用普通 bash 跑的命令超过 60 秒还没结束，也会自动转到后台，不再卡住整个对话。
+
+整个扩展只有 `extensions/bg-process/` 下的两个文件，`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
+
+## 安装
+
+```sh
+pi install ~/Projects/pi-extensions/bg-process
+```
+
+服务器上随整个 pi-extensions 文件夹用 `./install.sh` 安装。和其他进程类扩展（`@aliou/pi-processes` 等）不要同时装：它们也注册 `process` 工具和 `/ps` 命令。
+
+## agent 用的 `process` 工具
+
+| action | 作用 | 主要参数 |
+|---|---|---|
+| `start` | 在后台运行命令，立即返回 id（`p1`、`p2`…） | `command`，可选 `name`、`cwd`、`env`（`["K=V"]`）、`watch`、`notify` |
+| `list` | 列出所有进程（状态、pid、运行时长、日志路径） | – |
+| `output` | 最近的输出 | `id`，可选 `tail`（默认 40，最多 500）、`stream`、`grep` |
+| `wait` | 阻塞到进程结束、出现 `until` 匹配的新行，或超时 | `id`，可选 `until`、`timeout`（秒，默认 60，最多 3600） |
+| `write` | 写 stdin（REPL、交互式 CLI），返回写入后的新输出 | `id`、`input`（要换行就带 `\n`），可选 `end`（关闭 stdin）、`until`、`timeout`（默认 1 秒） |
+| `kill` | 结束整个进程组：先发 `signal`（默认 SIGTERM），3 秒内组里还有进程就补 SIGKILL | `id`，可选 `signal` |
+| `clear` | 清掉已结束的进程及其日志，运行中的不动 | 可选 `id` |
+| `watch` | 修改运行中进程的 watch | `id`、`watch`，`watchMode` 为 `append`（默认）、`replace` 或 `clear` |
+
+`id` 也可以写进程名（同名时优先取正在运行的那个）。`grep`、`until` 默认按字面子串匹配，`regex: true` 改为正则，`ignoreCase: true` 忽略大小写。
+
+### 通知：什么时候会叫醒 agent
+
+- **watch 匹配**：`watch` 是一组 `{pattern, regex?, ignoreCase?, stream?, repeat?}`，按完整行匹配。默认只触发一次；`repeat: true` 每次匹配都通知，但同一个 watch 5 秒内最多一条，期间的匹配会合并成“N 次匹配，显示最新一行”。
+- **进程退出**：由 `notify` 决定：`turn`（默认）立即发消息，agent 空闲时会开始新一轮；`context` 只附在下一轮对话里，不打断；`none` 不通知。
+- 250 ms 内的多个事件合并成一条 `bg-process` 消息，消息里带最后 15 行输出和完整日志路径。
+- 不会重复通知：`start` 的头 0.8 秒里就结束的命令（例如命令不存在）直接作为 `start` 的结果返回，失败时标为错误；`wait`、`write`、`kill` 执行期间发生的退出和 watch 匹配（包括还在 250 ms 合并窗口里、没发出去的）写进这次工具调用的结果里，不再单独发消息。同时有几个 `wait` 时，每个事件只交给其中一个。退出消息已经发出后才 `wait` 的，结果里会注明“已在 bg-process 消息里报告过”。
+- 用户在 `/ps` 里结束的进程按 `context` 处理；如果 agent 正在 `wait` 它，`wait` 的结果写明“被用户停止，没有要求就不要重启”。
+
+### 输出和日志
+
+- 每个进程在内存里保留最近 5000 行；去掉 ANSI 颜色，`\r` 进度条只保留最后的状态；单行超过 4000 字符会截断。`output` 给模型看的每行最多 500 字符。
+- 完整输出写在 `$TMPDIR/pi-bg-process-XXXXXX/<id>.log`：目录用 mkdtemp 建，权限 0700，日志文件 0600，同机其他用户读不到；stdout 和 stderr 按到达顺序混在一起，单个文件上限 50 MB。agent 可以直接用 `read` 看。`output` 和 `wait` 的结果里，stderr 行以 `[err] ` 开头。
+
+### 进程的生命周期
+
+- 命令用 `bash -c` 执行（没有 bash 时用 `/bin/sh`，`PI_BG_PROCESS_SHELL` 可以指定），继承 pi 的环境变量，每个进程自成一个进程组，`kill` 能结束它派生出的所有子进程。
+- 命令本身结束了、但它启动的子进程（例如 `server & echo ok`）还留在进程组里时，状态会写成“exited 0, but processes it started still run in its group”。这些子进程仍归扩展管：`kill` 结束它们，`clear` 不会清掉这条记录，会话结束时一起清理。
+- 进程属于当前会话：退出 pi、`/new`、`/resume`、`/fork`、`/reload` 时，扩展对每个还有成员的进程组发 SIGTERM，1.5 秒后对剩下的发 SIGKILL，并删除日志目录。pi 异常退出时，`exit` 钩子也会 SIGKILL 剩下的进程组。
+- 状态：`running`、`exited`（退出码 0）、`failed`（非 0、启动失败，或因 SIGSEGV、SIGABRT、SIGKILL（例如 OOM）等信号崩溃）、`killed`（被 `kill`、`/ps` 结束，或被外部的 SIGTERM、SIGINT、SIGHUP 结束）。
+
+## bash 超时自动转后台
+
+扩展替换了 pi 的 `bash` 工具：参数、输出截断、界面显示、`shellPath` 和 `shellCommandPrefix` 设置、`PI_SESSION_*` 环境变量都和原来的一样，只是命令改由扩展的进程管理器来跑。
+
+- 60 秒内结束的命令和原来完全一样：返回输出和退出码，不留任何记录。
+- 超过 60 秒还在跑的命令不会被杀掉：这次 bash 调用立即返回，结果里是到目前为止的输出（最后 40 行）、进程 id（`p1`…）和日志路径，命令继续在后台跑。之后和 `process start` 启动的进程一样：结束时 agent 收到 `bg-process` 消息（空闲时会开始新一轮），可以用 `process` 工具查看输出、`wait`、`kill`、加 watch，也会出现在 `/ps` 里。日志从命令开始时记起，包括转后台之前的输出。
+- 调用带了 `timeout`：不超过 60 秒的照原样处理（到时杀掉，报超时错误）；超过 60 秒的先转后台，到了 `timeout` 仍然杀掉，退出消息里注明“bash timeout 到了”。
+- 中断（Esc）会杀掉还在前台跑的命令；已经转到后台的不受影响。
+- 命令本身结束了、但留下了还在跑的子进程（`PI_BG_PROCESS_ALLOW_SHELL_BG=1` 放行了 `&`，或者用 `$!` 自己管理的情况）：结果里注明这些子进程已作为 `pN` 记录，会话结束时一起清理，不会变成孤儿进程。
+- 和原 bash 工具一样，命令的 stdin 是 `/dev/null`，不能用 `process write` 往里写；需要交互的程序请直接用 `process start`。
+- 只在“之后的通知还能送到模型”的情况下才会转后台，以下情况命令照原样跑到结束：
+  - 一次性会话：`pi -p`、`--mode json`（pi-subagents 等启动子代理就是这种方式）。这种会话在这一轮结束时就退出了，转到后台的命令会被一起杀掉，结果也就丢了。
+  - `process` 工具没有启用，例如 `--tools read,bash`，或者子代理定义里的 `tools:` 没有列出它。模型没法等待或结束转到后台的进程。
+  - 其他工具通过程序调用 bash，例如 codemode 脚本里的 `tools.bash(...)`。调用方要的是跑完之后的结果。
+
+  一次性会话里用 `process start` 启动进程时，结果里也会提醒模型：这一轮结束时进程会被停掉，收不到之后的通知，结束前要先 `wait`。
+
+阈值用环境变量 `PI_BG_PROCESS_AUTO_BG` 设置（秒，可以是小数）：
+
+```sh
+PI_BG_PROCESS_AUTO_BG=120 pi   # 两分钟后才转后台
+PI_BG_PROCESS_AUTO_BG=0 pi     # 关闭：保留 pi 原来的 bash 工具
+```
+
+如果还装了别的同样替换 `bash` 工具的扩展（例如沙箱、远程执行类），两者会冲突：pi 只用先注册的那个，而且不给任何提示。如果这个扩展先加载，bash 会在本机、沙箱外执行，而 read/edit/write 仍然走那个扩展。这种情况下请把这个功能关掉（设为 0）。
+
+## 拦截 bash 里的后台写法
+
+agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… & disown` 时，扩展会拦下这次调用，并告诉 agent 改用 `process start`：bash 工具要等所有输出管道关闭才返回，后台进程会把它卡住，或者变成没人管的孤儿进程。
+
+判断只看 shell 语法上的后台 `&`，不会误拦 `&&`、`2>&1`、`&>`、`>&2`、`|&`、引号里的 `&`（包括 `"$(curl "…?a=1&b=2")"` 这种嵌套引号）、`${t//&/and}`、`$(( a & b ))`、`(( n & 1 ))`、注释，以及任意分隔符的 heredoc 正文（`<<EOF`、`<<'END-OF-FILE'`、`<<\EOF`、`<<-EOF`）。命令里同时有 `wait`（例如 `a & b & wait`），或者用 `$!` 记下了后台进程的 pid 自己管理（例如 `srv & PID=$!; …; kill $PID`），也放行。设置 `PI_BG_PROCESS_ALLOW_SHELL_BG=1` 可以关闭拦截。
+
+## `/ps` 命令
+
+```
+/ps              打开进程面板（交互模式）
+/ps list         以通知形式列出进程（RPC / 非交互模式下 /ps 也是这样）
+/ps logs <id>    打开面板，直接进入该进程的日志视图
+/ps kill <id>    结束进程
+/ps clear [id]   清掉已结束的进程
+```
+
+面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`x` 结束进程，`esc` 返回列表。
+
+有进程时底部状态栏显示 `⚙ N running`（有失败的会附上 `N failed`）。
+
+## 限制
+
+- 没有伪终端（PTY）：进程看到的 stdin/stdout 是管道，依赖 TTY 的全屏程序（vim、top 等）不适合放在这里跑；需要彩色输出的工具一般会自动关掉颜色。
+- watch 和 `until` 只匹配完整的行；没有换行的提示符（例如 `>>> `）在 `output` 和 `write` 的结果里能看到，但触发不了 watch。
+- 不支持 Windows（bash 自动转后台在 Windows 上会退回 pi 原来的 bash 执行方式）。
+
+## 测试
+
+```sh
+node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测等（不需要 pi）
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、会话结束清理
+```
+
+集成测试需要 PATH 里有 `pi`，不联网。

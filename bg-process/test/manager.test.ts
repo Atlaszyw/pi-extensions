@@ -1,0 +1,512 @@
+/** Unit tests of the process manager (plain node, no pi): node --test test/manager.test.ts */
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+import {
+	cleanLine,
+	compilePattern,
+	describeStatus,
+	defaultName,
+	detectShellBackground,
+	LIMITS,
+	type ProcEvent,
+	ProcessManager,
+} from "../extensions/bg-process/manager.ts";
+
+const root = mkdtempSync(join(tmpdir(), "bgp-test-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+function makeManager() {
+	const events: ProcEvent[] = [];
+	const m = new ProcessManager({ logParent: root, onEvent: (e) => events.push(e) });
+	return { m, events };
+}
+
+const sleep = (ms: number) => new Promise((ok) => setTimeout(ok, ms));
+async function until(cond: () => boolean, ms = 5000) {
+	const end = Date.now() + ms;
+	while (!cond()) {
+		if (Date.now() > end) throw new Error("condition not met in time");
+		await sleep(20);
+	}
+}
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+// ---------------------------------------------------------------- pure helpers
+
+test("cleanLine strips ANSI, keeps the last carriage-return segment", () => {
+	assert.equal(cleanLine("\x1b[32mgreen\x1b[0m text"), "green text");
+	assert.equal(cleanLine("progress 10%\rprogress 90%\r"), "progress 90%");
+	assert.equal(cleanLine("windows line\r"), "windows line");
+	assert.equal(cleanLine("\x1b]8;;http://x\x07link\x1b]8;;\x07"), "link");
+	assert.equal(cleanLine("tab\tkept\x07"), "tab\tkept");
+	assert.ok(cleanLine("x".repeat(LIMITS.lineChars + 10)).endsWith("…[line cut]"));
+});
+
+test("compilePattern: literal by default, regex on request, rejects empty and bad", () => {
+	assert.ok(compilePattern("a.b").test("xa.by"));
+	assert.ok(!compilePattern("a.b").test("axb"));
+	assert.ok(compilePattern("a.b", true).test("axb"));
+	assert.ok(compilePattern("READY", false, true).test("server ready"));
+	assert.throws(() => compilePattern(""), /empty/);
+	assert.throws(() => compilePattern("(", true), /bad regex/);
+});
+
+test("detectShellBackground flags real background jobs only", () => {
+	const flagged = [
+		"npm run dev &",
+		"cd app && npm start & echo started",
+		"nohup ./server > log 2>&1",
+		"setsid sleep 100",
+		"FOO=1 nohup x",
+		"sleep 10 & disown",
+		"sudo nohup thing",
+		"(sleep 100 &)",
+		"python -m http.server 8000 &\n",
+		"x=$(date); server &",
+		"out=$(sleep 9 &)",
+		"if true; then server & fi",
+		"cat <<EOF > f\nbody\nEOF\nserver &",
+	];
+	for (const cmd of flagged) assert.ok(detectShellBackground(cmd), `should flag: ${cmd}`);
+
+	const fine = [
+		"make && make test",
+		"cmd 2>&1 | tee log",
+		"cmd &> out.log",
+		"cmd >&2",
+		"cmd |& grep x",
+		"echo 'a & b'",
+		'echo "run it with & at the end"',
+		"echo a \\& b",
+		"echo $(( 6 & 3 ))",
+		"ls # comment with &",
+		"a & b & wait",
+		"for f in *; do gzip $f & done; wait",
+		"cat > run.sh <<'EOF'\nsleep 1 &\nnohup x\nEOF\nchmod +x run.sh",
+		"cat <<EOF\n  x & y\nEOF",
+		"echo nohup is a word",
+		"grep -r setsid .",
+		"[[ -n x && -n y ]]",
+		'data="$(curl -s "https://api.example.com/items?page=1&limit=10")"',
+		'echo "count: $(grep -c "a & b" f)"',
+		'git commit -m "$(printf "fix: A&B")"',
+		"git commit -m \"$(cat <<'EOF'\nsupport 3.5\" disks & tapes\nEOF\n)\"",
+		"if (( n & 1 )); then echo odd; fi",
+		"(( x = a & b ))",
+		"echo ${t//&/and}",
+		"cat <<\\EOF\na & b\nEOF",
+		"cat <<'END-OF-FILE'\nx & y\nEND-OF-FILE",
+		"cat <<-\"E\"\n\tz & w\n\tE",
+		"srv & PID=$!; sleep 1; curl localhost; kill $PID",
+		"echo `date &`",
+	];
+	for (const cmd of fine) assert.equal(detectShellBackground(cmd), undefined, `should allow: ${cmd}`);
+});
+
+// ---------------------------------------------------------------- processes
+
+test("start captures stdout/stderr, exit code and a log file", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "echo out; echo err >&2; printf 'no newline'; exit 3", cwd: root });
+	await p.finished;
+	assert.equal(p.status, "failed");
+	assert.equal(p.exitCode, 3);
+	// stdout and stderr are separate pipes: compare without their relative order.
+	assert.deepEqual(p.lines.map((l) => `${l.stream}:${l.text}`).sort(), [
+		"stderr:err",
+		"stdout:no newline",
+		"stdout:out",
+	]);
+	assert.equal(events.length, 1);
+	assert.equal(events[0].kind, "exit");
+	await sleep(50);
+	const log = readFileSync(p.logPath, "utf8");
+	assert.match(log, /out\n/);
+	assert.match(log, /err\n/);
+	assert.match(log, /no newline\n/);
+	await m.shutdown();
+});
+
+test("a zero exit is 'exited'; env and cwd are applied; names default from the command", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: 'echo "$FOO" && pwd', cwd: root, env: { FOO: "bar" } });
+	await p.finished;
+	assert.equal(p.status, "exited");
+	assert.deepEqual(
+		p.lines.map((l) => l.text),
+		["bar", root],
+	);
+	assert.equal(p.name, "pwd");
+	await m.shutdown();
+});
+
+test("start rejects an empty command and a missing cwd", () => {
+	const { m } = makeManager();
+	assert.throws(() => m.start({ command: "  ", cwd: root }), /empty/);
+	assert.throws(() => m.start({ command: "true", cwd: join(root, "nope") }), /not a directory/);
+});
+
+test("watch fires once; repeat watches are throttled and summarized", async () => {
+	const { m, events } = makeManager();
+	const gap = LIMITS.repeatGapMs;
+	LIMITS.repeatGapMs = 300;
+	try {
+		const p = m.start({
+			command: "for i in 1 2 3 4 5; do echo tick $i; echo ERR $i >&2; done; sleep 0.5",
+			cwd: root,
+			watches: [{ pattern: "tick" }, { pattern: "err \\d", regex: true, ignoreCase: true, stream: "stderr", repeat: true }],
+		});
+		await p.finished;
+		const matches = events.filter((e) => e.kind === "match") as Extract<ProcEvent, { kind: "match" }>[];
+		const ticks = matches.filter((e) => e.watch.pattern === "tick");
+		assert.equal(ticks.length, 1, "non-repeat watch fires once");
+		assert.equal(ticks[0].line.text, "tick 1");
+		const errs = matches.filter((e) => e.watch.pattern !== "tick");
+		assert.equal(errs.length, 2, "first match, then one summary of the throttled rest");
+		assert.equal(errs[0].line.text, "ERR 1");
+		assert.equal(errs[1].count, 4);
+		assert.equal(errs[1].line.text, "ERR 5");
+		assert.equal(events.at(-1)?.kind, "exit");
+	} finally {
+		LIMITS.repeatGapMs = gap;
+	}
+	await m.shutdown();
+});
+
+test("wait: until-match, timeout, exit; events during a wait are returned, not emitted", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({
+		command: "echo starting; sleep 0.3; echo READY now; sleep 0.3; echo bye",
+		cwd: root,
+		watches: [{ pattern: "READY" }],
+	});
+	const r1 = await p.wait({ timeoutMs: 5000, until: /READY/ });
+	assert.equal(r1.reason, "match");
+	assert.equal(r1.line?.text, "READY now");
+	assert.equal(r1.events.length, 1, "the watch match is handed to the waiter");
+	assert.equal(events.length, 0, "and not emitted");
+
+	const r2 = await p.wait({ timeoutMs: 50 });
+	assert.equal(r2.reason, "timeout");
+
+	const r3 = await p.wait({ timeoutMs: 5000 });
+	assert.equal(r3.reason, "exit");
+	assert.equal(r3.events.map((e) => e.kind).join(), "exit");
+	assert.equal(events.length, 0);
+
+	const r4 = await p.wait({ timeoutMs: 5000 });
+	assert.equal(r4.reason, "exit", "waiting on an ended process returns at once");
+	await m.shutdown();
+});
+
+test("wait can be aborted", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "sleep 5", cwd: root });
+	const ac = new AbortController();
+	setTimeout(() => ac.abort(), 50);
+	const r = await p.wait({ timeoutMs: 5000, signal: ac.signal });
+	assert.equal(r.reason, "aborted");
+	await m.shutdown();
+});
+
+test("kill stops the whole process tree and marks it killed", async () => {
+	const { m, events } = makeManager();
+	const pidFile = join(root, "grandchild.pid");
+	// The grandchild ignores nothing special; it must die with the group.
+	const p = m.start({ command: `sleep 30 & echo $! > ${pidFile}; wait`, cwd: root });
+	await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+	const grandchild = Number(readFileSync(pidFile, "utf8").trim());
+	assert.ok(pidAlive(grandchild));
+	await m.kill(p, "agent");
+	assert.equal(p.status, "killed");
+	assert.equal(p.killedBy, "agent");
+	await until(() => !pidAlive(grandchild));
+	assert.equal(events.at(-1)?.kind, "exit");
+	await m.shutdown();
+});
+
+test("kill escalates to SIGKILL when SIGTERM is ignored", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "trap '' TERM; echo armed; while true; do sleep 0.1; done", cwd: root });
+	await p.wait({ timeoutMs: 3000, until: /armed/ });
+	const t0 = Date.now();
+	await m.kill(p, "user", "SIGTERM", 300);
+	assert.ok(p.exited);
+	assert.equal(p.status, "killed");
+	assert.ok(Date.now() - t0 < 3000);
+	await m.shutdown();
+});
+
+test("write sends stdin; end closes it", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "while read l; do echo got:$l; done; echo eof", cwd: root });
+	p.write("one\n", false);
+	const r = await p.wait({ timeoutMs: 3000, until: /got:one/ });
+	assert.equal(r.reason, "match");
+	p.write("two\n", true);
+	await p.finished;
+	assert.deepEqual(
+		p.lines.map((l) => l.text),
+		["got:one", "got:two", "eof"],
+	);
+	assert.throws(() => p.write("x", false), /not running/);
+	await m.shutdown();
+});
+
+test("tail filters by stream and pattern and includes the partial line while running", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "echo a1; sleep 0.05; echo b1 >&2; sleep 0.05; echo a2; printf 'prompt> '; sleep 2", cwd: root });
+	await until(() => p.partialLines().length > 0);
+	assert.deepEqual(
+		p.tail(10).map((l) => l.text),
+		["a1", "b1", "a2", "prompt> "],
+	);
+	assert.deepEqual(
+		p.tail(10, "stderr").map((l) => l.text),
+		["b1"],
+	);
+	assert.deepEqual(
+		p.tail(10, "both", /a\d/).map((l) => l.text),
+		["a1", "a2"],
+	);
+	assert.deepEqual(
+		p.tail(2).map((l) => l.text),
+		["a2", "prompt> "],
+	);
+	await m.shutdown();
+});
+
+test("setWatches replace/append/clear; a bad pattern changes nothing", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "sleep 2", cwd: root, watches: [{ pattern: "a" }] });
+	p.setWatches("append", [{ pattern: "b" }]);
+	assert.deepEqual(
+		p.watches.map((w) => w.pattern),
+		["a", "b"],
+	);
+	assert.throws(() => p.setWatches("replace", [{ pattern: "(", regex: true }]));
+	assert.equal(p.watches.length, 2);
+	p.setWatches("replace", [{ pattern: "c" }]);
+	assert.deepEqual(
+		p.watches.map((w) => w.pattern),
+		["c"],
+	);
+	p.setWatches("clear");
+	assert.equal(p.watches.length, 0);
+	await m.shutdown();
+});
+
+test("get by id or name; clear forgets finished processes and their logs", async () => {
+	const { m } = makeManager();
+	const a = m.start({ command: "true", cwd: root, name: "job" });
+	await a.finished;
+	const b = m.start({ command: "sleep 2", cwd: root, name: "job" });
+	assert.equal(m.get("p1"), a);
+	assert.equal(m.get("job"), b, "the running one wins");
+	await sleep(50);
+	assert.ok(existsSync(a.logPath));
+	const gone = m.clear();
+	assert.deepEqual(
+		gone.map((p) => p.id),
+		["p1"],
+	);
+	assert.ok(!existsSync(a.logPath));
+	assert.deepEqual(
+		m.list().map((p) => p.id),
+		["p2"],
+	);
+	await m.shutdown();
+});
+
+test("shutdown kills running processes, stays silent and removes the log dir", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "sleep 30", cwd: root });
+	await sleep(50);
+	const pid = p.pid as number;
+	const logDir = m.logDir;
+	await m.shutdown();
+	assert.ok(p.exited);
+	assert.ok(!pidAlive(pid));
+	assert.equal(events.length, 0, "no notifications after shutdown");
+	assert.ok(!existsSync(logDir));
+	assert.throws(() => m.start({ command: "true", cwd: root }), /shut down/);
+});
+
+test("a spawn failure (missing shell) ends as failed instead of throwing", async () => {
+	const events: ProcEvent[] = [];
+	const m = new ProcessManager({ logParent: root, onEvent: (e) => events.push(e), shell: { shell: "/nonexistent/sh", args: ["-c"] } });
+	const p = m.start({ command: "true", cwd: root });
+	await p.finished;
+	assert.equal(p.status, "failed");
+	assert.match(p.error ?? "", /ENOENT/);
+	assert.equal(events.length, 1);
+	await m.shutdown();
+});
+
+test("the ring buffer keeps the newest lines", async () => {
+	const { m } = makeManager();
+	const keep = LIMITS.bufferLines;
+	LIMITS.bufferLines = 100;
+	try {
+		const p = m.start({ command: "seq 1 1000", cwd: root });
+		await p.finished;
+		assert.equal(p.lineCount, 1000);
+		assert.ok(p.lines.length <= 120);
+		assert.equal(p.lines.at(-1)?.text, "1000");
+	} finally {
+		LIMITS.bufferLines = keep;
+	}
+	await m.shutdown();
+});
+
+// ---------------------------------------------------------------- review regressions
+
+test("a leader that exits leaves its group lingering: reported, kept, killable, killed at shutdown", async () => {
+	const { m } = makeManager();
+	const pidFile = join(root, "linger.pid");
+	const p = m.start({ command: `sleep 30 & echo $! > ${pidFile}; echo hi`, cwd: root });
+	await p.finished;
+	const child = Number(readFileSync(pidFile, "utf8").trim());
+	assert.equal(p.status, "exited");
+	assert.ok(p.alive, "group still has a member");
+	assert.match(describeStatus(p.snapshot()), /still run in its group/);
+	assert.deepEqual(m.clear(), [], "a lingering group is not cleared");
+	await m.kill(p, "agent");
+	assert.ok(!pidAlive(child));
+	assert.ok(!p.alive);
+	assert.equal(p.status, "exited", "the leader's own status stays");
+
+	const q = m.start({ command: `sleep 30 & echo $! > ${pidFile}.2`, cwd: root });
+	await q.finished;
+	const child2 = Number(readFileSync(`${pidFile}.2`, "utf8").trim());
+	assert.ok(pidAlive(child2));
+	await m.shutdown();
+	assert.ok(!pidAlive(child2), "shutdown kills processes left in a group");
+});
+
+test("kill waits for children that ignore SIGTERM and escalates", async () => {
+	const { m } = makeManager();
+	const pidFile = join(root, "stubborn.pid");
+	const p = m.start({
+		command: `sh -c 'trap "" TERM; echo $$ > ${pidFile}; while true; do sleep 0.1; done' & wait`,
+		cwd: root,
+	});
+	await until(() => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0);
+	const child = Number(readFileSync(pidFile, "utf8").trim());
+	await m.kill(p, "agent", "SIGTERM", 300);
+	assert.ok(!pidAlive(child), "the TERM-ignoring child is SIGKILLed");
+	assert.ok(!p.alive);
+	await m.shutdown();
+});
+
+test("concurrent waits: each held event is returned to one waiter only", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "sleep 0.3; echo READY; sleep 0.3", cwd: root, watches: [{ pattern: "READY" }] });
+	const [a, b] = await Promise.all([p.wait({ timeoutMs: 5000, until: /READY/ }), p.wait({ timeoutMs: 5000 })]);
+	const matches = [...a.events, ...b.events].filter((e) => e.kind === "match");
+	assert.equal(matches.length, 1);
+	const exits = [...a.events, ...b.events].filter((e) => e.kind === "exit");
+	assert.equal(exits.length, 1);
+	assert.equal(events.length, 0);
+	// A wait started after an event happened does not get it.
+	const q = m.start({ command: "echo GO; sleep 0.6", cwd: root, watches: [{ pattern: "GO" }] });
+	const first = q.wait({ timeoutMs: 400 });
+	await sleep(200);
+	const late = await q.wait({ timeoutMs: 100 });
+	assert.equal(late.events.length, 0);
+	assert.equal((await first).events.length, 1);
+	await m.shutdown();
+});
+
+test("signals: crashes are failures, stop signals are kills", async () => {
+	const { m } = makeManager();
+	const crash = m.start({ command: "kill -SEGV $$", cwd: root });
+	await crash.finished;
+	assert.equal(crash.status, "failed");
+	assert.match(describeStatus(crash.snapshot()), /failed \(SIGSEGV\)/);
+	const stopped = m.start({ command: "kill -TERM $$", cwd: root });
+	await stopped.finished;
+	assert.equal(stopped.status, "killed");
+	await m.shutdown();
+});
+
+test("logs live in a private directory", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "echo secret", cwd: root });
+	await p.finished;
+	await sleep(50);
+	assert.equal(statSync(m.logDir).mode & 0o777, 0o700);
+	assert.equal(statSync(p.logPath).mode & 0o077, 0);
+	assert.match(m.logDir, /pi-bg-process-[^/]+$/);
+	await m.shutdown();
+});
+
+// ---------------------------------------------------------------- foreground bash runs
+
+test("hidden runs: not listed, no events, raw output forwarded, stdin is /dev/null", async () => {
+	const { m, events } = makeManager();
+	const raw: Buffer[] = [];
+	const p = m.start({
+		command: "echo out; cat; echo after-cat",
+		cwd: root,
+		hidden: true,
+		stdin: "ignore",
+		onRaw: (b) => raw.push(b),
+	});
+	assert.equal(m.list().length, 0);
+	assert.equal(m.get(p.id), undefined);
+	await p.finished;
+	assert.equal(Buffer.concat(raw).toString(), "out\nafter-cat\n", "cat sees EOF at once");
+	assert.equal(events.length, 0, "a hidden run reports nothing");
+	assert.throws(() => p.write("x", false), /not running/);
+	m.discard(p);
+	assert.ok(!existsSync(p.logPath));
+	await m.shutdown();
+});
+
+test("reveal hands a hidden run to the background: new id, renamed log, events from then on", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "echo early; sleep 0.4; echo late", cwd: root, hidden: true, stdin: "ignore" });
+	await sleep(150);
+	const oldLog = p.logPath;
+	m.reveal(p, "turn");
+	assert.equal(p.id, "p1");
+	assert.equal(m.get("p1"), p);
+	assert.ok(!existsSync(oldLog));
+	await p.finished;
+	await sleep(50);
+	assert.match(readFileSync(p.logPath, "utf8"), /early\nlate\n/, "the log keeps the output from before the move");
+	assert.equal(events.map((e) => e.kind).join(), "exit");
+	assert.throws(() => p.write("x", false), /not running/);
+	await m.shutdown();
+});
+
+test("hidden runs are killed at shutdown too", async () => {
+	const { m } = makeManager();
+	const p = m.start({ command: "sleep 30", cwd: root, hidden: true });
+	await sleep(50);
+	const pid = p.pid as number;
+	await m.shutdown();
+	assert.ok(!pidAlive(pid));
+});
+
+test("defaultName picks the first real step of the command", () => {
+	assert.equal(defaultName("npm run dev"), "npm run");
+	assert.equal(defaultName("cd web && npm run build"), "npm run");
+	assert.equal(defaultName("export CI=1; NODE_ENV=test pytest -x tests/"), "pytest -x");
+	assert.equal(defaultName("echo 'start'; make -j8 all"), "make -j8");
+	assert.equal(defaultName("echo 'only output'"), "echo only");
+	assert.equal(defaultName("   "), "process");
+});
