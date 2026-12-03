@@ -18,14 +18,14 @@ pi install ~/Projects/pi-extensions/bg-process
 
 | action | 作用 | 主要参数 |
 |---|---|---|
-| `start` | 在后台运行命令，立即返回 id（`p1`、`p2`…） | `command`，可选 `name`、`cwd`、`env`（`["K=V"]`）、`watch`、`notify`、`timeout`（秒，到时自动结束，适合不该无限跑的构建、测试） |
+| `start` | 在后台运行命令，立即返回 id（`p1`、`p2`…） | `command`，可选 `name`、`cwd`、`env`（`["K=V"]`）、`watch`、`notify`、`timeout`（秒，到时自动结束，适合不该无限跑的构建、测试）、`checkEvery`（秒，定时检查，见下文） |
 | `list` | 列出所有进程（状态、pid、运行时长、日志路径） | – |
 | `output` | 输出：不带参数时，短输出原样给出，长输出给摘要（见下文）；带 `tail` 时原样给最后 N 行 | `id`，可选 `tail`（最多 500）、`stream`、`grep`（在内存里的最近 5000 行中筛选） |
 | `wait` | 阻塞到进程结束、出现 `until` 匹配的新行，或超时；也会提前结束，见下文 | `id`，可选 `until`、`timeout`（秒，默认 60；交互会话里单次最多 60，一次性会话最多 3600）、`tail` |
 | `write` | 写 stdin（REPL、交互式 CLI），返回写入后的新输出 | `id`、`input`（要换行就带 `\n`），可选 `end`（关闭 stdin）、`until`、`timeout`（默认 1 秒） |
 | `kill` | 结束整个进程组：先发 `signal`（默认 SIGTERM），3 秒内组里还有进程就补 SIGKILL | `id`，可选 `signal` |
 | `clear` | 清掉已结束的进程及其日志，运行中的不动 | 可选 `id` |
-| `watch` | 修改运行中进程的 watch | `id`、`watch`，`watchMode` 为 `append`（默认）、`replace` 或 `clear` |
+| `watch` | 修改运行中进程的 watch、退出通知方式或定时检查 | `id`，以及 `watch`（`watchMode` 为 `append`（默认）、`replace` 或 `clear`）、`notify`、`checkEvery`（`0` 关闭）中的至少一项 |
 
 `id` 也可以写进程名（同名时优先取正在运行的那个）。`grep`、`until` 默认按字面子串匹配，`regex: true` 改为正则，`ignoreCase: true` 忽略大小写。
 
@@ -50,6 +50,24 @@ pi install ~/Projects/pi-extensions/bg-process
 - 这些写给模型的指示（“不用等”“先给用户一句进度”“先回应用户”“没有要求不要重启”等）放在工具结果文本的末尾，同时记在 `details.hint` 里：模型照常收到，process 和 bash 的工具框不显示（展开后也不显示），框里只留事实，例如“已转到后台，id p2”“还在跑，已等 60 秒”。
 
 用 deepseek-v4-pro 实测（75 秒的仿真，提示“跑完告诉我结果”）：改之前，模型 `start` 后立刻 `wait 120`，沉默 73 秒；改之后，模型先说明在跑什么并结束这一轮，退出消息到来时自动汇报结果；必须等结果的任务按 60 秒分段等待，中间给一句进度。
+
+### 定时检查（可选，默认关闭）
+
+进程退出或 watch 命中才会叫醒模型；一个跑几十分钟的仿真既不退出、也没命中 watch 时，模型就不知道它的进展。打开定时检查后，每隔一段时间模型会收到一条检查消息：上次看过之后的新输出（短的原样给出，长的给摘要，见下文），没有新输出时写明“N 分钟没有新输出”，方便发现卡住的任务。消息要求模型给用户一句进度，发现错误或停滞就去查，不要 `wait`。
+
+开启方式（都可以随时改）：
+
+- 对话里告诉模型，例如“每 10 分钟帮我看一下进度”：模型给 `process start` 或 `process watch` 传 `checkEvery`（秒）。工具说明要求模型只在用户要求时设置。
+- `/ps check 10m`：之后启动的后台进程，以及当前在跑的进程，都每 10 分钟检查一次；`/ps check p1 10m` 只设这一个；`/ps check off`、`/ps check p1 off` 关闭；`/ps check` 显示当前设置。间隔可以写 `600`、`90s`、`10m`、`1.5h`。
+- 环境变量 `PI_BG_PROCESS_CHECK_EVERY=10m`：每个会话的默认值，对 `process start` 启动的进程和 bash 转到后台的命令都生效。
+
+规则：
+
+- 间隔至少 30 秒（`PI_BG_PROCESS_CHECK_MIN` 可改）：每次检查都是模型的一轮对话，会消耗 token。
+- 只在 agent 空闲时发送。模型正在工作时推迟到它空闲后再发，错过的不会堆积成多条；模型正在 `wait` 这个进程时不发，`wait` 结束后重新计时。
+- 模型通过 `output`、`wait`、`start` 看过输出后，从那时起重新计时，下一次只带之后的新输出。
+- 进程结束就停止检查（退出照常通知）。只在交互和 RPC 会话里有效，一次性会话（`pi -p`、子代理）里不检查。
+- 界面上折叠显示为一行，例如 `◷ p1 sim check: +32 lines 1 warn · running 31s`；展开后显示新输出，不显示给模型的指示。`process list` 和其他结果的状态行里会标出 `checked every 10m`。
 
 ### `wait` 什么时候提前结束
 
@@ -149,6 +167,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 /ps clear [id]   清掉已结束的进程
 /ps bg           把正在跑的 bash 命令和正在进行的 wait 转到后台（同快捷键 ctrl+shift+b）
 /ps monitor      开关输入框上方的监视区；/ps monitor on|off，/ps monitor <id> 只看这个进程，/ps monitor all 恢复看全部
+/ps check        定时检查：/ps check 10m（新进程和在跑的全部）、/ps check <id> 10m、/ps check off，不带参数显示当前设置
 ```
 
 面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。
@@ -182,7 +201,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 ```sh
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测等（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、会话结束清理
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、定时检查（checkEvery、/ps check）、会话结束清理
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。

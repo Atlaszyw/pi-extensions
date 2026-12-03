@@ -5,7 +5,7 @@
  *   tool `bash`      pi's bash, but a command still running after PI_BG_PROCESS_AUTO_BG
  *                    seconds (default 60) moves to the background instead of blocking
  *   /ps              interactive panel (list, live output, logs, kill, clear)
- *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]
+ *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>
  *   monitor          widget above the editor with the live output of running processes
  *
  * A started process runs in its own process group; its output goes to a ring buffer
@@ -28,6 +28,9 @@
  *   PI_BG_PROCESS_ALLOW_SHELL_BG=1   do not block `cmd &` / nohup / setsid in bash
  *   PI_BG_PROCESS_SHELL=/bin/zsh     shell of the process tool (default /bin/bash, else /bin/sh)
  *   PI_BG_PROCESS_WAIT_SLICE=60      longest single process wait in interactive/RPC sessions (seconds)
+ *   PI_BG_PROCESS_CHECK_EVERY=10m    periodic checks: the agent gets the new output of each running
+ *                                    background process this often (default off; also /ps check)
+ *   PI_BG_PROCESS_CHECK_MIN=30       shortest interval between periodic checks (seconds)
  *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (/ps monitor turns it on)
  *   PI_BG_PROCESS_MONITOR_LINES=8    output lines in the monitor, shared by up to 3 processes
  */
@@ -50,13 +53,22 @@ import {
 import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-import { capLines, classifyLine, type DigestOptions, digest, type KeyKind } from "./digest.ts";
+import {
+	capLines,
+	classifyLine,
+	type DigestOptions,
+	digest,
+	formatLine,
+	KeyIndex,
+	type KeyKind,
+} from "./digest.ts";
 import {
 	compilePattern,
 	describeStatus,
 	detectShellBackground,
 	formatDuration,
 	type KillSignal,
+	parseInterval,
 	type Line,
 	type NotifyMode,
 	type Proc,
@@ -84,12 +96,13 @@ const RAW_CHARS = 16_000;
  * How much output reaches the model, per place: up to `whole` lines as they are, longer
  * output as a digest (key lines and the last `tail` lines) of at most `budget` characters.
  */
-const VIEW: Record<"notice" | "start" | "wait" | "moved" | "output", DigestOptions> = {
+const VIEW: Record<"notice" | "start" | "wait" | "moved" | "output" | "check", DigestOptions> = {
 	notice: { budget: 2000, tail: 8, whole: 15 },
 	start: { budget: 2500, tail: 10, whole: 30 },
 	wait: { budget: 2500, tail: 10, whole: 20 },
 	moved: { budget: 3000, tail: 15, whole: 40 },
 	output: { budget: 5000, tail: 20, whole: 40 },
+	check: { budget: 2500, tail: 10, whole: 20 },
 };
 
 /** Longest delay setTimeout supports, and so the longest bash timeout pi accepts. */
@@ -126,7 +139,34 @@ export function parseCount(value: string | undefined, fallback: number, min: num
  */
 const WAIT_SLICE_S = parseCount(process.env.PI_BG_PROCESS_WAIT_SLICE, 60, 1, MAX_WAIT_S);
 
-const PS_SUBCOMMANDS = ["list", "logs", "kill", "clear", "bg", "monitor"];
+/** Shortest interval of periodic checks: each one is a turn of the model. */
+const CHECK_MIN_S = (() => {
+	const s = parseInterval(process.env.PI_BG_PROCESS_CHECK_MIN);
+	return s !== undefined && s > 0 ? s : 30;
+})();
+/** Periodic checks for new background processes, until /ps check changes it (0 = off). */
+const CHECK_DEFAULT_S = (() => {
+	const s = parseInterval(process.env.PI_BG_PROCESS_CHECK_EVERY) ?? 0;
+	return s > 0 ? Math.max(s, CHECK_MIN_S) : 0;
+})();
+/** How often due checks are looked for. */
+const CHECK_TICK_MS = Math.min(1000, CHECK_MIN_S * 500);
+
+/** "45s", "10m", "1h", "1h30m". */
+function formatInterval(seconds: number): string {
+	if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+	if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h${Math.round((seconds % 3600) / 60)}m`;
+	if (seconds % 60 === 0) return `${seconds / 60}m`;
+	return `${Math.round(seconds * 10) / 10}s`;
+}
+
+/** What the model is asked to do with a periodic check (model only: not shown in the TUI). */
+const CHECK_HINT =
+	"The user asked for these periodic checks. Give the user a short progress update (in their language) from the new output above. " +
+	"If it shows errors, or no progress, look into it (process output with grep, or read the log at those line numbers) and tell the user. " +
+	"Do not wait for the process: the next check comes by itself. To stop the checks: process action watch with checkEvery 0.";
+
+const PS_SUBCOMMANDS = ["list", "logs", "kill", "clear", "bg", "monitor", "check"];
 
 const MONITOR_KEY = "bg-process-monitor";
 /** Whether the monitor starts on; it only shows while there is a process to show. */
@@ -212,6 +252,14 @@ const parameters = Type.Object({
 				"start: on exit, turn = message you at once (default), context = add a note for your next turn, none = nothing",
 		}),
 	),
+	checkEvery: Type.Optional(
+		Type.Number({
+			minimum: 0,
+			description:
+				`start/watch: only when the user asks for periodic checks: every this many seconds while it runs, you get a ` +
+				`message with its new output, for a progress update (at least ${CHECK_MIN_S}; 0 turns them off)`,
+		}),
+	),
 	id: Type.Optional(Type.String({ description: "Process id (p1, p2, …) or name" })),
 	stream: Type.Optional(streamEnum()),
 	tail: Type.Optional(
@@ -268,6 +316,7 @@ interface Params {
 	input?: string;
 	end?: boolean;
 	signal?: KillSignal;
+	checkEvery?: number;
 }
 
 interface Details {
@@ -305,8 +354,9 @@ const quote = (text: string) => JSON.stringify(text);
 function header(s: Snapshot): string {
 	const pid = s.pid ? `pid ${s.pid}, ` : "";
 	const deadline = s.deadlineAt ? `, stopped in ${formatDuration(Math.max(0, s.deadlineAt - Date.now()))} by its timeout` : "";
+	const checks = s.checkEvery ? `, checked every ${formatInterval(s.checkEvery)}` : "";
 	const note = s.note && s.status !== "running" ? ` (${s.note})` : "";
-	return `${s.id} ${quote(s.name)} ${describeStatus(s)}${note} (${pid}${formatDuration(s.runtimeMs)}${deadline}) — ${oneLine(s.command, 120)}`;
+	return `${s.id} ${quote(s.name)} ${describeStatus(s)}${note} (${pid}${formatDuration(s.runtimeMs)}${deadline}${checks}) — ${oneLine(s.command, 120)}`;
 }
 
 /** The raw last lines, at most RAW_CHARS characters. */
@@ -325,6 +375,30 @@ function outputOf(proc: Proc, view: DigestOptions): { text: string; whole: boole
 	if (!recent.length) return { text: "(no output)", whole: true };
 	const d = digest({ total: proc.lineCount, recent, keys: proc.keys }, view);
 	return d.whole ? { text: `output:\n${d.text}`, whole: true } : d;
+}
+
+/** Output after line `from`, for a periodic check: as it is when short, else a digest of it. */
+function newOutputOf(proc: Proc, from: number, view: DigestOptions, ago: string) {
+	const fresh = proc.lineCount - from;
+	const partial = proc.exited ? [] : proc.partialLines();
+	if (fresh <= 0) {
+		const now = partial.length
+			? `; the unfinished last line now reads:\n${partial.map((l) => formatLine(l, 300)).join("\n")}`
+			: "";
+		return { text: `no new output lines for ${ago}${now}`, fresh: 0, errors: 0, warnings: 0 };
+	}
+	const lines = proc.recent(fresh + partial.length).filter((l) => l.n === undefined || l.n > from);
+	const keys = new KeyIndex();
+	for (const l of lines) if (l.n !== undefined) keys.add(l.n, l);
+	const first = lines.find((l) => l.n !== undefined)?.n ?? from + 1;
+	const lost = first > from + 1 ? `(L${from + 1}-${first - 1} are no longer in memory, only in the log)\n` : "";
+	const d = digest({ total: proc.lineCount, from, recent: lines.slice(-Math.max(view.tail, view.whole + 1)), keys }, view);
+	return {
+		text: `${lost}${d.whole ? `new output:\n${d.text}` : d.text}`,
+		fresh,
+		errors: keys.lines.error,
+		warnings: keys.lines.warning,
+	};
 }
 
 const KIND_COLOR: Record<KeyKind, "error" | "warning" | "accent"> = { error: "error", warning: "warning", summary: "accent" };
@@ -378,6 +452,65 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	let monitorPin: Proc | undefined;
 	/** The monitor widget while it is mounted. */
 	let monitor: MonitorWidget | undefined;
+	/** The session's context, for periodic checks (is the agent idle?). */
+	let sessionCtx: ExtensionContext | undefined;
+	let checkTimer: NodeJS.Timeout | undefined;
+	/** Periodic checks of new background processes (/ps check changes it); seconds, 0 = off. */
+	let checkDefaultS = CHECK_DEFAULT_S;
+	/** Processes the agent is waiting for right now: no periodic check needed. */
+	const waitingOn = new Map<Proc, number>();
+
+	/** The agent has just seen the output of proc: the next periodic check starts from here. */
+	function seen(proc: Proc) {
+		proc.checkedAt = Date.now();
+		proc.checkedLine = proc.lineCount;
+	}
+
+	/** Periodic checks of proc every `seconds` (at least CHECK_MIN_S), or none for 0. */
+	function setCheck(proc: Proc, seconds: number) {
+		proc.checkEveryMs = seconds > 0 ? Math.max(seconds, CHECK_MIN_S) * 1000 : 0;
+		seen(proc);
+	}
+
+	/**
+	 * Send the periodic checks that are due. Only while the agent is idle with nothing queued:
+	 * a busy agent gets them once it is done, and missed ticks do not pile up.
+	 */
+	function checkTick() {
+		const ctx = sessionCtx;
+		const m = manager;
+		if (!ctx || !m) return;
+		const now = Date.now();
+		const ready: Proc[] = [];
+		for (const p of m.running()) {
+			if (p.checkEveryMs <= 0 || now - p.checkedAt < p.checkEveryMs) continue;
+			if (waitingOn.has(p)) seen(p); // the agent is watching it already
+			else ready.push(p);
+		}
+		if (!ready.length || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+		const checks = ready.map((p) => {
+			const ago = formatDuration(now - p.checkedAt);
+			const out = newOutputOf(p, p.checkedLine, VIEW.check, ago);
+			const s = p.snapshot();
+			seen(p);
+			return {
+				text:
+					`[bg-process] periodic check of ${s.id} ${quote(s.name)} (every ${formatInterval(p.checkEveryMs / 1000)}): ` +
+					`running ${formatDuration(s.runtimeMs)}, ${s.lines} lines in all, ${out.fresh} new since you last saw its output ${ago} ago\n` +
+					`${out.text}\nfull log: ${s.logPath}`,
+				detail: { process: s, fresh: out.fresh, errors: out.errors, warnings: out.warnings, ago },
+			};
+		});
+		pi.sendMessage(
+			{
+				customType: MESSAGE_TYPE,
+				content: `${checks.map((c) => c.text).join("\n\n")}\n${DATA_NOTE}\n\n${CHECK_HINT}`,
+				display: true,
+				details: { checks: checks.map((c) => c.detail), hint: CHECK_HINT },
+			},
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+	}
 
 	function bindUi(ctx: ExtensionContext) {
 		if (!ctx.hasUI) return;
@@ -513,9 +646,28 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
 		const details = message.details as
-			| { events?: { kind: string; process: Snapshot; pattern?: string; line?: string }[]; running?: Snapshot[] }
+			| {
+					events?: { kind: string; process: Snapshot; pattern?: string; line?: string }[];
+					running?: Snapshot[];
+					checks?: { process: Snapshot; fresh: number; errors: number; warnings: number; ago: string }[];
+					hint?: string;
+			  }
 			| undefined;
 		const events = details?.events ?? [];
+		// Expanded view: the message without the instructions for the model.
+		const body = typeof message.content === "string" ? message.content : "";
+		const shown = details?.hint && body.endsWith(details.hint) ? body.slice(0, -details.hint.length).trimEnd() : body;
+		if (details?.checks) {
+			const lines = details.checks.map((c) => {
+				const p = c.process;
+				const news = c.fresh > 0 ? `+${c.fresh} lines` : theme.fg("warning", `no new output for ${c.ago}`);
+				const counts = keyCounts(theme, { error: c.errors, warning: c.warnings, summary: 0 });
+				return `${theme.fg("accent", "◷")} ${theme.fg("toolTitle", `${p.id} ${p.name}`)} ${theme.fg("muted", "check:")} ${news}${counts ? ` ${counts}` : ""} ${theme.fg("dim", `· running ${formatDuration(p.runtimeMs)}`)}`;
+			});
+			let text = lines.join("\n");
+			if (options.expanded) text += `\n${theme.fg("dim", shown)}`;
+			return new Text(text, options.outputPad, 0);
+		}
 		if (details?.running) {
 			const names = details.running.map((p) => `${p.id} ${p.name}`).join(", ");
 			let text = `${theme.fg("accent", "◇")} ${theme.fg("muted", "still running after compaction:")} ${theme.fg("toolTitle", names)}`;
@@ -531,9 +683,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			return `${theme.fg(color, "●")} ${theme.fg("toolTitle", `${p.id} ${p.name}`)} ${theme.fg(color, describeStatus(p))} ${theme.fg("dim", `after ${formatDuration(p.runtimeMs)}`)}`;
 		});
 		let text = lines.length ? lines.join("\n") : String(message.content);
-		if (options.expanded) {
-			text += `\n${theme.fg("dim", typeof message.content === "string" ? message.content : "")}`;
-		}
+		if (options.expanded) text += `\n${theme.fg("dim", shown)}`;
 		return new Text(text, options.outputPad, 0);
 	});
 
@@ -542,6 +692,11 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		uiMode = ctx.mode;
+		sessionCtx = ctx;
+		if (keepsRunning(ctx) && !checkTimer) {
+			checkTimer = setInterval(checkTick, CHECK_TICK_MS);
+			checkTimer.unref?.();
+		}
 		updateStatus();
 	});
 
@@ -582,6 +737,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		if (monitor) ui?.setWidget(MONITOR_KEY, undefined);
 		monitor = undefined;
 		monitorPin = undefined;
+		if (checkTimer) clearInterval(checkTimer);
+		checkTimer = undefined;
+		sessionCtx = undefined;
+		waitingOn.clear();
 		ui = undefined;
 		const m = manager;
 		manager = undefined;
@@ -616,6 +775,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"start returns at once with an id; exits and watch-pattern matches come back to you as bg-process messages " +
 			"that start a turn of yours by themselves, so do not poll, and do not wait just to report a result. " +
 			`wait blocks you (you cannot write to the user meanwhile); in interactive sessions one wait lasts at most ${WAIT_SLICE_S} s. ` +
+			"With checkEvery (only when the user asks), you also get periodic check messages with its new output while it runs. " +
 			"Output is kept as recent lines plus a full log file per process. " +
 			"Long output reaches you as a digest: error, warning and summary lines numbered as in the log file (L<n>), " +
 			"then the last lines. For more, use output with grep, or tail for the raw last lines " +
@@ -626,6 +786,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Use process (action start) for dev servers, watchers, long builds and anything that keeps running; never background commands in bash with &, nohup or setsid.",
 			"After process start, tell the user in a sentence or two what is running, about how long it takes and what you will check when it ends; then carry on with work that does not need its result, or end your turn. Its exit and watch matches arrive as bg-process messages and start a turn by themselves, so do not poll, and do not wait just to report the result.",
 			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
+			"If the user asks you to keep an eye on a background process (check it every so often), set checkEvery in seconds on process start, or with action watch on a running one; answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
@@ -681,6 +842,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						notify: params.notify,
 					});
 					if (limitS !== undefined) m.setDeadline(proc, limitS * 1000, `its timeout of ${limitS} s was reached`);
+					if (keepsRunning(ctx)) setCheck(proc, params.checkEvery ?? checkDefaultS);
 					const r = await proc.wait({ timeoutMs: START_GRACE_MS, signal });
 					const s = proc.snapshot();
 					const matches = heldText(r.events);
@@ -692,6 +854,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						? `watching: ${s.watches.map((w) => quote(w.pattern)).join(", ")}`
 						: "no watches";
 					const notify = s.notify === "turn" ? "you will be messaged on exit" : `exit notify: ${s.notify}`;
+					seen(proc);
 					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}; ${notify}.`;
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
@@ -712,6 +875,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const proc = find(params.id);
 					const stream = params.stream ?? "both";
 					const s = proc.snapshot();
+					seen(proc);
 					// No tail, grep or stream asked for: the digest.
 					if (params.tail === undefined && !params.grep && stream === "both") {
 						return result(`${header(s)}\n${outputOf(proc, VIEW.output).text}\n--- full log: ${s.logPath}`, [proc]);
@@ -746,6 +910,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					if (signal?.aborted) stop.abort();
 					signal?.addEventListener("abort", onAbort, { once: true });
 					waits.add(interrupt);
+					waitingOn.set(proc, (waitingOn.get(proc) ?? 0) + 1);
 					updateStatus();
 					const r = await proc
 						.wait({
@@ -768,6 +933,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					})
 						.finally(() => {
 							waits.delete(interrupt);
+							const n = (waitingOn.get(proc) ?? 1) - 1;
+							if (n > 0) waitingOn.set(proc, n);
+							else waitingOn.delete(proc);
+							seen(proc);
 							signal?.removeEventListener("abort", onAbort);
 							updateStatus();
 						});
@@ -877,14 +1046,23 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const proc = find(params.id);
 					if (!proc.running) throw new Error(`${proc.id} is not running (${describeStatus(proc.snapshot())})`);
 					const mode = params.watchMode ?? "append";
-					if (mode !== "clear" && !params.watch?.length) throw new Error(`watch ${mode} needs watch patterns`);
-					proc.setWatches(mode, params.watch);
+					const patterns = !!params.watch?.length || mode === "clear";
+					if (params.watchMode && mode !== "clear" && !params.watch?.length) throw new Error(`watch ${mode} needs watch patterns`);
+					if (!patterns && !params.notify && params.checkEvery === undefined) {
+						throw new Error("watch needs watch patterns (or watchMode clear), notify or checkEvery");
+					}
+					if (patterns) proc.setWatches(mode, params.watch);
 					if (params.notify) proc.notify = params.notify;
+					if (params.checkEvery !== undefined && keepsRunning(ctx)) setCheck(proc, params.checkEvery);
 					const s = proc.snapshot();
 					const list = s.watches.length
 						? s.watches.map((w) => `${quote(w.pattern)}${w.repeat ? " (repeat)" : ""}`).join(", ")
 						: "none";
-					return result(`${proc.id} ${quote(proc.name)} watches: ${list}; exit notify: ${s.notify}`, [proc]);
+					const checks = s.checkEvery ? `every ${formatInterval(s.checkEvery)}` : "off";
+					return result(
+						`${proc.id} ${quote(proc.name)} watches: ${list}; exit notify: ${s.notify}; periodic checks: ${checks}`,
+						[proc],
+					);
 				}
 
 				default:
@@ -1088,6 +1266,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						settle();
 						forward = false;
 						m.reveal(proc, "turn");
+						setCheck(proc, checkDefaultS);
 						if (timeoutMs !== undefined) {
 							const left = Math.max(0, timeoutMs - (Date.now() - startedAt));
 							m.setDeadline(proc, left, `its bash timeout of ${timeout} s was reached`, "SIGKILL");
@@ -1127,7 +1306,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	// ------------------------------------------------------------ /ps
 
 	pi.registerCommand("ps", {
-		description: "Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]",
+		description:
+			"Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>",
 		// While an argument menu is open, Enter in pi only fills in the selected item; so a word
 		// typed out in full gets no menu, and Enter runs the command.
 		getArgumentCompletions: (prefix: string) => {
@@ -1138,18 +1318,26 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				return PS_SUBCOMMANDS.filter((w) => w.startsWith(last)).map((w) => ({ value: w, label: w }));
 			}
 			const sub = words[0];
-			if (!["logs", "kill", "clear", "monitor"].includes(sub)) return [];
-			const procs = (manager?.list() ?? []).filter((p) => (sub === "kill" ? p.alive : sub === "clear" ? !p.alive : true));
-			const options = sub === "monitor" ? ["on", "off", "all"] : [];
+			if (!["logs", "kill", "clear", "monitor", "check"].includes(sub)) return [];
+			const before = words.slice(0, -1).join(" ");
+			const intervals = ["off", "5m", "10m", "30m"];
+			if (sub === "check" && (words.length > 3 || parseInterval(last) !== undefined)) return [];
+			if (sub === "check" && words.length === 3) {
+				return intervals.filter((w) => w.startsWith(last)).map((w) => ({ value: `${before} ${w}`, label: w }));
+			}
+			const procs = (manager?.list() ?? []).filter((p) =>
+				sub === "kill" || sub === "check" ? p.alive : sub === "clear" ? !p.alive : true,
+			);
+			const options = sub === "monitor" ? ["on", "off", "all"] : sub === "check" ? intervals : [];
 			if (options.includes(last) || procs.some((p) => p.id === last || p.name === last)) return [];
 			return procs
 				.filter((p) => p.id.startsWith(last) || p.name.startsWith(last))
 				.map((p): { value: string; label: string; description?: string } => ({
-					value: `${sub} ${p.id}`,
+					value: `${before} ${p.id}`,
 					label: p.id,
 					description: `${p.name} — ${p.status}`,
 				}))
-				.concat(options.filter((w) => w.startsWith(last)).map((w) => ({ value: `${sub} ${w}`, label: w })));
+				.concat(options.filter((w) => w.startsWith(last)).map((w) => ({ value: `${before} ${w}`, label: w })));
 		},
 		handler: async (args, ctx) => {
 			bindUi(ctx);
@@ -1191,6 +1379,47 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				case "bg":
 					say(moveToBackground());
 					return;
+				case "check": {
+					// /ps check: the settings; /ps check <interval|off>: new processes and every running
+					// one; /ps check <id> <interval|off>: that process.
+					const every = (p: Proc) => (p.checkEveryMs > 0 ? `every ${formatInterval(p.checkEveryMs / 1000)}` : "off");
+					const running = manager?.running() ?? [];
+					if (!rest.length) {
+						const each = running.map((p) => `${p.id} ${every(p)}`).join(", ");
+						say(
+							`periodic checks: ${checkDefaultS > 0 ? `every ${formatInterval(checkDefaultS)}` : "off"} for new background processes` +
+								`${each ? `; ${each}` : ""}. Set with /ps check [<id>] <interval|off>, e.g. /ps check 10m (at least ${formatInterval(CHECK_MIN_S)})`,
+						);
+						return;
+					}
+					const seconds = parseInterval(rest.at(-1));
+					if (seconds === undefined) {
+						say("usage: /ps check [<id>] <interval|off>, e.g. /ps check 10m or /ps check p1 off", "warning");
+						return;
+					}
+					if (!keepsRunning(ctx)) {
+						say("periodic checks need a session that stays open (interactive or RPC)", "warning");
+						return;
+					}
+					if (rest.length > 1) {
+						const name = rest.slice(0, -1).join(" ");
+						const proc = manager?.get(name);
+						if (!proc?.running) {
+							say(proc ? `${proc.id} is not running` : `no process ${quote(name)}`, "warning");
+							return;
+						}
+						setCheck(proc, seconds);
+						say(`${proc.id} ${quote(proc.name)}: periodic checks ${every(proc)}`);
+						return;
+					}
+					checkDefaultS = seconds > 0 ? Math.max(seconds, CHECK_MIN_S) : 0;
+					for (const p of running) setCheck(p, seconds);
+					say(
+						`periodic checks ${checkDefaultS > 0 ? `every ${formatInterval(checkDefaultS)}` : "off"} for new background processes` +
+							`${running.length ? ` and ${running.map((p) => p.id).join(", ")}` : ""}`,
+					);
+					return;
+				}
 				case "monitor": {
 					const arg = ref.toLowerCase();
 					if (arg === "off") monitorOn = false;
@@ -1227,7 +1456,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					return;
 				}
 				default:
-					say("usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]]", "warning");
+					say(
+						"usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>]",
+						"warning",
+					);
 			}
 		},
 	});

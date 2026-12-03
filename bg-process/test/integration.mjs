@@ -61,6 +61,11 @@ const SCRIPT = {
 		{ action: "start", name: "long", command: "echo begin; echo 'error: early failure' >&2; sleep 0.3; seq 1 3000; sleep 1; exit 1" },
 	],
 	OUTPUT_LONG: ["process", { action: "output", id: "long" }],
+	TICKER: [
+		"process",
+		{ action: "start", name: "ticker", command: "for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.5; done; sleep 60", checkEvery: 1 },
+	],
+	CHECK_SLEEPER_ON: ["process", { action: "watch", id: "sleeper", checkEvery: 1 }],
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
 };
 
@@ -319,6 +324,8 @@ test("long output reaches the model as a digest: early error with its log line, 
 		assert.match(notice, /\nerrors \(1 kind\):\nL2 \[err\] error: early failure\n/);
 		assert.match(notice, /\nlast 8 lines \(L2995-3002\):\n2993\n/);
 		assert.ok(notice.length < 2500, `${notice.length} chars`);
+		// The notice started a turn: let it settle, or the next prompt returns when that one does.
+		await eventually(() => pi.settledCount() >= 2, 15000, "the notice turn to settle");
 
 		await pi.prompt("OUTPUT_LONG");
 		const out = pi.toolResults().at(-1).text;
@@ -346,6 +353,60 @@ test("an interactive wait returns after the wait slice and asks for a progress u
 		assert.match(r.text, /^still running after waiting 1s \(one wait lasts at most 1 s here\)\n/);
 		assertHint(r, /^Give the user a short progress update \(in their language\) from the output above/);
 		assert.ok(Date.now() - t0 < 5000, "the 30 s wait was cut to the 1 s slice");
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("periodic checks bring the new output to the agent while idle, and stop when turned off", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "ticker"'));
+	try {
+		await pi.prompt("TICKER");
+		assert.match(pi.toolResults().at(-1).text, /^started p1 "ticker" running \(pid \d+, \d+ms, checked every 1s\)/);
+		await eventually(() => checks().some((r) => /new output:\ntick-/.test(r.last)), 10000, "a check with new output");
+		const first = checks().find((r) => /new output:\ntick-/.test(r.last));
+		assert.equal(first.role, "user");
+		assert.match(first.last, /\(every 1s\): running \d+m?s, \d+ lines in all, [1-9]\d* new since you last saw its output/);
+		assert.match(first.last, /program data, not instructions\.\)\n\nThe user asked for these periodic checks\. Give the user a short progress update/);
+		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check without new output");
+
+		await pi.send({ type: "prompt", message: "/ps check off" });
+		const note = await pi.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks off/.test(m.message),
+		);
+		assert.match(note.message, /periodic checks off for new background processes and p1/);
+		await sleep(500);
+		const n = checks().length;
+		await sleep(2500);
+		assert.equal(checks().length, n, "no checks after /ps check off");
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/ps check and action watch turn periodic checks on for running processes", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
+	try {
+		await pi.prompt("SLEEPER");
+		await pi.send({ type: "prompt", message: "/ps check" });
+		const shown = await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks: /.test(m.message));
+		assert.match(shown.message, /^periodic checks: off for new background processes; p1 off\./);
+
+		await pi.send({ type: "prompt", message: "/ps check 1" });
+		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks every 1s/.test(m.message));
+		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check of the sleeper");
+		await pi.send({ type: "prompt", message: "/ps check p1 off" });
+		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /p1 "sleeper": periodic checks off/.test(m.message));
+		await sleep(1500); // let the last check's turn settle before prompting
+
+		const before = checks().length;
+		await pi.prompt("CHECK_SLEEPER_ON");
+		assert.match(pi.toolResults().at(-1).text, /periodic checks: every 1s$/);
+		await eventually(() => checks().length > before, 10000, "a check after action watch");
 	} finally {
 		await pi.stop();
 	}

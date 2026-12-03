@@ -113,6 +113,8 @@ export interface Snapshot {
 	lingering: boolean;
 	/** When a timeout stops it (epoch ms), while it runs. */
 	deadlineAt?: number;
+	/** Seconds between periodic checks by the agent, while it runs. */
+	checkEvery?: number;
 	/** Why the extension stopped it, e.g. a timeout. */
 	note?: string;
 	watches: { pattern: string; regex: boolean; stream: StreamFilter; repeat: boolean; fired: number; armed: boolean }[];
@@ -225,6 +227,13 @@ export class Proc {
 	note?: string;
 	/** When a timeout stops it (epoch ms). */
 	deadlineAt?: number;
+	/**
+	 * Periodic checks (kept here, run by the extension): every checkEveryMs (0 = off) the agent
+	 * gets the output after line checkedLine; checkedAt is when it last saw the output.
+	 */
+	checkEveryMs = 0;
+	checkedAt = Date.now();
+	checkedLine = 0;
 	private readonly onRaw?: (chunk: Buffer) => void;
 	private readonly stdinMode: "pipe" | "ignore";
 	/** What the shell runs (command is what is shown). */
@@ -646,6 +655,7 @@ export class Proc {
 			notify: this.notify,
 			lingering: this.exitDone && this.lingering,
 			deadlineAt: this.running ? this.deadlineAt : undefined,
+			checkEvery: this.running && this.checkEveryMs > 0 ? this.checkEveryMs / 1000 : undefined,
 			note: this.note,
 			watches: this.watches.map((w) => ({
 				pattern: w.pattern,
@@ -866,6 +876,20 @@ function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
 		};
 		tick();
 	});
+}
+
+/**
+ * Seconds from "600", "90s", "10m", "1.5h"; 0 for "0" or "off"; undefined when not an interval.
+ */
+export function parseInterval(value: string | undefined): number | undefined {
+	const text = value?.trim().toLowerCase();
+	if (!text) return undefined;
+	if (text === "off" || text === "no" || text === "false") return 0;
+	const m = /^(\d+(?:\.\d+)?|\.\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs)?$/.exec(text);
+	if (!m) return undefined;
+	const n = Number(m[1]);
+	const unit = m[2]?.[0] ?? "s";
+	return unit === "h" ? n * 3600 : unit === "m" ? n * 60 : n;
 }
 
 /** "1h02m", "3m05s", "12s", "850ms". */

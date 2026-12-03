@@ -260,3 +260,25 @@ test("onOutput reports output of listed processes only", async () => {
 		await m.shutdown();
 	}
 });
+
+test("digest from a line: only the new lines, whole when few, numbered as in the log", () => {
+	const texts = [...filler(0, 500), "error: old failure", ...filler(500, 100), "error: new failure", ...filler(600, 20)];
+	const all = run(texts);
+	const from = 550;
+	const fresh = all.lines.filter((l) => l.n > from);
+	const keys = new KeyIndex();
+	for (const l of fresh) keys.add(l.n, l);
+	const d = digest({ total: all.total, from, recent: fresh.slice(-30), keys }, VIEW);
+	assert.equal(d.whole, false);
+	assert.match(d.text, /^\[digest of 72 new lines \(L551-622\): 1 error line;/);
+	assert.match(d.text, /\nL602 error: new failure\n/);
+	assert.ok(!d.text.includes("old failure"));
+
+	const few = all.lines.filter((l) => l.n > 610);
+	const fewKeys = new KeyIndex();
+	for (const l of few) fewKeys.add(l.n, l);
+	const w = digest({ total: all.total, from: 610, recent: few, keys: fewKeys }, VIEW);
+	assert.equal(w.whole, true);
+	assert.ok(w.text.startsWith("compiling unit 608\ncompiling unit 609"), w.text);
+	assert.equal(w.text.split("\n").length, 12);
+});

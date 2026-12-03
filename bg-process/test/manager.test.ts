@@ -12,6 +12,7 @@ import {
 	defaultName,
 	detectShellBackground,
 	LIMITS,
+	parseInterval,
 	type ProcEvent,
 	ProcessManager,
 } from "../extensions/bg-process/manager.ts";
@@ -530,4 +531,20 @@ test("setDeadline stops a process that runs too long and notes why", async () =>
 	assert.equal(quick.snapshot().status, "exited");
 	assert.equal(quick.snapshot().note, undefined);
 	await m.shutdown();
+});
+
+test("parseInterval: seconds from plain numbers and s/m/h units, 0 for off", () => {
+	assert.equal(parseInterval("600"), 600);
+	assert.equal(parseInterval("90s"), 90);
+	assert.equal(parseInterval("10m"), 600);
+	assert.equal(parseInterval("1.5h"), 5400);
+	assert.equal(parseInterval(" 2 min "), 120);
+	assert.equal(parseInterval("0.5"), 0.5);
+	assert.equal(parseInterval("off"), 0);
+	assert.equal(parseInterval("0"), 0);
+	assert.equal(parseInterval(""), undefined);
+	assert.equal(parseInterval(undefined), undefined);
+	assert.equal(parseInterval("soon"), undefined);
+	assert.equal(parseInterval("-5m"), undefined);
+	assert.equal(parseInterval("10d"), undefined);
 });

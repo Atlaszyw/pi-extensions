@@ -202,6 +202,8 @@ export interface DigestOptions {
 export interface DigestSource {
 	/** Complete lines so far (the number of the last one). */
 	total: number;
+	/** Only the lines after this one are digested (default 0: all); keys must cover only those. */
+	from?: number;
 	/** The latest lines, oldest first: at least max(tail, whole + 1) of them when there are that many. */
 	recent: OutLine[];
 	keys: KeyIndex;
@@ -231,8 +233,9 @@ export function digest(src: DigestSource, opts: DigestOptions): { text: string; 
 	const { recent, keys } = src;
 	if (!recent.length) return { text: "", whole: true };
 	const lineChars = opts.lineChars ?? 300;
+	const from = src.from ?? 0;
 	const firstN = recent.find((l) => l.n !== undefined)?.n ?? src.total + 1;
-	if ((firstN === 1 || src.total === 0) && recent.length <= opts.whole) {
+	if ((firstN === from + 1 || src.total === from) && recent.length <= opts.whole) {
 		const text = recent.map((l) => formatLine(l, WHOLE_LINE_CHARS)).join("\n");
 		if (text.length <= opts.budget * 1.5) return { text, whole: true };
 	}
@@ -290,7 +293,8 @@ export function digest(src: DigestSource, opts: DigestOptions): { text: string; 
 	const counts = (["error", "warning"] as const)
 		.filter((k) => keys.lines[k] > 0)
 		.map((k) => `${keys.lines[k]} ${k} line${keys.lines[k] > 1 ? "s" : ""}`);
-	const head = `[digest of ${src.total} lines: ${counts.length ? counts.join(", ") : "no error or warning lines"}; L<n> = line n of the log]`;
+	const what = from > 0 ? `${src.total - from} new lines (L${from + 1}-${src.total})` : `${src.total} lines`;
+	const head = `[digest of ${what}: ${counts.length ? counts.join(", ") : "no error or warning lines"}; L<n> = line n of the log]`;
 	const kinds = (k: "error" | "warning") => {
 		const n = keys.groups[k].size;
 		return `${n} kind${n === 1 ? "" : "s"}`;
