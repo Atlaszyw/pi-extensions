@@ -59,7 +59,7 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
 ```sh
 git pull
 # 把整个文件夹拷到服务器，然后在那里：
-./install.sh      # 对还没装的包执行 pi install（已装的跳过），就地加载；以后只需要更新文件夹内容
+./install.sh      # 对还没装的包执行 pi install（已装的跳过），就地加载，并补上 MCP 启动脚本的可执行权限；更新文件夹后再运行一次
 ```
 
 服务器只需要 pi，不需要联网、node、npm。仓库不负责下载第三方扩展，需要的话自己装。细节见 `docs/deploy.md`；DV 扩展的维护说明见 `docs/dv-extensions.md`。

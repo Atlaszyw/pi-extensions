@@ -1,0 +1,5 @@
+# Programs the dv-debug MCP server runs directly (not through an interpreter).
+# install.sh makes them executable, together with the #! files in this folder.
+skills/fsdb-tool/fsdbq
+skills/vcs-coverage-tool/covq
+skills/fsdb-rc/fsdbrc

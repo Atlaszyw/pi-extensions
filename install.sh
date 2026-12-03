@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # Install every pi package in this folder into pi, in place (compaction-model,
 # subagents, bg-process, dv-*, ...). pi loads them from here, so afterwards you
-# only replace this folder's contents (then restart pi or /reload); run this
-# again when a package was added or removed. Packages pi already has (as
+# only replace this folder's contents, run this again (for new packages and the
+# MCP x bits below), then restart pi or /reload. Packages pi already has (as
 # `pi list` shows them) are skipped.
+#
+# MCP servers are made executable in every selected package, installed or not,
+# since copying the folder can drop the x bit: the files with a #! line in
+# <package>/mcp/ (test_* aside), and the programs an MCP server runs directly,
+# listed in <package>/mcp/executables (one path per line, relative to the package).
 #
 #   ./install.sh                  install all that are not installed yet
 #   ./install.sh --list           show the packages, and which are installed
@@ -31,7 +36,7 @@ while [ $# -gt 0 ]; do
 		--only) ONLY=${2:?--only needs names}; shift ;;
 		--skip) SKIP=${2:?--skip needs names}; shift ;;
 		--pi) PI=${2:?--pi needs a command}; shift ;;
-		-h | --help) sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h | --help) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
 		*) die "unknown argument $1 (see --help)" ;;
 	esac
 	shift
@@ -102,6 +107,41 @@ AGENT_DIR=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 if [ -d "$AGENT_DIR" ]; then
 	agent_real=$(cd "$AGENT_DIR" && pwd -P)
 	case "$ROOT/" in "$agent_real"/*) die "this folder is inside $AGENT_DIR: move it out (e.g. ~/pi-extensions), then run install.sh again" ;; esac
+fi
+
+# Files of package $1 that must be executable for its MCP servers (see the top).
+mcp_executables() {
+	local d=$1 f line
+	[ -d "$d/mcp" ] || return 0
+	while IFS= read -r f; do
+		if [ "$(head -c 2 "$f" 2>/dev/null)" = '#!' ]; then printf '%s\n' "$f"; fi
+	done < <(find "$d/mcp" -type f ! -name 'test_*' ! -path '*/__pycache__/*' | sort)
+	[ -f "$d/mcp/executables" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=${line%%#*}
+		line=$(printf '%s' "$line" | tr -d ' \t\r')
+		[ -n "$line" ] || continue
+		case $line in
+			/* | ../* | */../* | *.. ) warn "$(basename "$d")/mcp/executables: $line is not a path inside the package" ;;
+			*) if [ -f "$d/$line" ]; then printf '%s\n' "$d/$line"; else warn "$(basename "$d")/mcp/executables: no file $line"; fi ;;
+		esac
+	done <"$d/mcp/executables"
+}
+if [ "$MODE" = install ]; then
+	for p in "${PKGS[@]}"; do
+		n=${p%%	*} d=${p#*	}
+		selected "$n" || continue
+		while IFS= read -r f; do
+			[ -x "$f" ] && continue
+			if [ $DRY -eq 1 ]; then
+				say "+ chmod +x $f"
+			elif chmod +x "$f"; then
+				say "== $n: made ${f#"$d"/} executable"
+			else
+				warn "could not make $f executable: its MCP server will not start"
+			fi
+		done < <(mcp_executables "$d")
+	done
 fi
 
 INSTALLED=$(installed_paths)
