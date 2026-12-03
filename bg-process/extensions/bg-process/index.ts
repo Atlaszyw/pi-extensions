@@ -5,7 +5,7 @@
  *   tool `bash`      pi's bash, but a command still running after PI_BG_PROCESS_AUTO_BG
  *                    seconds (default 60) moves to the background instead of blocking
  *   /ps              interactive panel (list, live output, logs, kill, clear)
- *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>
+ *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>
  *   monitor          widget above the editor with the live output of running processes
  *
  * A started process runs in its own process group; its output goes to a ring buffer
@@ -28,8 +28,9 @@
  *   PI_BG_PROCESS_ALLOW_SHELL_BG=1   do not block `cmd &` / nohup / setsid in bash
  *   PI_BG_PROCESS_SHELL=/bin/zsh     shell of the process tool (default /bin/bash, else /bin/sh)
  *   PI_BG_PROCESS_WAIT_SLICE=60      longest single process wait in interactive/RPC sessions (seconds)
- *   PI_BG_PROCESS_CHECK_EVERY=10m    periodic checks: the agent gets the new output of each running
- *                                    background process this often (default off; also /ps check)
+ *   PI_BG_PROCESS_CHECK_EVERY=auto   periodic checks, where the agent gets the new output of a running
+ *                                    process: auto (default: the agent sets an interval for long tasks),
+ *                                    off, or an interval such as 10m for every process (also /ps check)
  *   PI_BG_PROCESS_CHECK_MIN=30       shortest interval between periodic checks (seconds)
  *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (/ps monitor turns it on)
  *   PI_BG_PROCESS_MONITOR_LINES=8    output lines in the monitor, shared by up to 3 processes
@@ -144,11 +145,22 @@ const CHECK_MIN_S = (() => {
 	const s = parseInterval(process.env.PI_BG_PROCESS_CHECK_MIN);
 	return s !== undefined && s > 0 ? s : 30;
 })();
-/** Periodic checks for new background processes, until /ps check changes it (0 = off). */
-const CHECK_DEFAULT_S = (() => {
-	const s = parseInterval(process.env.PI_BG_PROCESS_CHECK_EVERY) ?? 0;
-	return s > 0 ? Math.max(s, CHECK_MIN_S) : 0;
-})();
+/**
+ * Who decides on periodic checks of new background processes: the agent, for tasks it expects
+ * to run long (auto); nobody (off, and the agent's checkEvery is ignored); or the user's interval
+ * (every; an explicit checkEvery of the agent, usually passing on what the user said, wins).
+ */
+type CheckPolicy = { mode: "auto" } | { mode: "off" } | { mode: "every"; seconds: number };
+
+function parseCheckPolicy(value: string | undefined, min: number): CheckPolicy {
+	const text = value?.trim().toLowerCase();
+	if (!text || text === "auto") return { mode: "auto" };
+	const s = parseInterval(text);
+	if (s === undefined) return { mode: "auto" };
+	return s > 0 ? { mode: "every", seconds: Math.max(s, min) } : { mode: "off" };
+}
+
+const CHECK_POLICY = parseCheckPolicy(process.env.PI_BG_PROCESS_CHECK_EVERY, CHECK_MIN_S);
 /** How often due checks are looked for. */
 const CHECK_TICK_MS = Math.min(1000, CHECK_MIN_S * 500);
 
@@ -160,11 +172,31 @@ function formatInterval(seconds: number): string {
 	return `${Math.round(seconds * 10) / 10}s`;
 }
 
+function describePolicy(p: CheckPolicy): string {
+	return p.mode === "auto"
+		? "auto (the agent sets an interval for tasks it expects to run long)"
+		: p.mode === "off"
+			? "off"
+			: `every ${formatInterval(p.seconds)}`;
+}
+
 /** What the model is asked to do with a periodic check (model only: not shown in the TUI). */
-const CHECK_HINT =
-	"The user asked for these periodic checks. Give the user a short progress update (in their language) from the new output above. " +
-	"If it shows errors, or no progress, look into it (process output with grep, or read the log at those line numbers) and tell the user. " +
-	"Do not wait for the process: the next check comes by itself. To stop the checks: process action watch with checkEvery 0.";
+function checkHint(by: Set<"user" | "agent">): string {
+	return [
+		"Give the user a short progress update (in their language) from the new output above. " +
+			"If it shows errors, or no progress, look into it (process output with grep, or read the log at those line numbers) and tell the user. " +
+			"Do not wait for the process: the next check comes by itself.",
+		by.has("agent")
+			? "Where you set the interval and the user did not ask for it, change it when the progress shows another fits better " +
+				"(about a tenth of the time left, at least 2 minutes): process action watch with checkEvery; 0 stops the checks."
+			: "",
+		by.has("user") ? "Where the user set the interval, keep it unless they ask otherwise." : "",
+	]
+		.filter(Boolean)
+		.join(" ");
+}
+
+const CHECKS_OFF_NOTE = "Periodic checks are turned off by the user (/ps check off), so checkEvery was ignored.";
 
 const PS_SUBCOMMANDS = ["list", "logs", "kill", "clear", "bg", "monitor", "check"];
 
@@ -256,8 +288,9 @@ const parameters = Type.Object({
 		Type.Number({
 			minimum: 0,
 			description:
-				`start/watch: only when the user asks for periodic checks: every this many seconds while it runs, you get a ` +
-				`message with its new output, for a progress update (at least ${CHECK_MIN_S}; 0 turns them off)`,
+				"start/watch: seconds between periodic checks while it runs, each bringing you its new output for a progress update. " +
+				"Set it for tasks likely to run over about 10 minutes (about a tenth of the expected time, at least 120), or as the user asks; " +
+				`leave it out for short tasks; 0 turns them off (minimum ${CHECK_MIN_S})`,
 		}),
 	),
 	id: Type.Optional(Type.String({ description: "Process id (p1, p2, …) or name" })),
@@ -455,8 +488,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	/** The session's context, for periodic checks (is the agent idle?). */
 	let sessionCtx: ExtensionContext | undefined;
 	let checkTimer: NodeJS.Timeout | undefined;
-	/** Periodic checks of new background processes (/ps check changes it); seconds, 0 = off. */
-	let checkDefaultS = CHECK_DEFAULT_S;
+	/** Periodic checks of new background processes (/ps check changes it). */
+	let checkPolicy: CheckPolicy = CHECK_POLICY;
 	/** Processes the agent is waiting for right now: no periodic check needed. */
 	const waitingOn = new Map<Proc, number>();
 
@@ -467,9 +500,26 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	}
 
 	/** Periodic checks of proc every `seconds` (at least CHECK_MIN_S), or none for 0. */
-	function setCheck(proc: Proc, seconds: number) {
+	function setCheck(proc: Proc, seconds: number, by: "user" | "agent") {
 		proc.checkEveryMs = seconds > 0 ? Math.max(seconds, CHECK_MIN_S) * 1000 : 0;
+		proc.checkBy = by;
 		seen(proc);
+	}
+
+	/**
+	 * checkEvery from the agent (start, watch): applied unless the user turned periodic checks
+	 * off; then the note to tell the agent so.
+	 */
+	function agentCheck(proc: Proc, seconds: number): string | undefined {
+		if (checkPolicy.mode === "off" && seconds > 0) return CHECKS_OFF_NOTE;
+		setCheck(proc, seconds, "agent");
+		return undefined;
+	}
+
+	/** Periodic checks of a process that just became a background process, by the user's policy. */
+	function defaultCheck(proc: Proc) {
+		if (checkPolicy.mode === "every") setCheck(proc, checkPolicy.seconds, "user");
+		else seen(proc);
 	}
 
 	/**
@@ -493,20 +543,23 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			const out = newOutputOf(p, p.checkedLine, VIEW.check, ago);
 			const s = p.snapshot();
 			seen(p);
+			const by = p.checkBy === "agent" ? "set by you" : "set by the user";
 			return {
+				by: p.checkBy,
 				text:
-					`[bg-process] periodic check of ${s.id} ${quote(s.name)} (every ${formatInterval(p.checkEveryMs / 1000)}): ` +
+					`[bg-process] periodic check of ${s.id} ${quote(s.name)} (every ${formatInterval(p.checkEveryMs / 1000)}, ${by}): ` +
 					`running ${formatDuration(s.runtimeMs)}, ${s.lines} lines in all, ${out.fresh} new since you last saw its output ${ago} ago\n` +
 					`${out.text}\nfull log: ${s.logPath}`,
 				detail: { process: s, fresh: out.fresh, errors: out.errors, warnings: out.warnings, ago },
 			};
 		});
+		const hint = checkHint(new Set(checks.map((c) => c.by)));
 		pi.sendMessage(
 			{
 				customType: MESSAGE_TYPE,
-				content: `${checks.map((c) => c.text).join("\n\n")}\n${DATA_NOTE}\n\n${CHECK_HINT}`,
+				content: `${checks.map((c) => c.text).join("\n\n")}\n${DATA_NOTE}\n\n${hint}`,
 				display: true,
-				details: { checks: checks.map((c) => c.detail), hint: CHECK_HINT },
+				details: { checks: checks.map((c) => c.detail), hint },
 			},
 			{ triggerTurn: true, deliverAs: "followUp" },
 		);
@@ -775,7 +828,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"start returns at once with an id; exits and watch-pattern matches come back to you as bg-process messages " +
 			"that start a turn of yours by themselves, so do not poll, and do not wait just to report a result. " +
 			`wait blocks you (you cannot write to the user meanwhile); in interactive sessions one wait lasts at most ${WAIT_SLICE_S} s. ` +
-			"With checkEvery (only when the user asks), you also get periodic check messages with its new output while it runs. " +
+			"With checkEvery you also get periodic check messages with its new output while it runs (set it for long tasks). " +
 			"Output is kept as recent lines plus a full log file per process. " +
 			"Long output reaches you as a digest: error, warning and summary lines numbered as in the log file (L<n>), " +
 			"then the last lines. For more, use output with grep, or tail for the raw last lines " +
@@ -783,10 +836,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Processes run in their own process group (kill stops the whole tree) and die when the session ends.",
 		promptSnippet: "Run background processes (servers, watchers, long builds): start, output, wait, write, kill",
 		promptGuidelines: [
-			"Use process (action start) for dev servers, watchers, long builds and anything that keeps running; never background commands in bash with &, nohup or setsid.",
+			"Use process (action start) for dev servers, watchers, anything that keeps running, and scripts that may run for minutes (simulations, regressions, long builds; look at a script first when you cannot tell); never background commands in bash with &, nohup or setsid.",
 			"After process start, tell the user in a sentence or two what is running, about how long it takes and what you will check when it ends; then carry on with work that does not need its result, or end your turn. Its exit and watch matches arrive as bg-process messages and start a turn by themselves, so do not poll, and do not wait just to report the result.",
 			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
-			"If the user asks you to keep an eye on a background process (check it every so often), set checkEvery in seconds on process start, or with action watch on a running one; answer each periodic check with a short progress update.",
+			"Periodic checks (checkEvery, seconds): for a task likely to run long (over about 10 minutes: long simulations, regressions, big builds), set checkEvery on process start yourself, about a tenth of the expected run time and at least 120 (e.g. 180 for a 30-minute simulation, 600 for 2 hours; 300 if you cannot tell). Leave it out for short tasks: the exit message is enough. If the user asks for an interval, use theirs. Answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
@@ -842,7 +895,11 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						notify: params.notify,
 					});
 					if (limitS !== undefined) m.setDeadline(proc, limitS * 1000, `its timeout of ${limitS} s was reached`);
-					if (keepsRunning(ctx)) setCheck(proc, params.checkEvery ?? checkDefaultS);
+					let checkNote: string | undefined;
+					if (keepsRunning(ctx)) {
+						if (params.checkEvery !== undefined) checkNote = agentCheck(proc, params.checkEvery);
+						else defaultCheck(proc);
+					}
 					const r = await proc.wait({ timeoutMs: START_GRACE_MS, signal });
 					const s = proc.snapshot();
 					const matches = heldText(r.events);
@@ -858,11 +915,17 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}; ${notify}.`;
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
-					const hint = !keepsRunning(ctx)
-						? "This is a one-shot session: it ends, and stops every background process, when your turn ends; no message will arrive after that. Use wait before you finish."
-						: s.notify === "turn"
-							? "No need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn."
-							: undefined;
+					const hint =
+						[
+							!keepsRunning(ctx)
+								? "This is a one-shot session: it ends, and stops every background process, when your turn ends; no message will arrive after that. Use wait before you finish."
+								: s.notify === "turn"
+									? "No need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn."
+									: "",
+							checkNote ?? "",
+						]
+							.filter(Boolean)
+							.join(" ") || undefined;
 					return result(text, [proc], { hint });
 				}
 
@@ -1053,7 +1116,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					}
 					if (patterns) proc.setWatches(mode, params.watch);
 					if (params.notify) proc.notify = params.notify;
-					if (params.checkEvery !== undefined && keepsRunning(ctx)) setCheck(proc, params.checkEvery);
+					const checkNote =
+						params.checkEvery !== undefined && keepsRunning(ctx) ? agentCheck(proc, params.checkEvery) : undefined;
 					const s = proc.snapshot();
 					const list = s.watches.length
 						? s.watches.map((w) => `${quote(w.pattern)}${w.repeat ? " (repeat)" : ""}`).join(", ")
@@ -1062,6 +1126,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					return result(
 						`${proc.id} ${quote(proc.name)} watches: ${list}; exit notify: ${s.notify}; periodic checks: ${checks}`,
 						[proc],
+						{ hint: checkNote },
 					);
 				}
 
@@ -1195,6 +1260,9 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				: "") +
 			"It keeps running; you will get a bg-process message when it exits, and it starts a turn of yours by itself: " +
 			"no need to wait just to report the result. Tell the user what is running, then do other work or end your turn. " +
+			(checkPolicy.mode === "auto"
+				? "If it will run long (over about 10 minutes), set periodic checks: process action watch with checkEvery. "
+				: "") +
 			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.`;
 		const text = `${shown}\n\n[bg-process] ${why}${deadline} Full log: ${s.logPath}\n\n${hint}`;
 		return {
@@ -1266,7 +1334,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						settle();
 						forward = false;
 						m.reveal(proc, "turn");
-						setCheck(proc, checkDefaultS);
+						defaultCheck(proc);
 						if (timeoutMs !== undefined) {
 							const left = Math.max(0, timeoutMs - (Date.now() - startedAt));
 							m.setDeadline(proc, left, `its bash timeout of ${timeout} s was reached`, "SIGKILL");
@@ -1307,7 +1375,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("ps", {
 		description:
-			"Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>",
+			"Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>",
 		// While an argument menu is open, Enter in pi only fills in the selected item; so a word
 		// typed out in full gets no menu, and Enter runs the command.
 		getArgumentCompletions: (prefix: string) => {
@@ -1321,14 +1389,14 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			if (!["logs", "kill", "clear", "monitor", "check"].includes(sub)) return [];
 			const before = words.slice(0, -1).join(" ");
 			const intervals = ["off", "5m", "10m", "30m"];
-			if (sub === "check" && (words.length > 3 || parseInterval(last) !== undefined)) return [];
+			if (sub === "check" && (words.length > 3 || last === "auto" || parseInterval(last) !== undefined)) return [];
 			if (sub === "check" && words.length === 3) {
 				return intervals.filter((w) => w.startsWith(last)).map((w) => ({ value: `${before} ${w}`, label: w }));
 			}
 			const procs = (manager?.list() ?? []).filter((p) =>
 				sub === "kill" || sub === "check" ? p.alive : sub === "clear" ? !p.alive : true,
 			);
-			const options = sub === "monitor" ? ["on", "off", "all"] : sub === "check" ? intervals : [];
+			const options = sub === "monitor" ? ["on", "off", "all"] : sub === "check" ? ["auto", ...intervals] : [];
 			if (options.includes(last) || procs.some((p) => p.id === last || p.name === last)) return [];
 			return procs
 				.filter((p) => p.id.startsWith(last) || p.name.startsWith(last))
@@ -1380,21 +1448,25 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					say(moveToBackground());
 					return;
 				case "check": {
-					// /ps check: the settings; /ps check <interval|off>: new processes and every running
-					// one; /ps check <id> <interval|off>: that process.
-					const every = (p: Proc) => (p.checkEveryMs > 0 ? `every ${formatInterval(p.checkEveryMs / 1000)}` : "off");
+					// /ps check: the settings. /ps check auto|off|<interval>: the policy for new background
+					// processes (off and an interval also for running ones). /ps check <id> <interval|off>.
+					const every = (p: Proc) =>
+						p.checkEveryMs > 0
+							? `every ${formatInterval(p.checkEveryMs / 1000)} (set by ${p.checkBy === "agent" ? "the agent" : "you"})`
+							: "off";
 					const running = manager?.running() ?? [];
+					const each = () => running.map((p) => `${p.id} ${every(p)}`).join(", ");
 					if (!rest.length) {
-						const each = running.map((p) => `${p.id} ${every(p)}`).join(", ");
 						say(
-							`periodic checks: ${checkDefaultS > 0 ? `every ${formatInterval(checkDefaultS)}` : "off"} for new background processes` +
-								`${each ? `; ${each}` : ""}. Set with /ps check [<id>] <interval|off>, e.g. /ps check 10m (at least ${formatInterval(CHECK_MIN_S)})`,
+							`periodic checks: ${describePolicy(checkPolicy)}${running.length ? `; ${each()}` : ""}. ` +
+								`Set with /ps check auto|off|<interval> or /ps check <id> <interval|off>, e.g. /ps check 10m (at least ${formatInterval(CHECK_MIN_S)})`,
 						);
 						return;
 					}
-					const seconds = parseInterval(rest.at(-1));
-					if (seconds === undefined) {
-						say("usage: /ps check [<id>] <interval|off>, e.g. /ps check 10m or /ps check p1 off", "warning");
+					const word = (rest.at(-1) ?? "").toLowerCase();
+					const seconds = word === "auto" ? undefined : parseInterval(word);
+					if ((word === "auto" && rest.length > 1) || (word !== "auto" && seconds === undefined)) {
+						say("usage: /ps check auto|off|<interval>, or /ps check <id> <interval|off>; e.g. /ps check 10m, /ps check p1 off", "warning");
 						return;
 					}
 					if (!keepsRunning(ctx)) {
@@ -1408,14 +1480,19 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 							say(proc ? `${proc.id} is not running` : `no process ${quote(name)}`, "warning");
 							return;
 						}
-						setCheck(proc, seconds);
+						setCheck(proc, seconds ?? 0, "user");
 						say(`${proc.id} ${quote(proc.name)}: periodic checks ${every(proc)}`);
 						return;
 					}
-					checkDefaultS = seconds > 0 ? Math.max(seconds, CHECK_MIN_S) : 0;
-					for (const p of running) setCheck(p, seconds);
+					if (word === "auto") {
+						checkPolicy = { mode: "auto" };
+						say(`periodic checks: ${describePolicy(checkPolicy)}${running.length ? `; running ones keep theirs: ${each()}` : ""}`);
+						return;
+					}
+					checkPolicy = seconds && seconds > 0 ? { mode: "every", seconds: Math.max(seconds, CHECK_MIN_S) } : { mode: "off" };
+					for (const p of running) setCheck(p, seconds ?? 0, "user");
 					say(
-						`periodic checks ${checkDefaultS > 0 ? `every ${formatInterval(checkDefaultS)}` : "off"} for new background processes` +
+						`periodic checks: ${describePolicy(checkPolicy)} for new background processes` +
 							`${running.length ? ` and ${running.map((p) => p.id).join(", ")}` : ""}`,
 					);
 					return;
@@ -1457,7 +1534,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				}
 				default:
 					say(
-						"usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [<id>] <interval|off>]",
+						"usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>]",
 						"warning",
 					);
 			}

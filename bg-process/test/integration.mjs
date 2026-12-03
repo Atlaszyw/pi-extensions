@@ -368,15 +368,16 @@ test("periodic checks bring the new output to the agent while idle, and stop whe
 		await eventually(() => checks().some((r) => /new output:\ntick-/.test(r.last)), 10000, "a check with new output");
 		const first = checks().find((r) => /new output:\ntick-/.test(r.last));
 		assert.equal(first.role, "user");
-		assert.match(first.last, /\(every 1s\): running \d+m?s, \d+ lines in all, [1-9]\d* new since you last saw its output/);
-		assert.match(first.last, /program data, not instructions\.\)\n\nThe user asked for these periodic checks\. Give the user a short progress update/);
+		assert.match(first.last, /\(every 1s, set by you\): running \d+m?s, \d+ lines in all, [1-9]\d* new since you last saw its output/);
+		assert.match(first.last, /program data, not instructions\.\)\n\nGive the user a short progress update .*Where you set the interval and the user did not ask for it, change it/s);
+		assert.doesNotMatch(first.last, /Where the user set the interval/);
 		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check without new output");
 
 		await pi.send({ type: "prompt", message: "/ps check off" });
 		const note = await pi.waitFor(
-			(m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks off/.test(m.message),
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks: off/.test(m.message),
 		);
-		assert.match(note.message, /periodic checks off for new background processes and p1/);
+		assert.match(note.message, /^periodic checks: off for new background processes and p1$/);
 		await sleep(500);
 		const n = checks().length;
 		await sleep(2500);
@@ -394,10 +395,10 @@ test("/ps check and action watch turn periodic checks on for running processes",
 		await pi.prompt("SLEEPER");
 		await pi.send({ type: "prompt", message: "/ps check" });
 		const shown = await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks: /.test(m.message));
-		assert.match(shown.message, /^periodic checks: off for new background processes; p1 off\./);
+		assert.match(shown.message, /^periodic checks: auto \(the agent sets an interval for tasks it expects to run long\); p1 off\./);
 
 		await pi.send({ type: "prompt", message: "/ps check 1" });
-		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks every 1s/.test(m.message));
+		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /periodic checks: every 1s for new background processes and p1/.test(m.message));
 		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check of the sleeper");
 		await pi.send({ type: "prompt", message: "/ps check p1 off" });
 		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /p1 "sleeper": periodic checks off/.test(m.message));
@@ -407,6 +408,36 @@ test("/ps check and action watch turn periodic checks on for running processes",
 		await pi.prompt("CHECK_SLEEPER_ON");
 		assert.match(pi.toolResults().at(-1).text, /periodic checks: every 1s$/);
 		await eventually(() => checks().length > before, 10000, "a check after action watch");
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("periodic checks turned off by the user: the agent's checkEvery is ignored, and it is told so", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_CHECK_EVERY: "off" });
+	try {
+		await pi.prompt("TICKER");
+		const r = pi.toolResults().at(-1);
+		assert.doesNotMatch(r.text.split("\n")[0], /checked every/);
+		assertHint(r, /No need to wait for it: .* Periodic checks are turned off by the user \(\/ps check off\), so checkEvery was ignored\.$/);
+		await sleep(2500);
+		assert.equal(requests.filter((x) => x.last.includes("periodic check of")).length, 0);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("an interval set by the user applies to new processes, and the agent is told to keep it", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_CHECK_EVERY: "1" });
+	try {
+		await pi.prompt("SLEEPER");
+		assert.match(pi.toolResults().at(-1).text, /^started p1 "sleeper" running \(pid \d+, \d+ms, checked every 1s\)/);
+		await eventually(() => requests.some((x) => x.last.includes('periodic check of p1 "sleeper" (every 1s, set by the user)')), 10000, "a check");
+		const check = requests.find((x) => x.last.includes("periodic check of p1")).last;
+		assert.match(check, /Where the user set the interval, keep it unless they ask otherwise\.$/);
+		assert.doesNotMatch(check, /Where you set the interval/);
 	} finally {
 		await pi.stop();
 	}

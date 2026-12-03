@@ -232,6 +232,8 @@ export class Proc {
 	 * gets the output after line checkedLine; checkedAt is when it last saw the output.
 	 */
 	checkEveryMs = 0;
+	/** Who set the interval: the user (/ps check, the default) or the agent (checkEvery). */
+	checkBy: "user" | "agent" = "user";
 	checkedAt = Date.now();
 	checkedLine = 0;
 	private readonly onRaw?: (chunk: Buffer) => void;
