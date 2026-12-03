@@ -39,6 +39,7 @@ import { fileURLToPath } from "node:url";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type BashOperations,
+	type BashToolDetails,
 	createBashToolDefinition,
 	createLocalBashOperations,
 	type ExtensionAPI,
@@ -124,6 +125,8 @@ export function parseCount(value: string | undefined, fallback: number, min: num
  * model, so it comes back at least this often to tell the user how things are going.
  */
 const WAIT_SLICE_S = parseCount(process.env.PI_BG_PROCESS_WAIT_SLICE, 60, 1, MAX_WAIT_S);
+
+const PS_SUBCOMMANDS = ["list", "logs", "kill", "clear", "bg", "monitor"];
 
 const MONITOR_KEY = "bg-process-monitor";
 /** Whether the monitor starts on; it only shows while there is a process to show. */
@@ -271,6 +274,23 @@ interface Details {
 	action: string;
 	processes: Snapshot[];
 	reason?: string;
+	/** Instructions for the model: the end of the result text, not shown in the TUI (see withoutHint). */
+	hint?: string;
+}
+
+/**
+ * The result as the TUI shows it: without the instructions for the model (details.hint)
+ * that end its text. The model gets them; the person reading the tool box does not need them.
+ */
+function withoutHint<R extends { content: { type: string; text?: string }[]; details?: unknown }>(result: R): R {
+	const hint = (result.details as { hint?: unknown } | undefined)?.hint;
+	if (typeof hint !== "string" || !hint) return result;
+	return {
+		...result,
+		content: result.content.map((c) =>
+			c.type === "text" && c.text?.endsWith(hint) ? { ...c, text: c.text.slice(0, -hint.length).trimEnd() } : c,
+		),
+	};
 }
 
 // ---------------------------------------------------------------- text helpers
@@ -618,7 +638,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			const result = (text: string, procs: Proc[], extra: Partial<Details> & { isError?: boolean } = {}) => {
 				const { isError, ...rest } = extra;
 				return {
-					content: [{ type: "text" as const, text }],
+					content: [{ type: "text" as const, text: rest.hint ? `${text}\n\n${rest.hint}` : text }],
 					details: { action: params.action, processes: procs.map((p) => p.snapshot()), ...rest } as Details,
 					...(isError ? { isError: true } : {}),
 				};
@@ -673,15 +693,14 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						: "no watches";
 					const notify = s.notify === "turn" ? "you will be messaged on exit" : `exit notify: ${s.notify}`;
 					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}; ${notify}.`;
-					if (!keepsRunning(ctx))
-						text +=
-							"\nThis is a one-shot session: it ends, and stops every background process, when your turn ends; no message will arrive after that. Use wait before you finish.";
-					else if (s.notify === "turn")
-						text +=
-							"\nNo need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn.";
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
-					return result(text, [proc]);
+					const hint = !keepsRunning(ctx)
+						? "This is a one-shot session: it ends, and stops every background process, when your turn ends; no message will arrive after that. Use wait before you finish."
+						: s.notify === "turn"
+							? "No need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn."
+							: undefined;
+					return result(text, [proc], { hint });
 				}
 
 				case "list": {
@@ -757,30 +776,38 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						proc.notify === "turn"
 							? `its exit will arrive as a bg-process message`
 							: `check on it later with output or wait`;
-					const stopped: Record<WaitStop, string> = {
-						"user-message": `stopped waiting: the user sent a message, answer it first. ${proc.id} is still ${s.status}; ${later}.`,
-						"user-background": `stopped waiting: the user moved this wait to the background. Do not wait for or poll ${proc.id} again; tell the user briefly what is still running, then carry on with other work, or end your turn if there is none. ${proc.id} is still ${s.status}; ${later}.`,
-						"other-event": `stopped waiting: another background process needs attention (see the bg-process message that follows). ${proc.id} is still ${s.status}; wait again if you still need it.`,
+					// What happened (shown), and what the model should do about it (hint, model only).
+					const stopped: Record<WaitStop, [string, string]> = {
+						"user-message": [
+							`stopped waiting: the user sent a message; ${proc.id} is still ${s.status}`,
+							`Answer the user first; ${later}.`,
+						],
+						"user-background": [
+							`stopped waiting: the user moved this wait to the background; ${proc.id} is still ${s.status}`,
+							`Do not wait for or poll ${proc.id} again; tell the user briefly what is still running, then carry on with other work, or end your turn if there is none; ${later}.`,
+						],
+						"other-event": [
+							`stopped waiting: another background process needs attention (see the bg-process message that follows); ${proc.id} is still ${s.status}`,
+							"Wait again if you still need it.",
+						],
 					};
-					const ended =
-						proc.killedBy === "user"
-							? "process was stopped by the user (do not restart it unless asked)"
-							: exitSent.has(proc)
-								? "process ended (already reported in a bg-process message)"
-								: "process ended";
-					const why =
+					const [why, hint]: [string, string | undefined] =
 						r.reason === "exit"
-							? ended
+							? proc.killedBy === "user"
+								? ["process was stopped by the user", "Do not restart it unless asked."]
+								: [exitSent.has(proc) ? "process ended (already reported in a bg-process message)" : "process ended", undefined]
 							: r.reason === "match"
-								? `matched ${quote(params.until ?? "")}: ${oneLine(r.line?.text ?? "", LINE_SHOWN)}`
+								? [`matched ${quote(params.until ?? "")}: ${oneLine(r.line?.text ?? "", LINE_SHOWN)}`, undefined]
 								: r.reason === "timeout"
 									? sliced
-										? `still ${s.status} after waiting ${timeoutS}s${(params.timeout ?? 0) > timeoutS ? ` (one wait lasts at most ${WAIT_SLICE_S} s here)` : ""}. ` +
-											`Give the user a short progress update (in their language) from the output below before you wait again, or end your turn; ${later}.`
-										: `timed out after ${timeoutS}s, still ${s.status}`
+										? [
+												`still ${s.status} after waiting ${timeoutS}s${(params.timeout ?? 0) > timeoutS ? ` (one wait lasts at most ${WAIT_SLICE_S} s here)` : ""}`,
+												`Give the user a short progress update (in their language) from the output above before you wait again, or end your turn; ${later}.`,
+											]
+										: [`timed out after ${timeoutS}s, still ${s.status}`, undefined]
 									: stoppedBy && !signal?.aborted
 										? stopped[stoppedBy]
-										: "wait cancelled";
+										: ["wait cancelled", undefined];
 					const matches = heldText([...pending, ...r.events]);
 					const shown =
 						params.tail !== undefined ? tailBlock(proc, Math.min(params.tail, MAX_TAIL)) : outputOf(proc, VIEW.wait).text;
@@ -788,6 +815,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					return result(text, [proc], {
 						reason: stoppedBy && r.reason === "aborted" ? stoppedBy : r.reason,
 						isError: r.reason === "exit" && s.status === "failed",
+						hint,
 					});
 				}
 
@@ -878,7 +906,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		},
 
 		renderResult(result, { expanded, isPartial }, theme) {
-			const first = result.content.find((c) => c.type === "text");
+			const first = withoutHint(result).content.find((c) => c.type === "text");
 			const text = first && "text" in first ? first.text : "";
 			const lines = text.split("\n");
 			const limit = isPartial || expanded ? lines.length : 6;
@@ -912,6 +940,16 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				...(base.promptGuidelines ?? []),
 				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns.`,
 			],
+			renderResult(result, options, theme, context) {
+				return base.renderResult
+					? base.renderResult(
+							withoutHint(result) as Parameters<NonNullable<typeof base.renderResult>>[0],
+							options,
+							theme,
+							context,
+						)
+					: new Text(withoutHint(result).content.map((c) => ("text" in c ? c.text : "")).join(""), 0, 0);
+			},
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				bindUi(ctx);
 				const settings = pi.getSettings() as { shellPath?: string; shellCommandPrefix?: string };
@@ -967,21 +1005,23 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		const s = proc.snapshot();
 		const out = outputOf(proc, VIEW.moved);
 		const shown = out.text;
-		const deadline =
-			timeout !== undefined ? `, or when its ${timeout} s timeout is reached (it is then killed)` : "";
+		const deadline = timeout !== undefined ? ` It is killed when its ${timeout} s timeout is reached.` : "";
 		const why =
 			by === "user"
-				? `The user moved it to the background after ${formatDuration(s.runtimeMs)} as ${s.id} (pid ${s.pid}). ` +
-					`Do not wait for it or poll it: tell the user briefly what is still running, then carry on with other work, or end your turn if there is none.`
+				? `The user moved it to the background after ${formatDuration(s.runtimeMs)} as ${s.id} (pid ${s.pid}).`
 				: `Still running after ${AUTO_BG_S} s, so it was moved to the background as ${s.id} (pid ${s.pid}) instead of blocking.`;
-		const text =
-			`${shown}\n\n[bg-process] ${why} It keeps running; you will get a bg-process message ` +
-			`when it exits${deadline}, and it starts a turn of yours by itself: no need to wait just to report the result. ` +
-			`Tell the user what is running, then do other work or end your turn. Use the process tool with id ${s.id} to ` +
-			`see output, wait, kill it, or watch for lines. Full log: ${s.logPath}`;
+		// Model only (withoutHint keeps it out of the bash box).
+		const hint =
+			(by === "user"
+				? "Do not wait for it or poll it: tell the user briefly what is still running, then carry on with other work, or end your turn if there is none. "
+				: "") +
+			"It keeps running; you will get a bg-process message when it exits, and it starts a turn of yours by itself: " +
+			"no need to wait just to report the result. Tell the user what is running, then do other work or end your turn. " +
+			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.`;
+		const text = `${shown}\n\n[bg-process] ${why}${deadline} Full log: ${s.logPath}\n\n${hint}`;
 		return {
 			content: [{ type: "text" as const, text }],
-			details: undefined,
+			details: { hint } as unknown as BashToolDetails,
 			structuredContent: {
 				output: shown,
 				truncated: !out.whole,
@@ -1088,20 +1128,20 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("ps", {
 		description: "Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]",
+		// While an argument menu is open, Enter in pi only fills in the selected item; so a word
+		// typed out in full gets no menu, and Enter runs the command.
 		getArgumentCompletions: (prefix: string) => {
 			const words = prefix.split(/\s+/);
+			const last = words.at(-1) ?? "";
 			if (words.length <= 1) {
-				return ["list", "logs", "kill", "clear", "bg", "monitor"]
-					.filter((w) => w.startsWith(words[0] ?? ""))
-					.map((w) => ({ value: w, label: w }));
+				if (PS_SUBCOMMANDS.includes(last)) return [];
+				return PS_SUBCOMMANDS.filter((w) => w.startsWith(last)).map((w) => ({ value: w, label: w }));
 			}
 			const sub = words[0];
+			if (!["logs", "kill", "clear", "monitor"].includes(sub)) return [];
 			const procs = (manager?.list() ?? []).filter((p) => (sub === "kill" ? p.alive : sub === "clear" ? !p.alive : true));
-			const last = words.at(-1) ?? "";
-			const options =
-				sub === "monitor"
-					? ["on", "off", "all"].filter((w) => w.startsWith(last)).map((w) => ({ value: `monitor ${w}`, label: w }))
-					: [];
+			const options = sub === "monitor" ? ["on", "off", "all"] : [];
+			if (options.includes(last) || procs.some((p) => p.id === last || p.name === last)) return [];
 			return procs
 				.filter((p) => p.id.startsWith(last) || p.name.startsWith(last))
 				.map((p): { value: string; label: string; description?: string } => ({
@@ -1109,7 +1149,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					label: p.id,
 					description: `${p.name} — ${p.status}`,
 				}))
-				.concat(options);
+				.concat(options.filter((w) => w.startsWith(last)).map((w) => ({ value: `${sub} ${w}`, label: w })));
 		},
 		handler: async (args, ctx) => {
 			bindUi(ctx);
@@ -1281,7 +1321,7 @@ class MonitorWidget implements Component {
 		const shown = [...live, ...all.filter((p) => !p.alive)].slice(0, MONITOR_PROCS);
 		const per = Math.max(1, Math.floor(MONITOR_LINES / shown.length));
 
-		const title = ` bg-process · ${live.length} running · /ps panel · /ps monitor off `;
+		const title = ` bg-process · ${live.length} running · /ps for details · /ps monitor off to hide `;
 		const rule = t.fg("border", "──") + t.fg("dim", title) + t.fg("border", "─".repeat(Math.max(0, width - 2 - visibleWidth(title))));
 		const out = [truncateToWidth(rule, width, "")];
 		for (const p of shown) {

@@ -47,6 +47,7 @@ pi install ~/Projects/pi-extensions/bg-process
 - 只有下一个工具调用离不开结果时（例如测试通过才能提交）才 `wait`。单次 `wait` 最长 60 秒（`PI_BG_PROCESS_WAIT_SLICE` 可改），到时返回“还在跑”，要求模型先根据返回的输出摘要给用户一句进度，再决定是否接着等。
 - bash 转到后台、用户把 `wait` 转到后台时，结果里同样要求先告诉用户还在跑什么。
 - 一次性会话（`pi -p`、子代理）不受这些限制：会话在这一轮结束时就退出了，`wait` 最长仍是 3600 秒。
+- 这些写给模型的指示（“不用等”“先给用户一句进度”“先回应用户”“没有要求不要重启”等）放在工具结果文本的末尾，同时记在 `details.hint` 里：模型照常收到，process 和 bash 的工具框不显示（展开后也不显示），框里只留事实，例如“已转到后台，id p2”“还在跑，已等 60 秒”。
 
 用 deepseek-v4-pro 实测（75 秒的仿真，提示“跑完告诉我结果”）：改之前，模型 `start` 后立刻 `wait 120`，沉默 73 秒；改之后，模型先说明在跑什么并结束这一轮，退出消息到来时自动汇报结果；必须等结果的任务按 60 秒分段等待，中间给一句进度。
 
@@ -157,7 +158,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 交互模式下，有后台进程在跑时，输入框上方会出现监视区，不占用键盘，可以照常输入：
 
 ```
-── bg-process · 1 running · /ps panel · /ps monitor off ──────────────
+── bg-process · 1 running · /ps for details · /ps monitor off to hide ──
 ● p1 sim running 36s · 40 lines 1 warn ./run_sim.sh
   UVM_WARNING @ 3000ns: uvm_test_top.env.sb [SB] late response id=7, waited 412 cycles
   UVM_INFO @ 3100ns: uvm_test_top.env.agt.seq [SEQ] sent burst #31 len=16

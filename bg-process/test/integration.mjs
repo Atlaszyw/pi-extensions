@@ -64,6 +64,12 @@ const SCRIPT = {
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
 };
 
+/** The result text ends with details.hint, the part the TUI leaves out (model only). */
+function assertHint(r, pattern) {
+	assert.match(r.details?.hint ?? "", pattern);
+	assert.ok(r.text.endsWith(`\n\n${r.details.hint}`), `the hint ends the text:\n${r.text}`);
+}
+
 /** @type {{ last: string, role: string }[]} */
 let requests = [];
 let callSeq = 0;
@@ -263,7 +269,7 @@ test("watch match wakes the agent; kill by the agent is reported once", async ()
 		assert.equal(start.isError, false, start.text);
 		assert.match(start.text, /^started p1 "srv" running/);
 		assert.match(start.text, /watching: "READY"/);
-		assert.match(start.text, /No need to wait for it: its exit starts a turn of yours by itself\. Tell the user what is running/);
+		assertHint(start, /^No need to wait for it: its exit starts a turn of yours by itself\. Tell the user what is running/);
 		const pid = start.details.processes[0].pid;
 		assert.ok(alive(pid));
 
@@ -337,7 +343,8 @@ test("an interactive wait returns after the wait slice and asks for a progress u
 		await pi.prompt("WAIT_SLEEPER");
 		const r = pi.toolResults().at(-1);
 		assert.equal(r.isError, false, r.text);
-		assert.match(r.text, /^still running after waiting 1s \(one wait lasts at most 1 s here\)\. Give the user a short progress update/);
+		assert.match(r.text, /^still running after waiting 1s \(one wait lasts at most 1 s here\)\n/);
+		assertHint(r, /^Give the user a short progress update \(in their language\) from the output above/);
 		assert.ok(Date.now() - t0 < 5000, "the 30 s wait was cut to the 1 s slice");
 	} finally {
 		await pi.stop();
@@ -454,7 +461,8 @@ test("a process the user stops during the agent's wait is reported as stopped by
 		await pi.send({ type: "prompt", message: "/ps kill sleeper" });
 		await eventually(() => pi.settledCount() > settled, 20000, "the wait turn to settle");
 		const r = pi.toolResults().at(-1);
-		assert.match(r.text, /^process was stopped by the user/);
+		assert.match(r.text, /^process was stopped by the user\n/);
+		assertHint(r, /^Do not restart it unless asked\.$/);
 	} finally {
 		await pi.stop();
 	}
@@ -473,6 +481,7 @@ test("a long bash command moves to the background and its exit is reported", asy
 		assert.equal(r.isError, false, r.text);
 		assert.match(r.text, /begin/);
 		assert.match(r.text, /Still running after 1\.5 s, so it was moved to the background as p1/);
+		assertHint(r, /^It keeps running; you will get a bg-process message when it exits/);
 		assert.ok(Date.now() - t0 < 3000, "the call returned before the command ended");
 		await eventually(() => requests.some((x) => x.last.includes("[bg-process] p1") && x.last.includes("exited 0")), 15000, "exit notice");
 		const notice = requests.find((x) => x.last.includes("[bg-process] p1"));
@@ -724,7 +733,8 @@ test("a message the user sends during process wait ends the wait at once", async
 		await pi.send({ type: "steer", message: "hello there" });
 		await eventually(() => pi.settledCount() > settled, 10000, "the run to settle");
 		const r = pi.toolResults().at(-1);
-		assert.match(r.text, /^stopped waiting: the user sent a message, answer it first\. p1 is still running/);
+		assert.match(r.text, /^stopped waiting: the user sent a message; p1 is still running\n/);
+		assertHint(r, /^Answer the user first; /);
 		assert.ok(Date.now() - t0 < 4000, "the wait ended right away, not after its 30 s timeout");
 		assert.ok(requests.some((x) => x.last === "hello there"), "the user's message reached the model");
 	} finally {
@@ -754,7 +764,9 @@ test("/ps bg moves a running bash command to the background and ends process wai
 		await waitingFor(pi, "waiting for p1");
 		await pi.send({ type: "prompt", message: "/ps bg" });
 		await eventually(() => pi.settledCount() > settled, 10000, "the wait to return");
-		assert.match(pi.toolResults().at(-1).text, /^stopped waiting: the user moved this wait to the background\. Do not wait for or poll p1 again/);
+		const w = pi.toolResults().at(-1);
+		assert.match(w.text, /^stopped waiting: the user moved this wait to the background; p1 is still running\n/);
+		assertHint(w, /^Do not wait for or poll p1 again/);
 	} finally {
 		await pi.stop();
 	}
