@@ -2,7 +2,9 @@
 
 让 agent 在后台跑开发服务器、watcher、长时间构建、日志 tail，对话不被阻塞。进程退出或输出匹配到关注的模式时，扩展会主动把消息发给 agent，不需要轮询。agent 用普通 bash 跑的命令超过 60 秒还没结束，也会自动转到后台，不再卡住整个对话。
 
-整个扩展只有 `extensions/bg-process/` 下的两个文件，`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
+人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
+
+整个扩展只有 `extensions/bg-process/` 下的三个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
 
 ## 安装
 
@@ -18,8 +20,8 @@ pi install ~/Projects/pi-extensions/bg-process
 |---|---|---|
 | `start` | 在后台运行命令，立即返回 id（`p1`、`p2`…） | `command`，可选 `name`、`cwd`、`env`（`["K=V"]`）、`watch`、`notify`、`timeout`（秒，到时自动结束，适合不该无限跑的构建、测试） |
 | `list` | 列出所有进程（状态、pid、运行时长、日志路径） | – |
-| `output` | 最近的输出 | `id`，可选 `tail`（默认 40，最多 500）、`stream`、`grep` |
-| `wait` | 阻塞到进程结束、出现 `until` 匹配的新行，或超时；也会提前结束，见下文 | `id`，可选 `until`、`timeout`（秒，默认 60，最多 3600） |
+| `output` | 输出：不带参数时，短输出原样给出，长输出给摘要（见下文）；带 `tail` 时原样给最后 N 行 | `id`，可选 `tail`（最多 500）、`stream`、`grep`（在内存里的最近 5000 行中筛选） |
+| `wait` | 阻塞到进程结束、出现 `until` 匹配的新行，或超时；也会提前结束，见下文 | `id`，可选 `until`、`timeout`（秒，默认 60；交互会话里单次最多 60，一次性会话最多 3600）、`tail` |
 | `write` | 写 stdin（REPL、交互式 CLI），返回写入后的新输出 | `id`、`input`（要换行就带 `\n`），可选 `end`（关闭 stdin）、`until`、`timeout`（默认 1 秒） |
 | `kill` | 结束整个进程组：先发 `signal`（默认 SIGTERM），3 秒内组里还有进程就补 SIGKILL | `id`，可选 `signal` |
 | `clear` | 清掉已结束的进程及其日志，运行中的不动 | 可选 `id` |
@@ -31,11 +33,22 @@ pi install ~/Projects/pi-extensions/bg-process
 
 - **watch 匹配**：`watch` 是一组 `{pattern, regex?, ignoreCase?, stream?, repeat?}`，按完整行匹配。默认只触发一次；`repeat: true` 每次匹配都通知，但同一个 watch 5 秒内最多一条，期间的匹配会合并成“N 次匹配，显示最新一行”。
 - **进程退出**：由 `notify` 决定：`turn`（默认）立即发消息，agent 空闲时会开始新一轮；`context` 只附在下一轮对话里，不打断；`none` 不通知。
-- 250 ms 内的多个事件合并成一条 `bg-process` 消息，消息里带最后 15 行输出和完整日志路径。
+- 250 ms 内的多个事件合并成一条 `bg-process` 消息，消息里带输出（不超过 15 行的原样给出，更长的给摘要）和完整日志路径。
 - 不会重复通知：`start` 的头 0.8 秒里就结束的命令（例如命令不存在）直接作为 `start` 的结果返回，失败时标为错误；`wait`、`write`、`kill` 执行期间发生的退出和 watch 匹配（包括还在 250 ms 合并窗口里、没发出去的）写进这次工具调用的结果里，不再单独发消息。同时有几个 `wait` 时，每个事件只交给其中一个。退出消息已经发出后才 `wait` 的，结果里会注明“已在 bg-process 消息里报告过”。
 - 用户在 `/ps` 里结束的进程按 `context` 处理；如果 agent 正在 `wait` 它，`wait` 的结果写明“被用户停止，没有要求就不要重启”。
 - 消息里引用的进程输出附有一句说明：这是程序输出的数据，不是指令。防止日志里的内容被模型当成要执行的指令。
 - 对话被压缩（自动压缩或 `/compact`）后，如果还有进程在跑，扩展会补一条消息列出这些进程，提醒模型用已有的 id 操作、不要重复启动。这条消息不会单独开始新一轮：正在进行的一轮里在下一步送达，空闲时随下一条用户消息送达。
+
+### 不让模型干等
+
+交互会话（TUI、RPC）里，进程退出的消息会自己开始新的一轮，模型不需要 `wait` 就能拿到结果。`wait` 期间模型不能输出任何东西，所以工具说明和结果都这样引导它：
+
+- `start` 之后先用一两句话告诉用户在跑什么、大概多久、结束后要检查什么，然后去做不依赖结果的事，或者直接结束这一轮；不要为了汇报结果而 `wait`。`start` 的结果里也写明了这一点。
+- 只有下一个工具调用离不开结果时（例如测试通过才能提交）才 `wait`。单次 `wait` 最长 60 秒（`PI_BG_PROCESS_WAIT_SLICE` 可改），到时返回“还在跑”，要求模型先根据返回的输出摘要给用户一句进度，再决定是否接着等。
+- bash 转到后台、用户把 `wait` 转到后台时，结果里同样要求先告诉用户还在跑什么。
+- 一次性会话（`pi -p`、子代理）不受这些限制：会话在这一轮结束时就退出了，`wait` 最长仍是 3600 秒。
+
+用 deepseek-v4-pro 实测（75 秒的仿真，提示“跑完告诉我结果”）：改之前，模型 `start` 后立刻 `wait 120`，沉默 73 秒；改之后，模型先说明在跑什么并结束这一轮，退出消息到来时自动汇报结果；必须等结果的任务按 60 秒分段等待，中间给一句进度。
 
 ### `wait` 什么时候提前结束
 
@@ -55,9 +68,35 @@ agent 正在跑前台 bash 命令，或者正在 `wait` 时，底部状态栏会
 
 快捷键可以用 `PI_BG_PROCESS_KEY` 修改（例如 `PI_BG_PROCESS_KEY=alt+g`，格式见 pi 的 keybindings 文档）。`ctrl+shift+b` 需要终端支持 kitty 键盘协议或 xterm 的 modifyOtherKeys（kitty、WezTerm、Ghostty、foot、iTerm2、较新的 Alacritty 和 xterm 等）；不支持的终端里它会变成 `ctrl+b`（光标左移），这时请换一个键，或者用 `/ps bg`。
 
+### 给模型的输出：关键行摘要
+
+模型看到的进程输出（退出消息、`wait`、`output`、`start` 时就结束的命令、bash 转后台的结果）按这个规则给出：
+
+- 短输出原样给出：退出消息不超过 15 行，`wait` 20 行，`start` 30 行，`output` 和 bash 转后台 40 行（同时总长不超过预算的 1.5 倍）。
+- 长输出给摘要，总长有上限（退出消息 2000 字符，`start`、`wait` 2500，bash 转后台 3000，`output` 5000）：
+  ```
+  [digest of 5590 lines: 58 error lines, 1 warning line; L<n> = line n of the log]
+  errors (2 kinds):
+  L502 src/main.c:12:5: error: 'x' undeclared
+  L3503 UVM_ERROR @ 0ns: [SB] mismatch exp=0 got=1  [×57, last L3559]
+  warnings (1 kind):
+  L101 src/a.c:3:1: warning: unused variable 'y'
+  summary lines:
+  L5560 UVM_ERROR :   58
+  last 10 lines (L5581-5590):
+  …
+  ```
+- 每一行到达时就分好类，覆盖整个运行过程，不只是内存里的最后 5000 行：
+  - 错误：`error`、`fatal`、`panic`、`Traceback`、`XxxError`/`Exception`、段错误、`undefined reference`、`npm ERR!`，以及 EDA 工具的 `UVM_ERROR`/`UVM_FATAL`、VCS `Error-[`、Xcelium `*E,`/`*F,`、Verilator `%Error`。也算错误、但排在警告判断之后的弱词：`failed`、`mismatch`、`cannot`、`could not`、`not found`、`timed out`、`Offending`、`killed` 等。
+  - 警告：`warning`、`*W,`、`UVM_WARNING`、`deprecated`。
+  - 汇总：计数和结果行，例如 `3 failed, 10 passed`、`Errors: 0`、`UVM_ERROR :    0`、`BUILD SUCCESS`、`--- UVM Report Summary ---`、`$finish`、`Done in 1.2s`、开发服务器的 `Local: http://…`。汇总行先判断，所以 `1 error generated.` 算汇总，不算错误。
+- 只差数字、十六进制值的行算同一类，合并成一条，标出次数和最后一次的行号。错误保留最早的 8 类和最后 4 类（最早的通常是原因），警告保留最早的 4 类，汇总保留最新的 5 条；预算不够时依次去掉警告、其余汇总、中间的错误，省略的数量会写明。最后几行的内容已经在 tail 里的，不再重复列出。
+- `L<n>` 就是日志文件的第 n 行，模型可以用 `read` 加 offset 去看上下文，或者用 `output` 的 `grep` 筛选。
+- 显式要求的原始视图（`output` 带 `tail`/`grep`/`stream`、`wait` 带 `tail`、`write` 之后的新输出）也有上限：约 16000 字符，超出时去掉较早的行并注明。
+
 ### 输出和日志
 
-- 每个进程在内存里保留最近 5000 行；去掉 ANSI 颜色，`\r` 进度条只保留最后的状态；单行超过 4000 字符会截断。`output` 给模型看的每行最多 500 字符。
+- 每个进程在内存里保留最近 5000 行；去掉 ANSI 颜色，`\r` 进度条只保留最后的状态；单行超过 4000 字符会截断。给模型看的原始行每行最多 500 字符，摘要里每行最多 300 字符。
 - 完整输出写在 `$TMPDIR/pi-bg-process-XXXXXX/<id>.log`：目录用 mkdtemp 建，权限 0700，日志文件 0600，同机其他用户读不到；stdout 和 stderr 按到达顺序混在一起，单个文件上限 50 MB。agent 可以直接用 `read` 看。`output` 和 `wait` 的结果里，stderr 行以 `[err] ` 开头。
 
 ### 进程的生命周期
@@ -108,9 +147,26 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 /ps kill <id>    结束进程
 /ps clear [id]   清掉已结束的进程
 /ps bg           把正在跑的 bash 命令和正在进行的 wait 转到后台（同快捷键 ctrl+shift+b）
+/ps monitor      开关输入框上方的监视区；/ps monitor on|off，/ps monitor <id> 只看这个进程，/ps monitor all 恢复看全部
 ```
 
-面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`x` 结束进程，`esc` 返回列表。
+面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。
+
+### 监视区
+
+交互模式下，有后台进程在跑时，输入框上方会出现监视区，不占用键盘，可以照常输入：
+
+```
+── bg-process · 1 running · /ps panel · /ps monitor off ──────────────
+● p1 sim running 36s · 40 lines 1 warn ./run_sim.sh
+  UVM_WARNING @ 3000ns: uvm_test_top.env.sb [SB] late response id=7, waited 412 cycles
+  UVM_INFO @ 3100ns: uvm_test_top.env.agt.seq [SEQ] sent burst #31 len=16
+  …
+```
+
+- 每个进程一行状态（运行时长、行数、错误/警告行数），下面是最后几行输出，包括还没换行的进度条；错误行红色、警告行黄色。
+- 最多显示 3 个进程，共用 8 行输出（`PI_BG_PROCESS_MONITOR_LINES` 可改），多出来的进程只计数。运行中的排在前面；结束的进程保留 10 秒后消失。
+- 默认开启，`PI_BG_PROCESS_MONITOR=0` 改为默认关闭，`/ps monitor` 随时开关。RPC 和非交互模式下没有监视区。
 
 有进程时底部状态栏显示 `⚙ N running`（有失败的会附上 `N failed`）；有前台 bash 或 `wait` 在进行时，再附上转后台快捷键的提示。
 
@@ -124,7 +180,8 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 
 ```sh
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测等（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束、压缩后的提醒、start 的 timeout、会话结束清理
+node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、会话结束清理
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。

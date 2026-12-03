@@ -5,13 +5,18 @@
  *   tool `bash`      pi's bash, but a command still running after PI_BG_PROCESS_AUTO_BG
  *                    seconds (default 60) moves to the background instead of blocking
  *   /ps              interactive panel (list, live output, logs, kill, clear)
- *   /ps list | logs <id> | kill <id> | clear [id]
+ *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]
+ *   monitor          widget above the editor with the live output of running processes
  *
  * A started process runs in its own process group; its output goes to a ring buffer
  * and a log file. When it exits, or one of its watch patterns matches a line, the
  * agent gets a `bg-process` message (and a new turn when idle), so it never has to
  * poll. Processes belong to the session: session shutdown (quit, /new, /resume,
  * /fork, /reload) kills them and removes their logs.
+ *
+ * Long output reaches the model as a digest (digest.ts): error, warning and summary lines,
+ * numbered as in the log file, then the last lines, within a character budget. People see
+ * all of it, live, in the monitor and the /ps panel.
  *
  * Imports only node built-ins and modules pi itself provides (pi-tui, pi-ai, typebox).
  *
@@ -22,6 +27,9 @@
  *                                    waits to the background at once (also /ps bg)
  *   PI_BG_PROCESS_ALLOW_SHELL_BG=1   do not block `cmd &` / nohup / setsid in bash
  *   PI_BG_PROCESS_SHELL=/bin/zsh     shell of the process tool (default /bin/bash, else /bin/sh)
+ *   PI_BG_PROCESS_WAIT_SLICE=60      longest single process wait in interactive/RPC sessions (seconds)
+ *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (/ps monitor turns it on)
+ *   PI_BG_PROCESS_MONITOR_LINES=8    output lines in the monitor, shared by up to 3 processes
  */
 import { existsSync } from "node:fs";
 import { constants as osConstants, homedir } from "node:os";
@@ -41,6 +49,7 @@ import {
 import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
+import { capLines, classifyLine, type DigestOptions, digest, type KeyKind } from "./digest.ts";
 import {
 	compilePattern,
 	describeStatus,
@@ -68,6 +77,19 @@ const DEFAULT_TAIL = 40;
 const MAX_TAIL = 500;
 /** Characters of one output line shown to the model. */
 const LINE_SHOWN = 500;
+/** Most characters of a raw view (explicit tail, grep, write) given to the model. */
+const RAW_CHARS = 16_000;
+/**
+ * How much output reaches the model, per place: up to `whole` lines as they are, longer
+ * output as a digest (key lines and the last `tail` lines) of at most `budget` characters.
+ */
+const VIEW: Record<"notice" | "start" | "wait" | "moved" | "output", DigestOptions> = {
+	notice: { budget: 2000, tail: 8, whole: 15 },
+	start: { budget: 2500, tail: 10, whole: 30 },
+	wait: { budget: 2500, tail: 10, whole: 20 },
+	moved: { budget: 3000, tail: 15, whole: 40 },
+	output: { budget: 5000, tail: 20, whole: 40 },
+};
 
 /** Longest delay setTimeout supports, and so the longest bash timeout pi accepts. */
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -90,6 +112,30 @@ function normalizeShellPath(path: string | undefined): string | undefined {
 }
 const AUTO_BG_S = parseAutoBackground(process.env.PI_BG_PROCESS_AUTO_BG);
 const BG_KEY = process.env.PI_BG_PROCESS_KEY?.trim() || "ctrl+shift+b";
+
+/** A whole number from the environment, within [min, max]; fallback when unset or not a number. */
+export function parseCount(value: string | undefined, fallback: number, min: number, max: number): number {
+	const n = Number.parseInt(value ?? "", 10);
+	return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+/**
+ * Longest single wait where the user is watching (interactive or RPC): a wait silences the
+ * model, so it comes back at least this often to tell the user how things are going.
+ */
+const WAIT_SLICE_S = parseCount(process.env.PI_BG_PROCESS_WAIT_SLICE, 60, 1, MAX_WAIT_S);
+
+const MONITOR_KEY = "bg-process-monitor";
+/** Whether the monitor starts on; it only shows while there is a process to show. */
+const MONITOR_DEFAULT = !/^(0|off|false|no)$/i.test(process.env.PI_BG_PROCESS_MONITOR?.trim() ?? "");
+/** Output lines in the monitor, shared by the processes shown. */
+const MONITOR_LINES = parseCount(process.env.PI_BG_PROCESS_MONITOR_LINES, 8, 1, 40);
+/** Processes shown in the monitor; the rest are counted. */
+const MONITOR_PROCS = 3;
+/** A finished process stays in the monitor this long. */
+const MONITOR_KEEP_MS = 10_000;
+/** Shortest gap between two renders caused by new output. */
+const MONITOR_FRAME_MS = 150;
 
 /** Why a process wait was ended early. */
 type WaitStop = "user-message" | "user-background" | "other-event";
@@ -165,8 +211,18 @@ const parameters = Type.Object({
 	),
 	id: Type.Optional(Type.String({ description: "Process id (p1, p2, …) or name" })),
 	stream: Type.Optional(streamEnum()),
-	tail: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_TAIL, description: "output/wait: lines to show" })),
-	grep: Type.Optional(Type.String({ description: "output: only lines containing this (regex if regex is true)" })),
+	tail: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: MAX_TAIL,
+			description: "output/wait: the raw last N lines instead of the digest (cut to about 16k characters)",
+		}),
+	),
+	grep: Type.Optional(
+		Type.String({
+			description: "output: only lines containing this (regex if regex is true), from the last 5000 lines in memory",
+		}),
+	),
 	until: Type.Optional(
 		Type.String({ description: "wait/write: also stop waiting when a new line contains this (regex if regex)" }),
 	),
@@ -177,7 +233,7 @@ const parameters = Type.Object({
 			minimum: 0,
 			description:
 				`start: stop the process (SIGTERM) after this many seconds, for builds and tests that must not run forever (default: no limit); ` +
-				`wait: seconds (default ${DEFAULT_WAIT_S}, max ${MAX_WAIT_S}); write: seconds to collect output after writing (default 1)`,
+				`wait: seconds (default ${DEFAULT_WAIT_S}; at most ${WAIT_SLICE_S} in interactive sessions, ${MAX_WAIT_S} in one-shot ones); write: seconds to collect output after writing (default 1)`,
 		}),
 	),
 	input: Type.Optional(Type.String({ description: "write: text for stdin; include \\n to send a line" })),
@@ -233,20 +289,34 @@ function header(s: Snapshot): string {
 	return `${s.id} ${quote(s.name)} ${describeStatus(s)}${note} (${pid}${formatDuration(s.runtimeMs)}${deadline}) — ${oneLine(s.command, 120)}`;
 }
 
-function formatLines(lines: Line[], stream: StreamFilter = "both"): string {
-	return lines
-		.map((l) => {
-			const text = l.text.length > LINE_SHOWN ? `${l.text.slice(0, LINE_SHOWN)} …` : l.text;
-			return stream === "both" && l.stream === "stderr" ? `[err] ${text}` : text;
-		})
-		.join("\n");
-}
-
+/** The raw last lines, at most RAW_CHARS characters. */
 function tailBlock(proc: Proc, count: number, label = "last output"): string {
 	const lines = proc.tail(count);
 	if (!lines.length) return `(no output; ${proc.lineCount} lines so far)`;
-	const more = proc.lineCount > lines.length ? ` (${lines.length} of ${proc.lineCount} lines)` : "";
-	return `${label}${more}:\n${formatLines(lines)}`;
+	const { text, cut } = capLines(lines, RAW_CHARS, LINE_SHOWN);
+	const shown = lines.length - cut;
+	const more = proc.lineCount > shown ? ` (${shown} of ${proc.lineCount} lines)` : "";
+	return `${label}${more}:\n${text}`;
+}
+
+/** Output for the model: as it is when short, else a digest of key lines and the end (see VIEW). */
+function outputOf(proc: Proc, view: DigestOptions): { text: string; whole: boolean } {
+	const recent = proc.recent(Math.max(view.tail, view.whole + 1));
+	if (!recent.length) return { text: "(no output)", whole: true };
+	const d = digest({ total: proc.lineCount, recent, keys: proc.keys }, view);
+	return d.whole ? { text: `output:\n${d.text}`, whole: true } : d;
+}
+
+const KIND_COLOR: Record<KeyKind, "error" | "warning" | "accent"> = { error: "error", warning: "warning", summary: "accent" };
+
+/** "3 err 12 warn" in the theme's colors, or "". */
+function keyCounts(t: Theme, lines: Record<KeyKind, number>): string {
+	return [
+		lines.error ? t.fg("error", `${lines.error} err`) : "",
+		lines.warning ? t.fg("warning", `${lines.warning} warn`) : "",
+	]
+		.filter(Boolean)
+		.join(" ");
 }
 
 function describeEvent(e: ProcEvent): string {
@@ -255,7 +325,7 @@ function describeEvent(e: ProcEvent): string {
 		const how =
 			(s.status === "killed" && e.proc.killedBy === "user" ? "was stopped by the user" : describeStatus(s)) +
 			(s.note ? ` (${s.note})` : "");
-		return `[bg-process] ${s.id} ${quote(s.name)} ${how} after ${formatDuration(s.runtimeMs)} — ${oneLine(s.command, 120)}\n${tailBlock(e.proc, 15)}\nfull log: ${s.logPath}`;
+		return `[bg-process] ${s.id} ${quote(s.name)} ${how} after ${formatDuration(s.runtimeMs)} — ${oneLine(s.command, 120)}\n${outputOf(e.proc, VIEW.notice).text}\nfull log: ${s.logPath}`;
 	}
 	const more = e.count > 1 ? ` (${e.count} matches since the last notice; latest shown)` : "";
 	const left = e.watch.repeat ? "" : " This watch is now spent; add it again with action watch if needed.";
@@ -281,6 +351,44 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	const foreground = new Set<BashRun>();
 	/** process wait calls in progress; calling one ends that wait early. */
 	const waits = new Set<(why: WaitStop) => void>();
+	/** ctx.mode of the UI in `ui`: the monitor is a TUI widget. */
+	let uiMode: ExtensionContext["mode"] | undefined;
+	let monitorOn = MONITOR_DEFAULT;
+	/** Show only this process (/ps monitor <id>). */
+	let monitorPin: Proc | undefined;
+	/** The monitor widget while it is mounted. */
+	let monitor: MonitorWidget | undefined;
+
+	function bindUi(ctx: ExtensionContext) {
+		if (!ctx.hasUI) return;
+		ui = ctx.ui;
+		uiMode = ctx.mode;
+	}
+
+	/** Processes the monitor shows: the pinned one, or those alive or just finished. */
+	function monitored(): Proc[] {
+		const all = manager?.list() ?? [];
+		if (monitorPin) return all.includes(monitorPin) ? [monitorPin] : [];
+		const now = Date.now();
+		return all.filter((p) => p.alive || (p.endedAt !== undefined && now - p.endedAt < MONITOR_KEEP_MS));
+	}
+
+	/** Mount the monitor widget when there is something to show, remove it when not. */
+	function syncMonitor() {
+		const want = !!ui && uiMode === "tui" && monitorOn && monitored().length > 0;
+		if (want && !monitor) {
+			ui?.setWidget(MONITOR_KEY, (tui, theme) => {
+				const widget: MonitorWidget = new MonitorWidget(tui, theme, monitored, syncMonitor, () => {
+					if (monitor === widget) monitor = undefined;
+				});
+				monitor = widget;
+				return widget;
+			});
+		} else if (!want && monitor) {
+			monitor = undefined;
+			ui?.setWidget(MONITOR_KEY, undefined);
+		}
+	}
 
 	function interruptWaits(why: WaitStop): number {
 		const n = waits.size;
@@ -301,7 +409,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	function getManager(): ProcessManager {
 		if (!manager) {
-			manager = new ProcessManager({ onEvent, onChange: updateStatus });
+			manager = new ProcessManager({ onEvent, onChange: updateStatus, onOutput: () => monitor?.poke() });
 		}
 		return manager;
 	}
@@ -317,6 +425,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	}
 
 	function updateStatus() {
+		syncMonitor();
 		if (!ui) return;
 		const all = manager?.list() ?? [];
 		const running = all.filter((p) => p.alive).length;
@@ -412,6 +521,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, ctx) => {
 		ui = ctx.hasUI ? ctx.ui : undefined;
+		uiMode = ctx.mode;
 		updateStatus();
 	});
 
@@ -449,6 +559,9 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		flushTimer = undefined;
 		queue = [];
 		ui?.setStatus(NAME, undefined);
+		if (monitor) ui?.setWidget(MONITOR_KEY, undefined);
+		monitor = undefined;
+		monitorPin = undefined;
 		ui = undefined;
 		const m = manager;
 		manager = undefined;
@@ -480,21 +593,27 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		label: "Process",
 		description:
 			"Run and manage background processes (dev servers, watchers, long builds, log tails) without blocking. " +
-			"start returns at once with an id; exits and watch-pattern matches come back to you as bg-process messages, " +
-			"so do not poll. Output is kept as recent lines plus a full log file per process. " +
-			`output shows at most ${MAX_TAIL} lines (lines over ${LINE_SHOWN} chars cut); read the log path for more. ` +
+			"start returns at once with an id; exits and watch-pattern matches come back to you as bg-process messages " +
+			"that start a turn of yours by themselves, so do not poll, and do not wait just to report a result. " +
+			`wait blocks you (you cannot write to the user meanwhile); in interactive sessions one wait lasts at most ${WAIT_SLICE_S} s. ` +
+			"Output is kept as recent lines plus a full log file per process. " +
+			"Long output reaches you as a digest: error, warning and summary lines numbered as in the log file (L<n>), " +
+			"then the last lines. For more, use output with grep, or tail for the raw last lines " +
+			`(at most ${MAX_TAIL}, about ${RAW_CHARS / 1000}k characters), or read the log file at a line number (offset). ` +
 			"Processes run in their own process group (kill stops the whole tree) and die when the session ends.",
 		promptSnippet: "Run background processes (servers, watchers, long builds): start, output, wait, write, kill",
 		promptGuidelines: [
 			"Use process (action start) for dev servers, watchers, long builds and anything that keeps running; never background commands in bash with &, nohup or setsid.",
-			"After process start, do not poll process output: exits and watch matches arrive as bg-process messages by themselves. Give process start watch patterns for readiness and error lines; use process wait only when the next step needs the result now.",
-			"process output shows recent lines only; read the log file path it reports for full output. Stop processes you no longer need with process kill.",
+			"After process start, tell the user in a sentence or two what is running, about how long it takes and what you will check when it ends; then carry on with work that does not need its result, or end your turn. Its exit and watch matches arrive as bg-process messages and start a turn by themselves, so do not poll, and do not wait just to report the result.",
+			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
+			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
+			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
 		parameters,
 
 		async execute(_toolCallId, raw, signal, onUpdate, ctx) {
 			const params = raw as Params;
-			if (ctx.hasUI) ui = ctx.ui;
+			bindUi(ctx);
 			const m = getManager();
 			const result = (text: string, procs: Proc[], extra: Partial<Details> & { isError?: boolean } = {}) => {
 				const { isError, ...rest } = extra;
@@ -546,7 +665,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const s = proc.snapshot();
 					const matches = heldText(r.events);
 					if (proc.exited) {
-						const text = `${header(s)}\n${tailBlock(proc, 30)}\nlog: ${s.logPath}${matches ? `\n${matches}` : ""}`;
+						const text = `${header(s)}\n${outputOf(proc, VIEW.start).text}\nlog: ${s.logPath}${matches ? `\n${matches}` : ""}`;
 						return result(text, [proc], { isError: s.status !== "exited" });
 					}
 					const watching = s.watches.length
@@ -557,6 +676,9 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					if (!keepsRunning(ctx))
 						text +=
 							"\nThis is a one-shot session: it ends, and stops every background process, when your turn ends; no message will arrive after that. Use wait before you finish.";
+					else if (s.notify === "turn")
+						text +=
+							"\nNo need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn.";
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
 					return result(text, [proc]);
@@ -570,13 +692,19 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				case "output": {
 					const proc = find(params.id);
 					const stream = params.stream ?? "both";
+					const s = proc.snapshot();
+					// No tail, grep or stream asked for: the digest.
+					if (params.tail === undefined && !params.grep && stream === "both") {
+						return result(`${header(s)}\n${outputOf(proc, VIEW.output).text}\n--- full log: ${s.logPath}`, [proc]);
+					}
 					const count = Math.min(params.tail ?? DEFAULT_TAIL, MAX_TAIL);
 					const lines = proc.tail(count, stream, matcher(params.grep));
-					const s = proc.snapshot();
 					const what = params.grep ? ` matching ${quote(params.grep)}` : "";
-					const body = lines.length ? formatLines(lines, stream) : `(no ${stream === "both" ? "" : `${stream} `}lines${what})`;
+					const { text, cut } = capLines(lines, RAW_CHARS, LINE_SHOWN, stream === "both");
+					const body = lines.length ? text : `(no ${stream === "both" ? "" : `${stream} `}lines${what})`;
+					const cutNote = cut ? `, ${cut} older cut to stay under ${RAW_CHARS} characters` : "";
 					return result(
-						`${header(s)}\n--- last ${lines.length} of ${s.lines} lines${what} (${stream}) ---\n${body}\n--- full log: ${s.logPath}`,
+						`${header(s)}\n--- last ${lines.length - cut} of ${s.lines} lines${what} (${stream}${cutNote}) ---\n${body}\n--- full log: ${s.logPath}`,
 						[proc],
 					);
 				}
@@ -584,7 +712,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				case "wait": {
 					const proc = find(params.id);
 					const pending = takeQueued(proc);
-					const timeoutS = Math.min(params.timeout ?? DEFAULT_WAIT_S, MAX_WAIT_S);
+					const sliced = keepsRunning(ctx);
+					const timeoutS = Math.min(params.timeout ?? DEFAULT_WAIT_S, sliced ? WAIT_SLICE_S : MAX_WAIT_S);
 					const until = matcher(params.until);
 					// Ends early when the user sends a message, asks for the background, or another
 					// process has news (see interruptWaits).
@@ -630,7 +759,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 							: `check on it later with output or wait`;
 					const stopped: Record<WaitStop, string> = {
 						"user-message": `stopped waiting: the user sent a message, answer it first. ${proc.id} is still ${s.status}; ${later}.`,
-						"user-background": `stopped waiting: the user moved this wait to the background. Do not wait for or poll ${proc.id} again; carry on with other work, or end your turn if there is none. ${proc.id} is still ${s.status}; ${later}.`,
+						"user-background": `stopped waiting: the user moved this wait to the background. Do not wait for or poll ${proc.id} again; tell the user briefly what is still running, then carry on with other work, or end your turn if there is none. ${proc.id} is still ${s.status}; ${later}.`,
 						"other-event": `stopped waiting: another background process needs attention (see the bg-process message that follows). ${proc.id} is still ${s.status}; wait again if you still need it.`,
 					};
 					const ended =
@@ -645,12 +774,17 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 							: r.reason === "match"
 								? `matched ${quote(params.until ?? "")}: ${oneLine(r.line?.text ?? "", LINE_SHOWN)}`
 								: r.reason === "timeout"
-									? `timed out after ${timeoutS}s, still ${s.status}`
+									? sliced
+										? `still ${s.status} after waiting ${timeoutS}s${(params.timeout ?? 0) > timeoutS ? ` (one wait lasts at most ${WAIT_SLICE_S} s here)` : ""}. ` +
+											`Give the user a short progress update (in their language) from the output below before you wait again, or end your turn; ${later}.`
+										: `timed out after ${timeoutS}s, still ${s.status}`
 									: stoppedBy && !signal?.aborted
 										? stopped[stoppedBy]
 										: "wait cancelled";
 					const matches = heldText([...pending, ...r.events]);
-					const text = `${why}\n${header(s)}${matches ? `\n${matches}` : ""}\n${tailBlock(proc, Math.min(params.tail ?? 20, MAX_TAIL))}\nlog: ${s.logPath}`;
+					const shown =
+						params.tail !== undefined ? tailBlock(proc, Math.min(params.tail, MAX_TAIL)) : outputOf(proc, VIEW.wait).text;
+					const text = `${why}\n${header(s)}${matches ? `\n${matches}` : ""}\n${shown}\nlog: ${s.logPath}`;
 					return result(text, [proc], {
 						reason: stoppedBy && r.reason === "aborted" ? stoppedBy : r.reason,
 						isError: r.reason === "exit" && s.status === "failed",
@@ -675,7 +809,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const bytes = Buffer.byteLength(params.input ?? "");
 					const s = proc.snapshot();
 					let text = `wrote ${bytes} bytes to ${proc.id} stdin${params.end ? " and closed it" : ""}; ${describeStatus(s)}`;
-					text += shown.length ? `\noutput since:\n${formatLines(shown)}` : "\n(no output since)";
+					if (shown.length) {
+						const { text: since, cut } = capLines(shown, RAW_CHARS, LINE_SHOWN);
+						text += `\noutput since${cut ? ` (${cut} earlier lines cut; read the log for them)` : ""}:\n${since}`;
+					} else text += "\n(no output since)";
 					const matches = heldText([...pending, ...r.events]);
 					if (matches) text += `\n${matches}`;
 					return result(text, [proc]);
@@ -776,7 +913,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns.`,
 			],
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				if (ctx.hasUI) ui = ctx.ui;
+				bindUi(ctx);
 				const settings = pi.getSettings() as { shellPath?: string; shellCommandPrefix?: string };
 				const shellPath = normalizeShellPath(settings.shellPath);
 				// Only where a later bg-process message can reach the model: a session that outlives the
@@ -828,26 +965,26 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	function movedResult(proc: Proc, timeout: number | undefined, by: "auto" | "user") {
 		const s = proc.snapshot();
-		const lines = proc.tail(40);
-		const shown = lines.length ? formatLines(lines) : "(no output yet)";
-		const more = s.lines > lines.length ? `[last ${lines.length} of ${s.lines} lines]\n` : "";
+		const out = outputOf(proc, VIEW.moved);
+		const shown = out.text;
 		const deadline =
 			timeout !== undefined ? `, or when its ${timeout} s timeout is reached (it is then killed)` : "";
 		const why =
 			by === "user"
 				? `The user moved it to the background after ${formatDuration(s.runtimeMs)} as ${s.id} (pid ${s.pid}). ` +
-					`Do not wait for it or poll it: carry on with other work, or end your turn if there is none.`
+					`Do not wait for it or poll it: tell the user briefly what is still running, then carry on with other work, or end your turn if there is none.`
 				: `Still running after ${AUTO_BG_S} s, so it was moved to the background as ${s.id} (pid ${s.pid}) instead of blocking.`;
 		const text =
-			`${more}${shown}\n\n[bg-process] ${why} It keeps running; you will get a bg-process message ` +
-			`when it exits${deadline}. Use the process tool with id ${s.id} to see output, wait, kill it, or watch for ` +
-			`lines. Full log: ${s.logPath}`;
+			`${shown}\n\n[bg-process] ${why} It keeps running; you will get a bg-process message ` +
+			`when it exits${deadline}, and it starts a turn of yours by itself: no need to wait just to report the result. ` +
+			`Tell the user what is running, then do other work or end your turn. Use the process tool with id ${s.id} to ` +
+			`see output, wait, kill it, or watch for lines. Full log: ${s.logPath}`;
 		return {
 			content: [{ type: "text" as const, text }],
 			details: undefined,
 			structuredContent: {
 				output: shown,
-				truncated: s.lines > lines.length,
+				truncated: !out.whole,
 				full_output_path: s.logPath,
 				exit_code: -1,
 				wall_time_seconds: Math.round(s.runtimeMs / 100) / 10,
@@ -950,23 +1087,32 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	// ------------------------------------------------------------ /ps
 
 	pi.registerCommand("ps", {
-		description: "Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg",
+		description: "Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]",
 		getArgumentCompletions: (prefix: string) => {
 			const words = prefix.split(/\s+/);
 			if (words.length <= 1) {
-				return ["list", "logs", "kill", "clear", "bg"]
+				return ["list", "logs", "kill", "clear", "bg", "monitor"]
 					.filter((w) => w.startsWith(words[0] ?? ""))
 					.map((w) => ({ value: w, label: w }));
 			}
 			const sub = words[0];
 			const procs = (manager?.list() ?? []).filter((p) => (sub === "kill" ? p.alive : sub === "clear" ? !p.alive : true));
 			const last = words.at(-1) ?? "";
+			const options =
+				sub === "monitor"
+					? ["on", "off", "all"].filter((w) => w.startsWith(last)).map((w) => ({ value: `monitor ${w}`, label: w }))
+					: [];
 			return procs
 				.filter((p) => p.id.startsWith(last) || p.name.startsWith(last))
-				.map((p) => ({ value: `${sub} ${p.id}`, label: p.id, description: `${p.name} — ${p.status}` }));
+				.map((p): { value: string; label: string; description?: string } => ({
+					value: `${sub} ${p.id}`,
+					label: p.id,
+					description: `${p.name} — ${p.status}`,
+				}))
+				.concat(options);
 		},
 		handler: async (args, ctx) => {
-			if (ctx.hasUI) ui = ctx.ui;
+			bindUi(ctx);
 			const [sub = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 			const ref = rest.join(" ");
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(text, level);
@@ -1005,6 +1151,35 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				case "bg":
 					say(moveToBackground());
 					return;
+				case "monitor": {
+					const arg = ref.toLowerCase();
+					if (arg === "off") monitorOn = false;
+					else if (arg === "on" || arg === "all") {
+						monitorOn = true;
+						monitorPin = undefined;
+					} else if (arg) {
+						const proc = lookup();
+						if (!proc) return;
+						monitorOn = true;
+						monitorPin = proc;
+					} else {
+						monitorOn = !monitorOn;
+						monitorPin = undefined;
+					}
+					if (ctx.mode !== "tui") {
+						say("the monitor is shown in the interactive TUI only; use /ps list or /ps logs <id>", "warning");
+						return;
+					}
+					syncMonitor();
+					say(
+						!monitorOn
+							? "monitor off (/ps monitor turns it on)"
+							: monitorPin
+								? `monitor: following ${monitorPin.id} ${quote(monitorPin.name)} (/ps monitor all for every process)`
+								: `monitor on: shows running background processes above the editor${monitored().length ? "" : " once one runs"}`,
+					);
+					return;
+				}
 				case "clear": {
 					if (ref && !lookup()) return;
 					const gone = manager?.clear(ref || undefined) ?? [];
@@ -1012,7 +1187,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					return;
 				}
 				default:
-					say("usage: /ps [list | logs <id> | kill <id> | clear [id] | bg]", "warning");
+					say("usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>]]", "warning");
 			}
 		},
 	});
@@ -1053,9 +1228,98 @@ const STATUS_ICON: Record<string, [string, "accent" | "success" | "error" | "war
 	killed: ["■", "warning"],
 };
 
+// ---------------------------------------------------------------- monitor widget
+
+/**
+ * Live output of running background processes above the editor: a status line per process
+ * and its last lines (an unfinished progress line included), colored by kind. Up to
+ * MONITOR_PROCS processes share MONITOR_LINES lines; finished ones stay MONITOR_KEEP_MS.
+ * It never takes the keyboard: the /ps panel is the interactive view.
+ */
+class MonitorWidget implements Component {
+	private readonly tui: TUI;
+	private readonly theme: Theme;
+	private readonly procs: () => Proc[];
+	private readonly onDispose: () => void;
+	private readonly ticker: NodeJS.Timeout;
+	private renderTimer?: NodeJS.Timeout;
+	private lastRender = 0;
+
+	constructor(tui: TUI, theme: Theme, procs: () => Proc[], onTick: () => void, onDispose: () => void) {
+		this.tui = tui;
+		this.theme = theme;
+		this.procs = procs;
+		this.onDispose = onDispose;
+		// Once a second: running times, and removing the widget once nothing is left to show.
+		this.ticker = setInterval(() => {
+			onTick();
+			this.tui.requestRender();
+		}, 1000);
+		this.ticker.unref?.();
+	}
+
+	/** New output: render again soon, at most once per MONITOR_FRAME_MS. */
+	poke(): void {
+		if (this.renderTimer) return;
+		const wait = Math.max(0, MONITOR_FRAME_MS - (Date.now() - this.lastRender));
+		this.renderTimer = setTimeout(() => {
+			this.renderTimer = undefined;
+			this.tui.requestRender();
+		}, wait);
+		this.renderTimer.unref?.();
+	}
+
+	invalidate(): void {}
+
+	render(width: number): string[] {
+		this.lastRender = Date.now();
+		const t = this.theme;
+		const all = this.procs();
+		if (!all.length || width < 12) return [];
+		const fit = (s: string) => truncateToWidth(s, width, "…");
+		const live = all.filter((p) => p.alive);
+		const shown = [...live, ...all.filter((p) => !p.alive)].slice(0, MONITOR_PROCS);
+		const per = Math.max(1, Math.floor(MONITOR_LINES / shown.length));
+
+		const title = ` bg-process · ${live.length} running · /ps panel · /ps monitor off `;
+		const rule = t.fg("border", "──") + t.fg("dim", title) + t.fg("border", "─".repeat(Math.max(0, width - 2 - visibleWidth(title))));
+		const out = [truncateToWidth(rule, width, "")];
+		for (const p of shown) {
+			const s = p.snapshot();
+			const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
+			const counts = keyCounts(t, p.keys.lines);
+			out.push(
+				fit(
+					`${t.fg(color, icon)} ${t.fg("toolTitle", s.id)} ${t.bold(oneLine(s.name, 24))} ${t.fg(color, describeStatus(s))} ` +
+						`${t.fg("dim", `${formatDuration(s.runtimeMs)} · ${s.lines} lines`)}${counts ? ` ${counts}` : ""} ` +
+						t.fg("muted", oneLine(s.command, 200)),
+				),
+			);
+			const lines = p.tail(p.alive ? per : Math.min(per, 2));
+			if (!lines.length) out.push(fit(t.fg("dim", "  (no output yet)")));
+			for (const l of lines) {
+				const kind = classifyLine(l.text);
+				const text = `  ${l.text.replace(/\t/g, "    ")}`;
+				out.push(fit(kind && kind !== "summary" ? t.fg(KIND_COLOR[kind], text) : t.fg("dim", text)));
+			}
+		}
+		if (all.length > shown.length) out.push(fit(t.fg("dim", `  +${all.length - shown.length} more · /ps`)));
+		return out;
+	}
+
+	dispose(): void {
+		clearInterval(this.ticker);
+		if (this.renderTimer) clearTimeout(this.renderTimer);
+		this.renderTimer = undefined;
+		this.onDispose();
+	}
+}
+
 class ProcessPanel implements Component {
 	private selected = 0;
 	private mode: "list" | "logs" = "list";
+	/** Logs mode: only error, warning and summary lines. */
+	private keyOnly = false;
 	/** Logs mode: absolute number of the top line shown, or undefined to follow new output. */
 	private top: number | undefined;
 	private ticker: NodeJS.Timeout;
@@ -1102,12 +1366,11 @@ class ProcessPanel implements Component {
 		return Math.max(1, this.height() - 5);
 	}
 
-	/** Lines of a process in logs mode, and the absolute number of the first one. */
+	/** Lines of a process in logs mode, and the scroll position of the first one. */
 	private logLines(proc: Proc): { all: Line[]; base: number } {
-		return {
-			all: [...proc.lines, ...(proc.exited ? [] : proc.partialLines())],
-			base: proc.lineCount - proc.lines.length,
-		};
+		const all = proc.recent();
+		if (this.keyOnly) return { all: all.filter((l) => classifyLine(l.text)), base: 0 };
+		return { all, base: proc.lineCount - proc.lines.length };
 	}
 
 	private scrollLogs(proc: Proc | undefined, delta: number | "top" | "bottom") {
@@ -1161,7 +1424,10 @@ class ProcessPanel implements Component {
 			else if (is("tui.select.pageDown")) this.scrollLogs(proc, page);
 			else if (data === "g") this.scrollLogs(proc, "top");
 			else if (data === "G" || data === "f") this.scrollLogs(proc, "bottom");
-			else if (data === "x" && proc?.alive) this.actions.kill(proc);
+			else if (data === "e") {
+				this.keyOnly = !this.keyOnly;
+				this.top = undefined;
+			} else if (data === "x" && proc?.alive) this.actions.kill(proc);
 			else return;
 		}
 		this.tui.requestRender();
@@ -1217,14 +1483,28 @@ class ProcessPanel implements Component {
 			const { all, base } = this.logLines(proc);
 			const start = this.top === undefined ? Math.max(0, all.length - room) : Math.max(0, this.top - base);
 			const slice = all.slice(start, start + room);
-			const range = slice.length ? `lines ${base + start + 1}-${base + start + slice.length} of ${base + all.length}` : "no output";
+			const range = this.keyOnly
+				? slice.length
+					? `key lines ${start + 1}-${start + slice.length} of ${all.length} in memory`
+					: "no key lines in memory"
+				: slice.length
+					? `lines ${base + start + 1}-${base + start + slice.length} of ${base + all.length}`
+					: "no output";
 			const pos =
 				this.top === undefined ? t.fg("success", ` following · ${range}`) : t.fg("warning", ` paused · ${range}`);
-			out.push(rule("├", `${t.fg("toolTitle", `${s.id} ${oneLine(s.name, 30)}`)} ${t.fg("muted", describeStatus(s))}${pos}`, "┤"));
-			for (const l of slice) out.push(pad(this.styleLine(l)));
+			const counts = keyCounts(t, proc.keys.lines);
+			out.push(
+				rule(
+					"├",
+					`${t.fg("toolTitle", `${s.id} ${oneLine(s.name, 30)}`)} ${t.fg("muted", describeStatus(s))}${counts ? ` ${counts}` : ""}${pos}`,
+					"┤",
+				),
+			);
+			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l) : this.styleLine(l)));
 			for (let i = slice.length; i < room; i++) out.push(pad(""));
 			out.push(rule("├", "", "┤"));
-			out.push(pad(t.fg("dim", ` ↑↓ scroll · pgup/pgdn · g top · G follow · x kill · esc back   log: ${s.logPath}`)));
+			const filter = this.keyOnly ? "e all lines" : "e key lines";
+			out.push(pad(t.fg("dim", ` ↑↓ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
 		}
 		out.push(rule("╰", "", "╯"));
 		return out;
@@ -1233,6 +1513,12 @@ class ProcessPanel implements Component {
 	private styleLine(l: Line): string {
 		const text = ` ${l.text.replace(/\t/g, "    ")}`;
 		return l.stream === "stderr" ? this.theme.fg("warning", text) : this.theme.fg("toolOutput", text);
+	}
+
+	/** A key line with its log line number, colored by kind. */
+	private styleKeyLine(l: Line): string {
+		const num = this.theme.fg("dim", ` ${`L${l.n ?? "…"}`.padStart(7)} `);
+		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], l.text.replace(/\t/g, "    "));
 	}
 
 	dispose(): void {

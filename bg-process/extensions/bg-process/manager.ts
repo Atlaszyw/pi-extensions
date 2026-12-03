@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
+import { KeyIndex } from "./digest.ts";
+
 export type Stream = "stdout" | "stderr";
 export type StreamFilter = Stream | "both";
 export type Status = "running" | "exited" | "failed" | "killed";
@@ -42,6 +44,8 @@ export interface Line {
 	stream: Stream;
 	text: string;
 	at: number;
+	/** Line number in the log file (set by recent(); none for an unfinished line). */
+	n?: number;
 }
 
 export type ProcEvent =
@@ -246,6 +250,8 @@ export class Proc {
 	child?: ChildProcess;
 	lines: Line[] = [];
 	lineCount = 0;
+	/** Error, warning and summary lines of the whole run (see digest.ts). */
+	readonly keys = new KeyIndex();
 	private partial: Record<Stream, string> = { stdout: "", stderr: "" };
 	private decoders: Record<Stream, StringDecoder> = {
 		stdout: new StringDecoder("utf8"),
@@ -261,6 +267,7 @@ export class Proc {
 
 	private readonly emit: (e: ProcEvent) => void;
 	private readonly changed: () => void;
+	private readonly output: () => void;
 
 	constructor(
 		id: string,
@@ -268,9 +275,11 @@ export class Proc {
 		logPath: string,
 		emit: (e: ProcEvent) => void,
 		changed: () => void = () => {},
+		output: () => void = () => {},
 	) {
 		this.emit = emit;
 		this.changed = changed;
+		this.output = output;
 		this.id = id;
 		this.command = opts.displayCommand ?? opts.command;
 		this.script = opts.command;
@@ -349,6 +358,7 @@ export class Proc {
 			text = "";
 		}
 		this.partial[stream] = text;
+		this.output();
 	}
 
 	private flushPartials(): void {
@@ -372,6 +382,7 @@ export class Proc {
 		const line: Line = { stream, text, at: Date.now() };
 		this.lines.push(line);
 		this.lineCount++;
+		this.keys.add(this.lineCount, line);
 		if (this.lines.length > LIMITS.bufferLines * 1.2) this.lines.splice(0, this.lines.length - LIMITS.bufferLines);
 		this.writeLog(text);
 		// Watches first: a match on the line that also ends a wait goes to that waiter.
@@ -584,15 +595,28 @@ export class Proc {
 
 	/** Last `count` lines (after optional stream and pattern filters), oldest first. */
 	tail(count: number, stream: StreamFilter = "both", filter?: RegExp): Line[] {
-		const pool = [...this.lines, ...(this.exitDone ? [] : this.partialLines())];
 		const out: Line[] = [];
-		for (let i = pool.length - 1; i >= 0 && out.length < count; i--) {
-			const line = pool[i];
-			if (!streamMatches(stream, line.stream)) continue;
-			if (filter && !filter.test(line.text)) continue;
-			out.push(line);
-		}
+		const take = (line: Line) => {
+			if (streamMatches(stream, line.stream) && (!filter || filter.test(line.text))) out.push(line);
+		};
+		// From the end, without copying the buffer: the monitor calls this several times a second.
+		const partial = this.exitDone ? [] : this.partialLines();
+		for (let i = partial.length - 1; i >= 0 && out.length < count; i--) take(partial[i]);
+		for (let i = this.lines.length - 1; i >= 0 && out.length < count; i--) take(this.lines[i]);
 		return out.reverse();
+	}
+
+	/**
+	 * The last `count` lines in memory (all of them by default), oldest first, numbered as
+	 * in the log file; while running, an unfinished last line (no number) comes at the end.
+	 */
+	recent(count = Number.POSITIVE_INFINITY): Line[] {
+		const base = this.lineCount - this.lines.length;
+		const from = Math.max(0, this.lines.length - count);
+		const out: Line[] = [];
+		for (let i = from; i < this.lines.length; i++) out.push({ ...this.lines[i], n: base + i + 1 });
+		if (!this.exitDone) out.push(...this.partialLines());
+		return out.length > count ? out.slice(-count) : out;
 	}
 
 	/** Replace, extend or clear the watches of a running process. */
@@ -648,6 +672,8 @@ export interface ManagerOptions {
 	onEvent: (e: ProcEvent) => void;
 	/** Called after any change of the process table (start, exit, clear). */
 	onChange?: () => void;
+	/** New output of a listed (not hidden) process; called for every chunk, so throttle. */
+	onOutput?: (proc: Proc) => void;
 	shell?: { shell: string; args: string[] };
 }
 
@@ -679,6 +705,9 @@ export class ProcessManager {
 			},
 			() => {
 				if (!this.closed) this.opts.onChange?.();
+			},
+			() => {
+				if (!this.closed && !proc.hidden) this.opts.onOutput?.(proc);
 			},
 		);
 		this.procs.set(id, proc);

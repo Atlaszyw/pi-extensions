@@ -56,6 +56,12 @@ const SCRIPT = {
 	WAITP1: ["process", { action: "wait", id: "p1", timeout: 20 }],
 	SHORTJOB: ["process", { action: "start", name: "short", command: "sleep 2; echo short-done" }],
 	LIMITED: ["process", { action: "start", name: "limited", command: "echo limited-start; sleep 30", timeout: 1.5 }],
+	LONGBUILD: [
+		"process",
+		{ action: "start", name: "long", command: "echo begin; echo 'error: early failure' >&2; sleep 0.3; seq 1 3000; sleep 1; exit 1" },
+	],
+	OUTPUT_LONG: ["process", { action: "output", id: "long" }],
+	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
 };
 
 /** @type {{ last: string, role: string }[]} */
@@ -257,6 +263,7 @@ test("watch match wakes the agent; kill by the agent is reported once", async ()
 		assert.equal(start.isError, false, start.text);
 		assert.match(start.text, /^started p1 "srv" running/);
 		assert.match(start.text, /watching: "READY"/);
+		assert.match(start.text, /No need to wait for it: its exit starts a turn of yours by itself\. Tell the user what is running/);
 		const pid = start.details.processes[0].pid;
 		assert.ok(alive(pid));
 
@@ -290,6 +297,48 @@ test("a failing build notifies its exit with the last output", async () => {
 		const notice = requests.find((r) => r.last.includes("failed (exit 2)"));
 		assert.match(notice.last, /\[err\] error: boom/);
 		assert.match(notice.last, /full log: .*p1\.log/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("long output reaches the model as a digest: early error with its log line, then the end", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("LONGBUILD");
+		await eventually(() => requests.some((r) => r.last.includes('"long" failed (exit 1)')), 15000, "exit notice");
+		const notice = requests.find((r) => r.last.includes('"long" failed (exit 1)')).last;
+		assert.match(notice, /\[digest of 3002 lines: 1 error line; L<n> = line n of the log\]/);
+		assert.match(notice, /\nerrors \(1 kind\):\nL2 \[err\] error: early failure\n/);
+		assert.match(notice, /\nlast 8 lines \(L2995-3002\):\n2993\n/);
+		assert.ok(notice.length < 2500, `${notice.length} chars`);
+
+		await pi.prompt("OUTPUT_LONG");
+		const out = pi.toolResults().at(-1).text;
+		assert.match(out, /\[digest of 3002 lines/);
+		assert.match(out, /last 20 lines \(L2983-3002\)/);
+		assert.ok(out.length < 6000, `${out.length} chars`);
+
+		await pi.prompt("OUTPUT_TAIL");
+		const tail = pi.toolResults().at(-1).text;
+		assert.match(tail, /--- last 500 of 3002 lines \(both\) ---\n2501\n/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("an interactive wait returns after the wait slice and asks for a progress update", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_WAIT_SLICE: "1" });
+	try {
+		await pi.prompt("SLEEPER");
+		const t0 = Date.now();
+		await pi.prompt("WAIT_SLEEPER");
+		const r = pi.toolResults().at(-1);
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /^still running after waiting 1s \(one wait lasts at most 1 s here\)\. Give the user a short progress update/);
+		assert.ok(Date.now() - t0 < 5000, "the 30 s wait was cut to the 1 s slice");
 	} finally {
 		await pi.stop();
 	}
