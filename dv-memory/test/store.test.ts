@@ -11,6 +11,7 @@ import {
 	parseMemory,
 	projectKey,
 	projectRoot,
+	renderIndex,
 	serializeMemory,
 	type Memory,
 	type Roots,
@@ -146,4 +147,73 @@ test("memoryRoots", () => {
 		project: "/A/memory/projects/" + projectKey(join(r, "repo")),
 		projectPath: join(r, "repo"),
 	});
+});
+
+/** A memory for index tests. */
+const mem = (name: string, scope: Memory["scope"], category = "tb", description = `d-${name}`): Memory => ({
+	name,
+	description,
+	category,
+	tags: [],
+	source: "",
+	body: "",
+	scope,
+	path: `/p/${name}.md`,
+});
+
+const indexRoots: Roots = { seed: "/S", global: "/G", project: "/P", projectPath: "/repo" };
+const smallSet = [mem("s1", "seed"), mem("s2", "seed"), mem("g1", "global", "debug"), mem("p1", "project", "tool")];
+const bigSet = [
+	...Array.from({ length: 60 }, (_, i) => mem(`seed-${String(i).padStart(2, "0")}`, "seed", "tb", "述".repeat(50))),
+	mem("g1", "global", "debug", "全局的"),
+	mem("p1", "project", "tb", "项目的"),
+];
+
+test("renderIndex level 1 lists every entry", () => {
+	const r = renderIndex(smallSet, "tool", indexRoots, 100000);
+	assert.equal(r.level, 1);
+	assert.match(r.text, /### TB 构造（tb）/);
+	assert.match(r.text, /### tool（tool）/);
+	assert.match(r.text, /^- s1：d-s1$/m);
+	assert.match(r.text, /^- s2：d-s2$/m);
+	assert.match(r.text, /^- g1〔全局〕：d-g1$/m);
+	assert.match(r.text, /^- p1〔项目〕：d-p1$/m);
+});
+
+test("renderIndex via tool tells how to read", () => {
+	const first = renderIndex(smallSet, "tool", indexRoots, 100000).text.split("\n\n")[0];
+	assert.match(first, /memory 工具 read/);
+	assert.match(first, /read/);
+	assert.doesNotMatch(first, /\/S|\/G|\/P/);
+});
+
+test("renderIndex via read gives directories", () => {
+	const text = renderIndex(smallSet, "read", indexRoots, 100000).text;
+	assert.match(text, /全文用 read 工具读/);
+	assert.ok(text.includes("/S/<类别>/<名称>.md"));
+	assert.ok(text.includes("/G/<名称>.md"));
+	assert.ok(text.includes("/P/<名称>.md"));
+});
+
+test("renderIndex degrades to names", () => {
+	const full = renderIndex(bigSet, "tool", indexRoots, 1e9);
+	assert.equal(full.level, 1);
+	const r = renderIndex(bigSet, "tool", indexRoots, full.text.length - 1);
+	assert.equal(r.level, 2);
+	assert.ok(r.text.includes("### TB 构造（tb）"));
+	assert.ok(r.text.includes("seed-00, seed-01, seed-02"));
+	assert.ok(!r.text.includes("述"));
+	assert.match(r.text, /^- g1〔全局〕：全局的$/m);
+	assert.match(r.text, /^- p1〔项目〕：项目的$/m);
+});
+
+test("renderIndex degrades to counts", () => {
+	const r = renderIndex(bigSet, "tool", indexRoots, 200);
+	assert.equal(r.level, 3);
+	assert.ok(r.text.includes("tb 60 条"));
+	assert.ok(!r.text.includes("seed-00"));
+	assert.match(r.text, /^- g1〔全局〕：全局的$/m);
+	assert.match(r.text, /^- p1〔项目〕：项目的$/m);
+	assert.ok(r.text.includes("memory search"));
+	assert.ok(renderIndex(bigSet, "read", indexRoots, 200).text.includes("用 ls 浏览 /S/<类别>/ 。"));
 });

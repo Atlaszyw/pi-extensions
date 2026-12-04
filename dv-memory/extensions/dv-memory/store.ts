@@ -167,3 +167,66 @@ export function memoryRoots(o: { seedDir: string; agentDir: string; cwd: string 
 		projectPath,
 	};
 }
+
+export const CATEGORY_TITLES: Record<string, string> = {
+	tb: "TB 构造",
+	stimulus: "激励与约束",
+	coverage: "覆盖、断言与形式验证",
+	debug: "调试",
+	bugs: "常见 RTL bug 模式",
+	regression: "回归管理",
+	process: "流程与思维",
+};
+
+/** How the model reads a memory in full: the memory tool, or the plain read tool. */
+export type ReadVia = "tool" | "read";
+
+const SCOPE_MARK: Record<Scope, string> = { seed: "", global: "〔全局〕", project: "〔项目〕" };
+
+function indexHeader(via: ReadVia, roots: Roots): string {
+	const head = "以下是你积累的 DV 验证经验索引（名称：摘要）。动手前先看这里，相关的用 memory 工具 read 读全文（可一次读多条）；";
+	const tail = "〔项目〕〔全局〕是你或用户写入的记忆，优先于种子经验。";
+	return via === "tool"
+		? `${head}索引里没有的用 memory search 检索。${tail}`
+		: `${head}全文用 read 工具读：种子 ${roots.seed}/<类别>/<名称>.md，全局 ${roots.global}/<名称>.md，项目 ${roots.project}/<名称>.md。${tail}`;
+}
+
+/** Memories grouped by category, in the order they first appear (loadMemories already sorts them). */
+function groupByCategory(memories: Memory[]): [string, Memory[]][] {
+	const groups = new Map<string, Memory[]>();
+	for (const m of memories) groups.set(m.category, [...(groups.get(m.category) ?? []), m]);
+	return [...groups];
+}
+
+const heading = (category: string) => `### ${CATEGORY_TITLES[category] ?? category}（${category}）`;
+const entryLine = (m: Memory) => `- ${m.name}${SCOPE_MARK[m.scope]}：${m.description}`;
+
+/** Renders the memory index at the most detailed level that fits the budget; level 3 is returned even if it does not. */
+export function renderIndex(memories: Memory[], via: ReadVia, roots: Roots, budget: number): { text: string; level: 1 | 2 | 3 } {
+	const header = indexHeader(via, roots);
+	const groups = groupByCategory(memories);
+
+	const level1 = [header, ...groups.map(([c, ms]) => [heading(c), ...ms.map(entryLine)].join("\n"))].join("\n\n");
+	if (level1.length <= budget) return { text: level1, level: 1 };
+
+	const level2 = [
+		header,
+		...groups.map(([c, ms]) => {
+			const seeds = ms.filter((m) => m.scope === "seed");
+			return [heading(c), ...(seeds.length ? [seeds.map((m) => m.name).join(", ")] : []), ...ms.filter((m) => m.scope !== "seed").map(entryLine)].join("\n");
+		}),
+	].join("\n\n");
+	if (level2.length <= budget) return { text: level2, level: 2 };
+
+	const counts = groups.flatMap(([c, ms]) => {
+		const n = ms.filter((m) => m.scope === "seed").length;
+		return n ? [`${c} ${n} 条`] : [];
+	});
+	const hint = via === "tool" ? "用 memory search <关键词> 检索。" : `用 ls 浏览 ${roots.seed}/<类别>/ 。`;
+	const own = groups.flatMap(([c, ms]) => {
+		const mine = ms.filter((m) => m.scope !== "seed");
+		return mine.length ? [[heading(c), ...mine.map(entryLine)].join("\n")] : [];
+	});
+	const level3 = [header, ...(counts.length ? [`种子经验：${counts.join("、")}；${hint}`] : []), ...own].join("\n\n");
+	return { text: level3, level: 3 };
+}
