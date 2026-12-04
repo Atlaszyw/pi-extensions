@@ -6,13 +6,14 @@ import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 
-import { DESCRIPTION_MAX, findSensitive, loadMemories, SEED_CATEGORIES } from "../extensions/dv-memory/store.ts";
+import { DESCRIPTION_MAX, findSensitive, loadMemories, renderIndex, SEED_CATEGORIES } from "../extensions/dv-memory/store.ts";
 
 const seedDir = join(dirname(fileURLToPath(import.meta.url)), "..", "memory");
 const tmp = mkdtempSync(join(tmpdir(), "dv-seed-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
-const result = loadMemories({ seed: seedDir, global: join(tmp, "global"), project: join(tmp, "project"), projectPath: tmp });
+const roots = { seed: seedDir, global: join(tmp, "global"), project: join(tmp, "project"), projectPath: tmp };
+const result = loadMemories(roots);
 
 test("seeds load without errors", () => {
 	assert.deepEqual(result.errors, []);
@@ -41,4 +42,10 @@ test("seed dir holds only .md files", () => {
 		}
 	};
 	walk(seedDir);
+});
+
+test("seed index fits the default budget", () => {
+	const full = renderIndex(result.memories, "tool", roots, Infinity).text.length;
+	const r = renderIndex(result.memories, "tool", roots, 12000);
+	assert.equal(r.level, 1, `level-1 seed index is ${full} chars, over 12000; rendered at level ${r.level}`);
 });

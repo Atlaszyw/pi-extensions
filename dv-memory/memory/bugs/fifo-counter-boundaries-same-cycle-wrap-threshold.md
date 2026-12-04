@@ -6,7 +6,7 @@ tags: [fifo, counter, corner-case, overflow, directed-test]
 source: 通用经验
 ---
 
-**规则**：每个 FIFO 必测：满时同拍 push+pop（合法）、空时同拍 push+pop（fall-through 设计尤其要测）、满时单独 push、空时单独 pop（应被阻止或报错）、指针回绕点、almost_full/almost_empty 阈值的前后各一个值、深度不是 2^N 时的指针回绕。每个计数器、超时器必测：溢出或饱和的前后一拍。
+**规则**：每个 FIFO 必测：满时同拍 push+pop（spec 允许时）、空时同拍 push+pop（fall-through 设计尤其要测）、满时单独 push、空时单独 pop（应被阻止或报错）、指针回绕点、almost_full/almost_empty 阈值的前后各一个值、深度不是 2^N 时的指针回绕。每个计数器、超时器必测：溢出或饱和的前后一拍。
 
 **原因**：这类 bug 集中在少数几个周期，随机激励很难恰好命中。典型错误：占用计数器位宽只有 log2(depth)，装不下"满"（count=DEPTH），满和空无法区分；阈值比较用了 `>` 而不是 `>=`；同拍 push+pop 时计数器同时加和减的路径写错。32 位 timeout 或统计计数器在正常仿真长度内永远不会溢出。
 

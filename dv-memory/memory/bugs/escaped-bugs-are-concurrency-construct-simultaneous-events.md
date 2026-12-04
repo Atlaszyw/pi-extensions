@@ -12,4 +12,4 @@ source: https://semiengineering.com/when-bugs-escape
 
 **怎么用**：读 RTL 时找"两个 if 分支同时为真"的情形（set 和 clear 同拍、else-if 优先级），每个都问：spec 说哪个赢？对小而关键的块（仲裁、死锁相关）上 formal。
 
-**相关**：directed-random-for-rare-corners, formal-suits-control-shallow-state
+**相关**：directed-random-for-rare-corners, formal-suits-control-shallow-state, what-if-checklist-illegal-repeat-concurrent

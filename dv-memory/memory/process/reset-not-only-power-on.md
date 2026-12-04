@@ -1,6 +1,6 @@
 ---
 name: reset-not-only-power-on
-description: 在各种状态下施加复位并查清干净，复位覆盖排除初始复位
+description: 在各种状态下施加复位，检查状态清干净、能重新正常工作
 category: process
 tags: [reset, adi, coverage, scoreboard]
 source: https://dvcon-proceedings.org/wp-content/uploads/whos-watching-the-watchmen-the-time-has-come-to-objectively-measure-the-quality-of-your-verification-environment.pdf ; https://cse.usf.edu/~haozheng/lib/verification/general/intel-2001.pdf ; https://dvcon-proceedings.org/wp-content/uploads/lies-damned-lies-and-coverage.pdf

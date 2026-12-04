@@ -12,4 +12,4 @@ source: https://semiengineering.com/bug-escapes-and-the-definition-of-done ; 通
 
 **怎么用**：把"bug 率归零"作为一个触发条件写进周会检查项，由人逐项回答上面的排查问题。
 
-**相关**：bug-density-predict-total-and-compare, signoff-bug-curve-and-coverage-not-done-definition
+**相关**：bug-density-predict-total-and-compare, signoff-multi-evidence-checklist, read-bug-curve-moving-average-knee

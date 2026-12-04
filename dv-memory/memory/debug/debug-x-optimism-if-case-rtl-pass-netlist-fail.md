@@ -10,6 +10,6 @@ source: https://documentation-service.arm.com/static/5ed106a8ca06a95ce53f8966 ; 
 
 **原因**：X 在综合里是 don't-care，在仿真里是 unknown，而 if/case 只走一条路径。ARM 论文的例子：RTL 穷举仿真全部通过，但两个 X 赋值作为 don't-care 综合后有 4 种可能的网表，其中 2 种让输出 o2 恒为 0（toggle 测试会失败）。可达的 don't-care 只能算 don't-know，除非能证明不可达。
 
-**怎么用**：review 时重点看控制路径（使能、选择、FSM 次态）上可能为 X 的 if/case。编码上：case 覆盖所有可达的 2-state 值；default 里赋 X 可在仿真中暴露遗漏，但只在该分支确实不可达时才安全，可达的 don't-care 要改赋确定值；关键 mux 用三目运算符，它会把 X 传到输出。配合 Xprop 仿真和等价检查的 X 模式使用。
+**怎么用**：review 时重点看控制路径（使能、选择、FSM 次态）上可能为 X 的 if/case。编码上：case 覆盖所有可达的 2-state 值；default 里赋 X 可在仿真中暴露遗漏，但只在该分支确实不可达时才安全，可达的 don't-care 要改赋确定值；关键 mux 用三目运算符：条件为 X 时，两个操作数不同的位输出 X（相同的位照常输出），比 if/case 更容易把 X 暴露出来。配合 Xprop 仿真和等价检查的 X 模式使用。
 
 **相关**：debug-xprop-in-regression-drive-x-when-invalid, debug-sim-synth-lec-same-design

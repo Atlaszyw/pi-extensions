@@ -12,4 +12,4 @@ source: https://semiengineering.com/first-time-silicon-success-plummets/ ; https
 
 **怎么用**：spec 改版时先做 diff，再重审受影响的 vPlan 条目、checker 和参考模型；设计和验证对 spec 的理解不一致时，结论必须写回 spec，而不是留在口头或某个人的参考模型里。
 
-**相关**：spec-ambiguity-escalate-never-bend-model, spec-ambiguity-close-with-written-answer
+**相关**：spec-ambiguity-escalate-never-bend-model

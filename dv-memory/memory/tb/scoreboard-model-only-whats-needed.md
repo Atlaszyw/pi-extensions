@@ -11,3 +11,5 @@ source: https://dvcon-proceedings.org/wp-content/uploads/keeping-score-part-1-of
 **原因**：Mentor 的经验是 bring-up 高峰期发现的"bug"中，相当一部分是 scoreboard 自己的 bug。预测过度精确使 checker 脆弱，RTL 微架构每改一次就要修一次模型，原作者离开后无人能维护。
 
 **怎么用**：写模型前对照 vPlan 逐条问"这个细节不建模会漏掉哪条检查"，答不上来就不建。吞吐、延迟、丢包率这类性能指标在 scoreboard 里统计后对阈值，不做逐笔预测。
+
+**相关**：arbitration-exact-or-set-match

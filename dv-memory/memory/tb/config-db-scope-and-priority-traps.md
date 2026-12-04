@@ -11,3 +11,5 @@ source: https://dvcon-proceedings.org/wp-content/uploads/the-finer-points-of-uvm
 **原因**：(1) 组件里用 `set(null, "*.m_seqr", ...)` 等同于从 module 设置，插到优先级队列最前，压过其他所有 set。(2) build 阶段"离根近的 set 赢"，build 之后变成"最后一次 set 赢"。(3) `get(null, "*.m_seqr", ...)` 带通配符的查找实际不工作，要先 `uvm_top.find()` 取到组件，再用全名 get。(4) 前导通配符大幅增加匹配开销。
 
 **怎么用**：明明 set 了却拿到别的值，用 `+UVM_CONFIG_DB_TRACE` 看所有 set/get 的顺序和 context。
+
+**相关**：config-object-single-get, config-db-top-down-handle-assignment

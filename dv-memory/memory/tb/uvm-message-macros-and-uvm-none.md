@@ -11,3 +11,5 @@ source: https://dvcon-proceedings.org/wp-content/uploads/tips-for-developing-per
 **原因**：宏先判断 verbosity，被过滤时不执行消息参数；直接调函数则先把字符串算完再丢掉。`UVM_NONE` 是唯一无法过滤的级别。回归里调高 verbosity 会显著拉长运行时间并产生巨大日志。
 
 **怎么用**：热路径（每拍执行的 monitor 代码）里要打 debug 信息，先用 `if (uvm_report_enabled(UVM_HIGH))` 包住再组装字符串。
+
+**相关**：debug-targeted-verbosity-not-uvm-full

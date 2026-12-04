@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/verification-mind-games
 
 **怎么用**：评审覆盖时，每个 covergroup 都要指出"哪个 checker 在这个场景下会报错"。进度用"覆盖 + 检查"汇报，不用"测试数/通过率"。
 
-**相关**：prove-every-checker-can-fail, code-vs-functional-coverage-cross-check, checks-coverage-in-passive-components
+**相关**：prove-every-checker-can-fail, code-vs-functional-coverage-cross-check, checks-coverage-in-passive-components, coverage-lies-audit-the-hits

@@ -12,4 +12,4 @@ source: https://cse.usf.edu/~haozheng/lib/verification/general/intel-2001.pdf ; 
 
 **怎么用**：为继承的测试写一张清单：用途、覆盖了什么、依赖哪些旧假设；说不清的先不计入进度，被关闭的检查逐条决定恢复还是删除，并记录理由。
 
-**相关**：coverage-model-review-twice, mutation-testing-checker-strength
+**相关**：coverage-model-review-twice, prove-every-checker-can-fail

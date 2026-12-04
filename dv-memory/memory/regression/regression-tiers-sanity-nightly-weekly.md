@@ -12,4 +12,4 @@ source: https://www.synopsys.com/blogs/chip-design/verification-viewpoints-shift
 
 **怎么用**：sanity 的触发条件包括设计/TB 文件改动、运行时输入（内存初始化文件、固件、测试向量）改动、编译和运行脚本改动；频率是每次提交，或每 1–4 小时跑一次。定期对仿真做 profiling，慢测试多半是编码风格造成的。
 
-**相关**：seed-reproducibility-same-code-tool-options, signoff-multi-evidence-checklist
+**相关**：seed-reproducibility-same-code-tool-options, signoff-multi-evidence-checklist, block-level-first-merge-gate

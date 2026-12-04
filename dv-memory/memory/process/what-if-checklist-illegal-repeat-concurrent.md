@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/verification-mind-games
 
 **怎么用**：vPlan 每个特性下都留"合法异常"和"非法场景"两栏，每项写明 DUT 应忽略、报错还是可恢复。写不出来就是 spec 问题，按 `spec-review-five-questions` 去问。
 
-**相关**：spec-review-five-questions, reset-not-only-power-on
+**相关**：spec-review-five-questions, reset-not-only-power-on, escaped-bugs-are-concurrency-construct-simultaneous-events

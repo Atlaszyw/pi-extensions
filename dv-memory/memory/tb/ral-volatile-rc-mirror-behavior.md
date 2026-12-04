@@ -8,6 +8,6 @@ source: https://foss-fpga-tools.googlesource.com/third_party/Surelog/+/0b7a0c975
 
 **规则**：(1) `configure()` 时 volatile=1 的字段，compare 默认是 `UVM_NO_CHECK`，`mirror(UVM_CHECK)` 不比较它，DUT 写坏了也不报错。(2) RC/WRC 等读清字段在 READ predict 后 mirror 被清零，对含 RC 字段的寄存器调 `mirror()` 本身会清掉 DUT 状态。(3) W1C 在 read predict 时没有特殊处理。
 
-**原因**：状态寄存器标 volatile 等于关掉检查，需要额外的外部检查（基于引起变化的事件预测）。调试时随手调 mirror 会改 DUT 状态，掩盖或制造 bug。（(1)(2) 已对照 UVM 1.2 源码 `uvm_reg_field.svh` 确认。）
+**原因**：状态寄存器标 volatile 等于关掉检查，需要额外的外部检查（基于引起变化的事件预测）。调试时随手调 mirror 会改 DUT 状态，掩盖或制造 bug。
 
 **怎么用**：状态位若能由外部事件推断，建模成 RO 非 volatile，用事件去 predict。只想刷新 mirror 不比较时用 `mirror(status, UVM_NO_CHECK)` 或 backdoor peek。单个字段用 `set_compare(UVM_NO_CHECK)` 精确豁免。

@@ -11,3 +11,5 @@ source: https://dvcon-proceedings.org/wp-content/uploads/uvm---stop-hitting-your
 **原因**：objection 沿组件层次传播，频繁 raise/drop 有可观的性能开销（有文章称在 test 以外的地方 raise 是性能杀手，UVM 1.2 之后已有改善）；分散的 raise 还增加"raise 了忘记 drop"导致挂死的概率。顶层一个 objection 就足以保证 sequence 树执行完。
 
 **怎么用**：排查挂死用 `+UVM_OBJECTION_TRACE`，或在 timeout 时打印 `phase.get_objection().display_objections()`，看谁没 drop。
+
+**相关**：global-timeout-plus-dataflow-watchdog, passive-components-must-not-control-eot

@@ -12,4 +12,4 @@ source: https://www.slideshare.net/slideshow/arm-validation-metrics/4775602
 
 **怎么用**：不安时把它具体化成待审计的区域（哪个特性、哪类场景），针对它补审计或补测试，而不是直接签字。
 
-**相关**：red-flag-coverage-100-all-green, signoff-multi-evidence-checklist
+**相关**：coverage-lies-audit-the-hits, signoff-multi-evidence-checklist

@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/keeping-score-part-1-of
 
 **怎么用**：没有元数据机制时，最低限度是"变化事件"发生时关闭比较、清空数据结构，之后重新同步。配对时两笔相关事务同时在手，跨接口覆盖（A 口某类输入对应 X 口某类输出）在这里采样最方便。
 
-**相关**：scoreboard-carrier-object-metadata
+**相关**：scoreboard-carrier-object-metadata, scoreboard-must-prove-it-compared, end-of-test-phase-ready-to-end-drain

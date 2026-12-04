@@ -12,4 +12,4 @@ source: Nonblocking Assignments in Verilog Synthesis, Coding Styles That Kill!, 
 
 **怎么用**：review RTL 时 grep `#0`、时序块里的 `=`、多个 always 驱动同一信号、`always @(posedge gclk)` 中 gclk 的来源。在行为级时钟生成进程里用阻塞赋值（使时钟与父时钟在同一 active 区更新），或直接用库里的分频器/ICG cell；门控时钟的组合形式也可以用 `assign`，但真实门控仍应使用 ICG。
 
-**相关**：debug-clocking-block-not-program-block, debug-time0-race-initial-vs-always
+**相关**：clocking-block-four-rules, debug-time0-race-initial-vs-always

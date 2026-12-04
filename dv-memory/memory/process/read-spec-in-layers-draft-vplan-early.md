@@ -12,4 +12,4 @@ source: https://consulting.amiq.com/?p=1357
 
 **怎么用**：维护一份"spec 问题清单"（编号、位置、问题、影响的特性、状态），作为评审会的输入；vPlan 初稿完成后找人评审，允许多轮评审修改。
 
-**相关**：spec-review-five-questions, spec-ambiguity-close-with-written-answer
+**相关**：spec-review-five-questions, spec-ambiguity-escalate-never-bend-model

@@ -11,3 +11,5 @@ source: https://dvcon-proceedings.org/wp-content/uploads/pragmatic-verification-
 **原因**：常见情况是 agent 支持 passive，外层 env 的 connect_phase 却无条件连 `agt.sqr`，到 SoC 级就 null 句柄崩溃。拓扑在 base test 里拼的话根本无法复用，因为 test 不会移植到顶层。
 
 **怎么用**：build/connect 里凡碰 sequencer、driver 的地方都包 `if (cfg.is_active == UVM_ACTIVE)`。写完 block env 立刻跑一个全 passive 的 smoke（DUT 由别的激励源驱动），验证它能独立工作。
+
+**相关**：passive-components-must-not-control-eot, checks-coverage-in-passive-components, scoreboard-inputs-from-monitors-only

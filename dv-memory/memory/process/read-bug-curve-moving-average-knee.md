@@ -12,4 +12,4 @@ source: https://www.slideshare.net/slideshow/arm-validation-metrics/4775602 ; �
 
 **怎么用**：周报同时给出测试计划完成度和 bug 曲线，分单元列出；单元 bug 数与复杂度不匹配时，回头查它的 vPlan 和 checker。
 
-**相关**：bug-density-predict-total-and-compare, signoff-bug-curve-and-coverage-not-done-definition
+**相关**：bug-density-predict-total-and-compare, signoff-multi-evidence-checklist, red-flag-bug-rate-drops-to-zero

@@ -27,4 +27,4 @@ endfunction
 ```
 多个组件都这样延长 phase 时，`phase_ready_to_end` 会被反复调用，次数有上限。
 
-**相关**：scoreboard-timeout-drain-forgivable-windows
+**相关**：scoreboard-timeout-drain-forgivable-windows, scoreboard-must-prove-it-compared, global-timeout-plus-dataflow-watchdog

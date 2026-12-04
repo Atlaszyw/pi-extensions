@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/keeping-score-part-1-of
 
 **怎么用**：TB 架构文档里对每条输出路径写明匹配策略（in-order、按 key 乱序、集合匹配），以及放宽之后由谁补上那部分检查。
 
-**相关**：scoreboard-ooo-key-indexed-queues
+**相关**：scoreboard-ooo-key-indexed-queues, scoreboard-model-only-whats-needed

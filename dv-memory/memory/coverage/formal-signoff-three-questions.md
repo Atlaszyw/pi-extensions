@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/the-process-and-proof-f
 
 **怎么用**：每周跟踪 checker 和约束完成率、pass/bounded(≥RPD)/bounded(<RPD)/fail 的比例、过约束数、formal coverage。formal 产生的代码覆盖不要直接 merge 进仿真覆盖率当作"已验证"，只"碰到"代码而不检查需求的平凡属性也能刷高它。
 
-**相关**：formal-bounded-proof-required-depth, formal-cover-first-then-bisect-over-constraints
+**相关**：formal-bounded-proof-required-depth, formal-cover-first-then-bisect-over-constraints, formal-assume-inputs-only-run-as-assert-in-sim

@@ -12,4 +12,4 @@ source: https://www.electronicsforu.com/?p=208608 ; 通用经验（不迁就 DUT
 
 **怎么用**：给 agent 设权限边界（未经批准不改 RTL、不删文件、不推送）；每次修改 checker，在提交说明里引用 spec 依据。
 
-**相关**：ai-generated-checks-anchor-to-spec, spec-ambiguity-escalate-never-bend-model
+**相关**：verify-intent-not-implementation, spec-ambiguity-escalate-never-bend-model

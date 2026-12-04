@@ -12,4 +12,4 @@ source: https://cse.usf.edu/~haozheng/lib/verification/general/intel-2001.pdf
 
 **怎么用**：每个特性在 vPlan 里标明"必须在块级验"还是"可上推"，只有块级无法观测或无法控制的行为才上推。
 
-**相关**：signoff-multi-evidence-checklist
+**相关**：signoff-multi-evidence-checklist, regression-tiers-sanity-nightly-weekly

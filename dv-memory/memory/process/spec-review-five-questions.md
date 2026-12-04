@@ -12,4 +12,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/Proven-Strategies-for-B
 
 **怎么用**：把设计者回答含糊的点标成高风险，加大激励和检查投入；答案写回 spec 或问题清单。
 
-**相关**：what-if-checklist-illegal-repeat-concurrent, arbiter-bounded-liveness-per-requester-starvation, spec-ambiguity-close-with-written-answer
+**相关**：what-if-checklist-illegal-repeat-concurrent, arbiter-bounded-liveness-per-requester-starvation, spec-ambiguity-escalate-never-bend-model

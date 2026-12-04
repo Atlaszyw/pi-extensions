@@ -12,4 +12,4 @@ source: https://cse.usf.edu/~haozheng/lib/verification/general/intel-2001.pdf ; 
 
 **怎么用**：清单每项回答 YES/NO 并附证据，评审只讨论非 YES 的项；具体条目参见 sign-off 清单。
 
-**相关**：signoff-multi-evidence-checklist, signoff-bug-curve-and-coverage-not-done-definition, zoom-out-must-have-before-tapeout
+**相关**：signoff-multi-evidence-checklist, zoom-out-must-have-before-tapeout
