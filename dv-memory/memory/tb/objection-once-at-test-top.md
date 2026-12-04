@@ -3,7 +3,7 @@ name: objection-once-at-test-top
 description: 整个 run 只在 test 顶层围绕 vseq raise/drop 一次，并带描述
 category: tb
 tags: [uvm, objection, end-of-test]
-source: https://dvcon-proceedings.org/wp-content/uploads/uvm---stop-hitting-your-brother-coding-guidelines.pdf ; https://verificationacademy.com/topics/uvm-universal-verification-methodology/without-objection-touring-the-uvm-objection-implementation-uses-and-improvements/
+source: https://dvcon-proceedings.org/wp-content/uploads/uvm---stop-hitting-your-brother-coding-guidelines.pdf ; https://verificationacademy.com/topics/uvm-universal-verification-methodology/without-objection-touring-the-uvm-objection-implementation-uses-and-improvements/ ; https://verificationgentleman.netlify.app/2016/03/25/an-overview-of-uvm-end-of-test-mechanisms
 ---
 
 **规则**：objection 在 test 的 run_phase（或 main_phase）里，围绕顶层 virtual sequence 只 raise/drop 一次，带描述，如 `phase.raise_objection(this, get_full_name())`。不要在每个 sequence 或 item 前后 raise/drop。

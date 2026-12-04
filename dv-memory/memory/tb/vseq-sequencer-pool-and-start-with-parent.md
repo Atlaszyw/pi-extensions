@@ -10,4 +10,4 @@ source: https://dvcon-proceedings.org/wp-content/uploads/1B1-DVConIndia2025_Fina
 
 **原因**：virtual sequencer 是 OVM 时代遗留，当时配置只能经组件获取。它要求 env 用层次路径把句柄逐个拷进去，拓扑一变（block 升级为 SoC）就得改；容器方式在拓扑变化后自动更新路径。频繁从 resource DB 取 sequencer 句柄则代价较高。
 
-**怎么用**：启动子 sequence 必传 parent：`seq.start(sqr, this)`，否则 lock/grab 和优先级继承不生效；vseq 优先级用 `start(null, this, pri)` 往下传。多 sequence 并发跑在同一 sequencer 上时，默认 FIFO 仲裁忽略优先级，要显式 `set_arbitration(UVM_SEQ_ARB_STRICT_FIFO)`（或 `UVM_SEQ_ARB_RANDOM`）。
+**怎么用**：启动子 sequence 必传 parent：`seq.start(sqr, this)`，否则 lock/grab 和优先级继承不生效；vseq 优先级用 `start(null, this, pri)` 往下传。多 sequence 并发跑在同一 sequencer 上时，默认 FIFO 仲裁忽略优先级，要显式 `set_arbitration(UVM_SEQ_ARB_STRICT_FIFO)`（或 `UVM_SEQ_ARB_STRICT_RANDOM`）。
