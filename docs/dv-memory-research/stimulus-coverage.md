@@ -284,7 +284,7 @@
 
 ### bounded proof 能否 sign-off，取决于 Required Proof Depth 是否算对
 - 规则/经验：给每个 inconclusive 断言计算 Required Proof Depth（RPD）：端到端延迟 + 让关键微结构完整走一遍所需的拍数（例如仲裁器要看到 N 个同优先级请求依次被服务，FIFO 或 credit 要至少走完一轮满→空）+ 有趣 corner 场景 + 1~2 拍余量。这些深度用 cover 实测，不要靠猜。bounded 深度 ≥ RPD 时，再看 bounded formal coverage 确认 bound 内的代码都可达。
-- 原因：bounded proof 只说明"从复位起 N 拍内没有反例"，超出 N 一无所知。有实际案例在已签核的 bound 之外又找到了 RTL bug。Intel 的案例里，formal coverage 只有 99%，查下来发现 FIFO 指针的 reset abstraction 在第 2 拍被内部复位撤销了，抽象实际上没生效。
+- 原因：bounded proof 只说明"从复位起 N 拍内没有反例"，超出 N 一无所知。Intel 的案例里，formal coverage 只有 99%，查下来发现 FIFO 指针的 reset abstraction 在第 2 拍被内部复位撤销了，抽象实际上没生效。
 - 怎么用：结构 COI 的覆盖率偏乐观，适合早期找洞；签核时看 proof-core 覆盖率。"bound 外可达"的覆盖项要逐条解释，不可达项按复位相关、错误路径、有意过约束归类后再 waive。bound 达不到 RPD 时，拆分断言（daisy-chain）或加抽象（黑盒已单独验证的子模块、缩小 FIFO 深度和计数器宽度）。
 - 来源：https://dvcon-proceedings.org/wp-content/uploads/bounded-proof-sign-off-with-formal-coverage.pdf ；https://dvcon-proceedings.org/wp-content/uploads/the-process-and-proof-for-formal-sign-off-a-live-case-study.pdf
 
@@ -306,7 +306,7 @@
 
 ### 用变异（mutation）测试衡量 checker 强度：覆盖高不等于能抓 bug
 - 规则/经验：签核前至少在模块输出端口做变异（固定 0/1、取反、延迟一拍），条件允许时再在 RTL 内部做随机变异。每个变异都必须让至少一个测试失败，或者给出 waiver。
-- 原因：DATE 2013 在 OpenRISC 上的对比显示，功能覆盖率 44% 时变异检出率只有 30%，"覆盖到"和"检查到"之间的差距可以量化，而且很大。存活下来的变异，正对应 checker 的盲区（scoreboard 没比较的字段、没开的断言）。
+- 原因：DATE 2013 在 OpenRISC 上的对比显示，同一次实验（Table I，原始 checker）功能覆盖率 44%，但 9027 个变异里只有约 34% 被检出，另有约 30% 传播到顶层却未被检测到，"覆盖到"和"检查到"之间的差距可以量化，而且很大。存活下来的变异，正对应 checker 的盲区（scoreboard 没比较的字段、没开的断言）。
 - 怎么用：先做便宜的输出端口变异，它能快速暴露"scoreboard 没接上"或"某个字段从来没比较"这类致命问题。formal 环境同样适用（Oski 用 negative testing 证明 checker 集合完整）。
 - 来源：https://past.date-conference.com/date17/files/proceedings/2013/pdffiles/IP1_02.PDF ；https://uobdv.github.io/Design-Verification/Supplementary/DVClub/DVClub-Sign-off-202011-Anthony_Wood-Graphcore.pdf ；https://dvcon-proceedings.org/wp-content/uploads/the-process-and-proof-for-formal-sign-off-a-live-case-study.pdf
 

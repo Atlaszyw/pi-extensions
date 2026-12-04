@@ -8,7 +8,7 @@ source: https://past.date-conference.com/date17/files/proceedings/2013/pdffiles/
 
 **规则**：签核前至少在模块输出端口做变异（固定 0/1、取反、延迟一拍），条件允许再在 RTL 内部做随机变异。每个变异必须让至少一个测试失败，或给出 waiver。
 
-**原因**：DATE 2013 在 OpenRISC 上的对比显示，功能覆盖率 44% 时变异检出率只有 30%，"覆盖到"和"检查到"的差距可以量化。存活的变异对应 checker 盲区（scoreboard 没比较的字段、没开的断言）。
+**原因**：DATE 2013 在 OpenRISC 上的对比显示，同一次实验（Table I，原始 checker）功能覆盖率 44%，但 9027 个变异里只有约 34% 被检出，另有约 30% 传播到顶层却未被检测到，"覆盖到"和"检查到"的差距可以量化。存活的变异对应 checker 盲区（scoreboard 没比较的字段、没开的断言）。
 
 **怎么用**：先做便宜的输出端口变异，能快速暴露"scoreboard 没接上"或"某字段从没比较"。formal 环境同样适用（Oski 用 negative testing 证明 checker 集合完整）。
 
