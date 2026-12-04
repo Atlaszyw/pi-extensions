@@ -12,7 +12,8 @@
  * and a log file. When it exits, or one of its watch patterns matches a line, the
  * agent gets a `bg-process` message (and a new turn when idle), so it never has to
  * poll. Processes belong to the session: session shutdown (quit, /new, /resume,
- * /fork, /reload) kills them; their logs stay in .pi/log of the session's folder.
+ * /fork, /reload) kills them. A log is written in a private temp dir while its process
+ * runs and moves to .pi/log of the session's folder when it ends, where it is kept.
  *
  * Long output reaches the model as a digest (digest.ts): error, warning and summary lines,
  * numbered as in the log file, then the last lines, within a character budget. People see
@@ -982,6 +983,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Periodic checks (checkEvery, seconds): for a task likely to run long (over about 10 minutes: long simulations, regressions, big builds), set checkEvery on process start yourself, about a tenth of the expected run time and at least 120 (e.g. 180 for a 30-minute simulation, 600 for 2 hours; 300 if you cannot tell). Leave it out for short tasks: the exit message is enough. If the user asks for an interval, use theirs. Answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
 			"Do not redirect a command's output to a file (> file, >> file, &> file, > file 2>&1) in process start or in bash commands that may run long: bg-process captures stdout and stderr itself into a log you can read, grep and get digests of; redirected output never reaches the log, digests, watches or exit messages. If you also want the output in a file, pipe it through tee (cmd 2>&1 | tee file).",
+			"Logs of finished background processes are kept in .pi/log of the session's folder, so leave .pi out when you search the project recursively (grep -r --exclude-dir=.pi …, find . -path ./.pi -prune -o …; rg and git grep skip it already).",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
 		parameters,

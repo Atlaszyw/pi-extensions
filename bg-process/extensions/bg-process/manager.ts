@@ -7,21 +7,27 @@
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import {
-	createWriteStream,
+	closeSync,
+	copyFileSync,
 	existsSync,
+	constants as fsConstants,
+	linkSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
-	readFileSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
 	statSync,
+	symlinkSync,
+	unlinkSync,
 	writeFileSync,
-	type WriteStream,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { KeyIndex } from "./digest.ts";
@@ -151,10 +157,13 @@ export const LIMITS = {
 };
 
 /** Signals that mean "asked to stop"; any other signal is a crash (SIGKILL may be the OOM killer). */
+const STOP_SIGNALS = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+
 /** What .pi/log/.gitignore holds: keep every log out of git. */
 const GITIGNORE = "*\n";
 
-const STOP_SIGNALS = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
+/** Pending log text is written once it reaches this size, and after every chunk of output. */
+const LOG_FLUSH_CHARS = 64 * 1024;
 
 // CSI / OSC / two-byte escapes, then any C0 control except tab.
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]/g;
@@ -289,8 +298,15 @@ export class Proc {
 		stdout: new StringDecoder("utf8"),
 		stderr: new StringDecoder("utf8"),
 	};
-	private log?: WriteStream;
+	/** The log file, written synchronously (so it can be moved the moment the process ends). */
+	private logFd?: number;
+	private logBuf = "";
 	private logBytes = 0;
+	private logDone = false;
+	/** Called once, when the log file is closed for good. */
+	onLogClosed?: () => void;
+	/** The log was moved to where finished logs are kept. */
+	logKept = false;
 	private waiters = new Set<Waiter>();
 	private exitDone = false;
 	/** Resolves once the exit is final (pipes drained or drain timeout). */
@@ -336,8 +352,11 @@ export class Proc {
 
 	/** Spawn the command; spawn errors end the process as failed instead of throwing. */
 	launch(shell: { shell: string; args: string[] }, env: NodeJS.ProcessEnv): void {
-		this.log = createWriteStream(this.logPath, { flags: "a", mode: 0o600 });
-		this.log.on("error", () => (this.log = undefined));
+		try {
+			this.logFd = openSync(this.logPath, "a", 0o600);
+		} catch {
+			this.logFd = undefined; // output stays in memory only
+		}
 		let child: ChildProcess;
 		try {
 			child = spawn(shell.shell, [...shell.args, this.script], {
@@ -364,9 +383,37 @@ export class Proc {
 		});
 	}
 
+	/** True once the log file is closed for good (the process has ended, or it was disposed). */
+	get logClosed(): boolean {
+		return this.logDone;
+	}
+
+	private flushLog(): void {
+		if (this.logFd === undefined || !this.logBuf) return;
+		try {
+			writeSync(this.logFd, this.logBuf);
+		} catch {
+			this.dropLogFd();
+		}
+		this.logBuf = "";
+	}
+
+	private dropLogFd(): void {
+		if (this.logFd === undefined) return;
+		try {
+			closeSync(this.logFd);
+		} catch {
+			// closed anyway
+		}
+		this.logFd = undefined;
+	}
+
 	private closeLog(): void {
-		this.log?.end();
-		this.log = undefined;
+		this.flushLog();
+		this.dropLogFd();
+		if (this.logDone) return;
+		this.logDone = true;
+		this.onLogClosed?.();
 	}
 
 	private fail(message: string): void {
@@ -390,6 +437,7 @@ export class Proc {
 			text = "";
 		}
 		this.partial[stream] = text;
+		this.flushLog();
 		this.output();
 	}
 
@@ -425,15 +473,17 @@ export class Proc {
 	}
 
 	private writeLog(text: string): void {
-		if (!this.log) return;
+		if (this.logFd === undefined) return;
 		const bytes = Buffer.byteLength(text) + 1;
 		if (this.logBytes + bytes > LIMITS.logBytes) {
-			this.log.end(`[bg-process] log stopped at ${LIMITS.logBytes} bytes; newer lines are only in memory\n`);
-			this.log = undefined;
+			this.logBuf += `[bg-process] log stopped at ${LIMITS.logBytes} bytes; newer lines are only in memory\n`;
+			this.flushLog();
+			this.dropLogFd();
 			return;
 		}
 		this.logBytes += bytes;
-		this.log.write(`${text}\n`);
+		this.logBuf += `${text}\n`;
+		if (this.logBuf.length >= LOG_FLUSH_CHARS) this.flushLog();
 	}
 
 	private checkWatch(watch: Watch, line: Line): void {
@@ -701,11 +751,14 @@ export class Proc {
 
 export interface ManagerOptions {
 	/**
-	 * The session's folder: logs go to <projectDir>/.pi/log/pi-bg-process-XXXXXX/<id>.log, kept
-	 * after the session. Without it, or when .pi/log cannot be made, the OS temp dir is used.
+	 * The session's folder. A process logs to the session's private dir under logParent while it
+	 * runs (nothing in the project reads a log that is still growing); when it ends, its log moves
+	 * to <projectDir>/.pi/log/<that dir's name>/<id>.log and is kept after the session, with a
+	 * symlink left at the old path. Without projectDir, or when .pi/log cannot be used, logs stay
+	 * where they were written.
 	 */
 	projectDir?: string;
-	/** Where the private (0700) log directory is created, before projectDir (tests). */
+	/** Where the session's private (0700) dir of running logs is made; default the OS temp dir. */
 	logParent?: string;
 	onEvent: (e: ProcEvent) => void;
 	/** Called after any change of the process table (start, exit, clear). */
@@ -748,6 +801,7 @@ export class ProcessManager {
 				if (!this.closed && !proc.hidden) this.opts.onOutput?.(proc);
 			},
 		);
+		proc.onLogClosed = () => this.keep(proc);
 		this.procs.set(id, proc);
 		this.installExitHook();
 		const env = opts.replaceEnv ? { ...(opts.env ?? {}) } : { ...process.env, ...(opts.env ?? {}) };
@@ -756,40 +810,64 @@ export class ProcessManager {
 		return proc;
 	}
 
-	/**
-	 * Private log directory of this session (mkdtemp: mode 0700, unpredictable name), made on first
-	 * use: under logParent, else <projectDir>/.pi/log, else the OS temp dir.
-	 */
+	/** The session's private dir of running logs (mkdtemp: mode 0700, unpredictable name), made on first use. */
 	get logDir(): string {
-		if (this.dir) return this.dir;
-		const parent = this.opts.logParent ?? this.projectLogParent();
-		if (parent) {
-			try {
-				this.dir = mkdtempSync(join(parent, "pi-bg-process-"));
-				return this.dir;
-			} catch {
-				// fall back to the temp dir
-			}
-		}
-		this.dir = mkdtempSync(join(tmpdir(), "pi-bg-process-"));
+		this.dir ??= mkdtempSync(join(this.opts.logParent ?? tmpdir(), "pi-bg-process-"));
 		return this.dir;
 	}
 
-	/** <projectDir>/.pi/log, made with a .gitignore that keeps the logs out of git; undefined if it cannot be. */
-	private projectLogParent(): string | undefined {
-		if (!this.opts.projectDir) return undefined;
-		const parent = join(this.opts.projectDir, ".pi", "log");
+	/**
+	 * <projectDir>/.pi/log/<logDir's name>, made (again) when needed, or undefined when finished logs
+	 * cannot be kept there: no projectDir, a project dir that is gone (not made again), or a .pi/log
+	 * that someone else owns or others can write to (they could swap our dir for a link).
+	 */
+	private keptDir(): string | undefined {
+		if (!this.opts.projectDir || !this.dir) return undefined;
+		const pi = join(this.opts.projectDir, ".pi");
+		const parent = join(pi, "log");
+		const dir = join(parent, basename(this.dir));
 		try {
-			mkdirSync(parent, { recursive: true });
+			mkdirIfMissing(pi, 0o755);
+			mkdirIfMissing(parent, 0o755);
+			if (!ownedSafe(statSync(parent))) return undefined;
+			try {
+				writeFileSync(join(parent, ".gitignore"), GITIGNORE, { flag: "wx" });
+			} catch {
+				// there already
+			}
+			mkdirIfMissing(dir, 0o700);
+			const st = lstatSync(dir);
+			return st.isDirectory() && ownedSafe(st) ? dir : undefined;
 		} catch {
 			return undefined;
 		}
+	}
+
+	/** A finished process's log goes to keptDir; a symlink at the old path leads there for the rest of the session. */
+	private keep(proc: Proc): void {
+		if (proc.hidden || proc.logKept || !this.dir || dirname(proc.logPath) !== this.dir) return;
+		const dir = this.keptDir();
+		if (!dir) return;
+		const from = proc.logPath;
+		const to = join(dir, basename(from));
 		try {
-			writeFileSync(join(parent, ".gitignore"), GITIGNORE, { flag: "wx" });
+			try {
+				linkSync(from, to);
+			} catch (e) {
+				if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+				copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
+			}
 		} catch {
-			// already there (or not writable: mkdtemp will tell)
+			return; // stays where it is
 		}
-		return parent;
+		proc.logPath = to;
+		proc.logKept = true;
+		try {
+			unlinkSync(from);
+			symlinkSync(to, from);
+		} catch {
+			// the old path is only a convenience
+		}
 	}
 
 	/** Find by id, else by name (the newest one with that name). */
@@ -825,6 +903,7 @@ export class ProcessManager {
 		}
 		proc.notify = notify;
 		proc.hidden = false;
+		if (proc.logClosed) this.keep(proc);
 		this.procs.set(proc.id, proc);
 		this.opts.onChange?.();
 	}
@@ -894,38 +973,30 @@ export class ProcessManager {
 			for (const p of live) p.sendSignal("SIGKILL");
 			await waitFor(() => live.every((p) => !p.alive), 1000);
 		}
-		for (const p of this.all()) p.dispose();
 		this.removeExitHook();
 		this.tidyLogs();
 	}
 
 	/**
-	 * At the end of the session the logs stay, except those of foreground bash runs that never
-	 * went to the background (their output was in the bash result). What is left empty goes:
-	 * the session's directory, then .pi/log if only our .gitignore is in it, then an empty .pi.
+	 * End of the session, synchronously: close every log; finished logs are kept (see keep), those
+	 * of foreground bash runs that never went to the background are deleted (their output was in
+	 * the bash result), and the private dir goes once only the symlinks to kept logs are left in it.
 	 */
 	private tidyLogs(): void {
-		for (const p of this.all()) if (p.hidden) rmSync(p.logPath, { force: true });
+		for (const p of this.all()) {
+			p.dispose();
+			if (p.hidden) rmSync(p.logPath, { force: true });
+		}
 		if (!this.dir) return;
-		const quiet = (f: () => void) => {
-			try {
-				f();
-			} catch {
-				// not empty, or gone already
+		try {
+			for (const f of readdirSync(this.dir)) {
+				const path = join(this.dir, f);
+				if (lstatSync(path).isSymbolicLink()) unlinkSync(path);
 			}
-		};
-		quiet(() => rmdirSync(this.dir as string));
-		if (!this.opts.projectDir || this.opts.logParent) return;
-		const parent = join(this.opts.projectDir, ".pi", "log");
-		if (dirname(this.dir) !== parent) return;
-		quiet(() => {
-			const ignore = join(parent, ".gitignore");
-			if (readdirSync(parent).join() === ".gitignore" && readFileSync(ignore, "utf8") === GITIGNORE) {
-				rmSync(ignore);
-				rmdirSync(parent);
-			}
-		});
-		quiet(() => rmdirSync(dirname(parent)));
+			rmdirSync(this.dir);
+		} catch {
+			// logs that could not be kept elsewhere stay here
+		}
 	}
 
 	/**
@@ -949,6 +1020,21 @@ export class ProcessManager {
 		if (this.exitHook) process.removeListener("exit", this.exitHook);
 		this.exitHook = undefined;
 	}
+}
+
+/** mkdir that leaves an existing entry alone (and never makes parents). */
+function mkdirIfMissing(path: string, mode: number): void {
+	try {
+		mkdirSync(path, { mode });
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+	}
+}
+
+/** Ours, and nobody else can add or swap entries (group/other write only with the sticky bit). */
+function ownedSafe(st: { uid: number; mode: number }): boolean {
+	const uid = process.getuid?.();
+	return (uid === undefined || st.uid === uid) && ((st.mode & 0o022) === 0 || (st.mode & 0o1000) !== 0);
 }
 
 /** Poll `cond` every 25 ms; true if it held within `ms`. */
@@ -1156,12 +1242,16 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 		let word = "";
 		let commandPos = true;
 		let parens = 0;
+		/** Inside [[ ]], where > compares strings. */
+		let inTest = false;
 		const heredocs: { delim: string; strip: boolean }[] = [];
 		const note = (what: string) => {
 			if (record || what === "$!" || what === "wait") found.add(what);
 		};
 		const pushWord = () => {
 			if (word) {
+				if (commandPos && word === "[[") inTest = true;
+				else if (word === "]]") inTest = false;
 				if (commandPos && ["nohup", "setsid", "disown", "wait"].includes(word)) note(word);
 				commandPos = PREFIX_WORDS.has(word) || (commandPos && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
 			}
@@ -1169,14 +1259,17 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 		};
 		/** An output redirect whose operator ends before i; stdout says whether it is stdout's. */
 		const redirect = (i: number, stdout: boolean): number => {
+			let from = i;
 			if (s[i] === "&") {
-				// fd duplication (>&2, 2>&1, >&-): no file
-				let j = i + 1;
-				while (j < n && /[0-9-]/.test(s[j])) j++;
-				return j;
+				// fd duplication (>&2, 2>&1, >&-): no file; `>& file` sends stdout and stderr to a file
+				const dup = /^[ \t]*(?:\d+|-)(?=[\s;&|<>()]|$)/.exec(s.slice(i + 1));
+				if (dup) return i + 1 + dup[0].length;
+				from = i + 1;
 			}
-			const { end, target } = readTarget(i);
-			if (stdout && !inParen && target && target !== "/dev/null" && !redirects.includes(target)) {
+			const { end, target } = readTarget(from);
+			// Devices (/dev/null, /dev/stderr, /dev/tty …) are not files the output is lost in.
+			const device = /^["']?\/dev\//.test(target);
+			if (stdout && !inParen && !inTest && target && !device && !redirects.includes(target)) {
 				redirects.push(target);
 			}
 			return end;
@@ -1233,9 +1326,9 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 						if (line === h.delim) break;
 					}
 				}
-			} else if (c === ">" && s[i + 1] !== "(" && !word.endsWith("<")) {
-				// > >> >| with an optional fd before it (a word of digits only: 2>, 1>>)
-				const fd = /^\d+$/.test(word) ? word : undefined;
+			} else if (c === ">" && s[i + 1] !== "(" && !word.endsWith("<") && !inTest) {
+				// > >> >| with an optional fd before it (a word of digits only: 2>, 1>>, or {name}>)
+				const fd = /^\d+$/.test(word) ? word : /\{[A-Za-z_][A-Za-z0-9_]*\}$/.test(s.slice(0, i)) ? "{}" : undefined;
 				if (fd) word = "";
 				else pushWord();
 				let j = i + 1;

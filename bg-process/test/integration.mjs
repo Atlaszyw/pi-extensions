@@ -11,7 +11,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
@@ -654,9 +654,11 @@ test("/ps list works without a TUI, and ending the session kills running process
 		await pi.stop();
 	}
 	await eventually(() => !alive(pid), 5000, "sleeper to die with the session");
-	const logs = pi.toolResults()[0].details.processes[0].logPath;
-	assert.ok(existsSync(logs), "the log outlives the session");
-	assert.equal(dirname(dirname(realpathSync(logs))), join(realpathSync(workDir), ".pi", "log"));
+	// It ran with a log in the temp dir; the session's end moved it to .pi/log of the session's folder.
+	const live = pi.toolResults()[0].details.processes[0].logPath;
+	assert.ok(!live.startsWith(workDir) && !live.startsWith(realpathSync(workDir)), "the running log was outside the project");
+	assert.ok(!existsSync(dirname(live)), "the temp dir is gone");
+	assert.ok(existsSync(join(workDir, ".pi", "log", basename(dirname(live)), "p1.log")), "the log outlives the session");
 });
 
 test("children left behind by a finished command are reported and die with the session", async () => {
@@ -724,6 +726,7 @@ test("a redirect to a file is pointed out to the model, not in the tool box", as
 	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "1" });
 	try {
 		await pi.prompt("REDIRECT_START");
+		assert.match(requests[0].all, /--exclude-dir=\.pi/, "the model is told to leave kept logs out of searches");
 		let r = pi.toolResults().at(-1);
 		assertHint(r, /out\.txt by shell redirection/);
 		await pi.prompt("BASHREDIRECT");
