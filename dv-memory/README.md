@@ -26,6 +26,8 @@ pi install ~/Projects/pi-extensions/dv-memory
 
 `<agentDir>` 是 pi 的配置目录（`PI_CODING_AGENT_DIR`，默认 `~/.pi/agent`）。种子类别固定 7 个：`tb`、`stimulus`、`coverage`、`debug`、`bugs`、`regression`、`process`；自己写的记忆类别可以是别的小写词。
 
+文件名必须是 `<name>.md`，和 frontmatter 里的 `name` 一致，手写或手改的文件也一样：`write`、`delete` 都按 `<name>.md` 找文件，所以文件名对不上的文件算解析错误，不会加载，`/memory` 概况里会列出来。
+
 项目的判定：从当前目录往上找第一个含 `.git` 的目录，找不到就用当前目录。`<key>` 是这个项目根路径的编码，规则和 pi 的会话目录一样：去掉开头的 `/`，路径里的 `/`、`\`、`:` 换成 `-`，前后各加 `--`。例如 `/home/me/chips/uart` 对应 `--home-me-chips-uart--`。项目目录里还有一个 `PROJECT` 文件，记着这个项目的根路径，方便人找。
 
 **项目仓库里的 `.pi/memory/` 不读也不写。** 原因有两个：
@@ -43,7 +45,7 @@ pi install ~/Projects/pi-extensions/dv-memory
 
 ### 记忆索引（`dv_memory`）
 
-每一轮开始前重建，所以刚写的记忆下一轮就能在索引里看到。索引按类别分组，每行 `- <name>：<摘要>`，自己写的记忆带 `〔全局〕` 或 `〔项目〕` 标记。总长受预算限制（`PI_DV_MEMORY_INDEX_CHARS`，默认 12000 个字符），装不下时依次降级：
+每一轮开始前重建，所以刚写的记忆下一轮就能在索引里看到。索引按类别分组，每行 `- <name>：<摘要>`，自己写的记忆带 `〔全局〕` 或 `〔项目〕` 标记。总长受预算限制（`PI_DV_MEMORY_INDEX_CHARS`，默认 16000 个字符），装不下时依次降级：
 
 | 级别 | 内容 |
 |---|---|
@@ -51,7 +53,7 @@ pi install ~/Projects/pi-extensions/dv-memory
 | 2 | 种子只留名称（逗号分隔），全局和项目记忆仍带摘要 |
 | 3 | 种子只给每个类别的条数，并提示用 `memory search` 检索（只开了 `read` 时提示用 `ls`）；全局和项目记忆仍带摘要 |
 
-种子、全局、项目记忆共用这一份预算。现在 143 条种子在级别 1 下是 11397 个字符，离 12000 只差六百字符：再加十来条自己的记忆，种子就会降到级别 2（只剩名称，agent 要靠 `memory search` 和名称猜）。记忆写多了，可以调大 `PI_DV_MEMORY_INDEX_CHARS`，或者清理不再有用的记忆。`/memory` 会显示当前级别和字符数。
+种子、全局、项目记忆共用这一份预算。现在 143 条种子在级别 1 下是 11397 个字符，种子最多只能占 12000（`seed.test.ts` 检查），默认预算 16000 里剩下的约 4600 个字符留给自己的记忆：一条摘要写满 60 字、名称 35 个字符左右（种子名称的平均长度）的记忆在索引里占 103 个字符，大约还能放 44 条（名称 20 个字符时约 52 条），再多种子就会降到级别 2（只剩名称，agent 要靠 `memory search` 和名称猜）。记忆写多了，可以调大 `PI_DV_MEMORY_INDEX_CHARS`，或者清理不再有用的记忆。`/memory` 会显示当前级别和字符数。
 
 索引怎么告诉模型读全文，取决于当前开着的工具：有 `memory` 就用 `memory` 工具；没有 `memory` 但有 `read`，就给出三个作用域的目录，让模型用 `read` 读文件；两个都没有，就不注入索引。
 
@@ -64,9 +66,9 @@ pi install ~/Projects/pi-extensions/dv-memory
 | action | 作用 | 主要参数 |
 |---|---|---|
 | `search` | 按关键词检索，返回 `<name>〔作用域〕[<类别>] <摘要>`，每行一条；空 `query` 列出全部 | `query`（空格分隔），可选 `category`、`limit`（默认 10） |
-| `read` | 读全文（带作用域标题和文件原文），可一次读多条；没有时提示相近的名称 | `names` |
+| `read` | 读全文（带作用域标题和文件原文），可一次读多条；没有时提示相近的名称 | `names`（和 `write` 一样规整，`AXI Bridge` 即 `axi-bridge`） |
 | `write` | 新建或覆盖全局/项目记忆，同名即覆盖 | `scope`（`global` 或 `project`）、`name`、`description`、`category`、`body`，可选 `tags`、`source` |
-| `delete` | 删除全局/项目记忆 | `scope`、`name` |
+| `delete` | 删除全局/项目记忆 | `scope`、`name`（同样规整） |
 
 检索按词打分：name 命中 +3，摘要或标签命中 +2，正文命中 +1；英文按单词（2 个字符以上），中文按相邻两字。种子只读，不能 `write` 或 `delete`，要改就在全局或项目里写同名记忆。
 
@@ -74,6 +76,7 @@ pi install ~/Projects/pi-extensions/dv-memory
 
 - `name` 只能是小写字母、数字和连字符（最长 64，会把空格等规整成连字符，不能用中文）；
 - `description` 一行，最多 60 个字符，会进索引；`category` 小写字母、数字、连字符；
+- `description`、`source`、`tags` 首尾是同一种引号时，中间不能再有另一种引号（这种值存进 frontmatter 后读不回原样）；
 - `body` 不能为空，建议写成 `**规则**`、`**原因**`、`**怎么用**` 三段；
 - 工具说明里要求 agent 只写经过验证、不显而易见的教训和用户的纠正，写之前先 `search`，已有相近条目就用同名覆盖；一条只写一件事。
 
@@ -82,9 +85,9 @@ pi install ~/Projects/pi-extensions/dv-memory
 `write` 会拒绝带这些内容的记忆，并在错误里列出命中的片段，要求去掉具体值后重写：
 
 - license 服务器，`端口@主机` 的写法（例如 `27000@host`）；
-- IPv4 地址；
+- IPv4 地址（`§16.12.1.2` 这样的 LRM 章节号不算）；
 - `LM_LICENSE_FILE`、`SNPSLMD_LICENSE_FILE` 这类 `*LICENSE_FILE` 赋值（`=`、`:`，或 csh 的 `setenv`）；
-- `password`、`passwd`、`pwd`、`token`、`secret`、`api_key` 后面跟 `:` 或 `=` 和一个值。
+- `password`、`passwd`、`pwd`、`token`、`secret`、`api_key`、`密码`、`口令` 后面跟 `:`、`：` 或 `=` 和一个值。
 
 这是正则检查，只拦明显的写法。检查的是 `write` 的字段（name、description、category、tags、source、body）；用户自己手写的文件不检查。
 
@@ -103,11 +106,11 @@ pi install ~/Projects/pi-extensions/dv-memory
 |---|---|
 | `PI_DV_MEMORY=0` | 扩展什么也不注册：没有人设、索引、`memory` 工具和 `/memory` |
 | `PI_DV_PERSONA=0` | 不注入人设，索引和工具照常 |
-| `PI_DV_MEMORY_INDEX_CHARS` | 索引的字符预算，默认 12000 |
+| `PI_DV_MEMORY_INDEX_CHARS` | 索引的字符预算，默认 16000；不是正整数时用默认值 |
 
 ## 改人设、加种子
 
-**人设**：直接编辑 `persona.md`，整个文件作为 `dv_persona` 放进系统提示，下一轮生效。它每轮都占上下文，写短、写准则不写百科。
+**人设**：直接编辑 `persona.md`，整个文件作为 `dv_persona` 放进系统提示；每轮开始前重新读取，所以下一轮生效（文件删掉或读不了就不注入人设）。它每轮都占上下文，写短、写准则不写百科。
 
 **种子**：在 `memory/<类别>/` 下新建 `<name>.md`，类别是上面的 7 个之一，文件名要和 `name` 一致：
 
@@ -127,15 +130,15 @@ source: 出处（书、文章、文档，不能为空）
 **怎么用**：……
 ```
 
-然后运行 `node --test test/seed.test.ts`，它检查所有种子：能解析、`source` 不空、类别和路径对得上、摘要不超过 60 个字符且单行、正文有 `**规则**`/`**原因**`/`**怎么用**`、不含敏感信息、目录里只有 `.md`，以及种子索引在默认预算内仍是级别 1。加得多了最后一条会失败，这时要合并或删掉不重要的种子，而不是调大预算。
+然后运行 `node --test test/seed.test.ts`，它检查所有种子：能解析、`source` 不空、类别和路径对得上、摘要不超过 60 个字符且单行、正文有 `**规则**`/`**原因**`/`**怎么用**`、不含敏感信息、目录里只有 `.md`，以及种子索引在 12000 个字符的种子上限内仍是级别 1（默认预算 16000，多出的部分留给自己写的记忆）。加得多了最后一条会失败，这时要合并或删掉不重要的种子，而不是放宽这个上限。
 
 种子的来源和取舍记在 `docs/dv-memory-research/`（`tb-construction.md`、`stimulus-coverage.md`、`debug-regression.md`、`senior-mindset.md`）：每条种子的 `source` 对应这里的调研。
 
 ## 测试
 
 ```sh
-npm test                    # store.test.ts（解析、读写、检索、索引分级、敏感信息）和 seed.test.ts（种子校验），不需要 pi
-npm run test:integration    # 真实 pi（RPC 模式）+ 本地模拟模型：人设和索引进系统提示、memory 工具、写入后下一轮索引更新、项目仓库的 .pi/memory/ 不被读取、子代理没有人设、只开 read 时索引改用目录说明、PI_DV_MEMORY=0
+npm test                    # store.test.ts（解析、读写、检索、索引分级、敏感信息、文件名校验）和 seed.test.ts（种子校验），不需要 pi
+npm run test:integration    # 真实 pi（RPC 模式）+ 本地模拟模型：人设和索引进系统提示、memory 工具（含名称规整、未命中时的相近名称）、写入后下一轮索引更新、改 persona.md 下一轮生效、项目仓库的 .pi/memory/ 不被读取、子代理没有人设、只开 read 时索引改用目录说明、PI_DV_MEMORY=0、索引预算的环境变量、/memory 列出文件名不对的文件
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。

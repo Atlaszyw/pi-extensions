@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 
 import {
@@ -85,6 +85,23 @@ test("serializeMemory round-trips", () => {
 	assert.doesNotMatch(bare, /^source:/m);
 });
 
+test("parseMemory strips only a clean pair of quotes", () => {
+	const m = parseMemory(`---\nname: "x"\ndescription: "foo" 和 "bar"\ncategory: 'tb'\ntags: ["a", '"b"', c"d"]\nsource: "s"\n---\n\nb\n`, "/p/x.md", "global");
+	assert.equal(m.name, "x");
+	assert.equal(m.description, '"foo" 和 "bar"');
+	assert.equal(m.category, "tb");
+	assert.deepEqual(m.tags, ["a", '"b"', 'c"d"']);
+	assert.equal(m.source, "s");
+});
+
+test("serializeMemory round-trips quoted values", () => {
+	for (const v of ['"foo" 和 "bar"', '"foo"', "'foo'", "''", `"a" 'b'`, `'it's'`]) {
+		const m = { name: "x", description: v, category: "tb", tags: [v, "plain"], source: v, body: "b" };
+		const back = parseMemory(serializeMemory(m), "/p/x.md", "global");
+		assert.deepEqual([back.description, back.tags, back.source], [v, [v, "plain"], v], v);
+	}
+});
+
 test("loadMemories applies project > global > seed", () => {
 	const roots = rootsIn(mkdtempSync(join(root, "load-")));
 	put(join(roots.seed, "tb", "a.md"), file("a"));
@@ -110,6 +127,32 @@ test("loadMemories reports same-scope duplicates", () => {
 	assert.equal(res.memories.length, 1);
 	// sorted readdir: debug/ is read before tb/, so it is the one kept
 	assert.equal(res.memories[0].category, "debug");
+});
+
+test("loadMemories rejects a file not named <name>.md", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "fname-")));
+	put(join(roots.seed, "tb", "s-file.md"), file("s-name"));
+	put(join(roots.global, "a-notes.md"), file("zz-thing"));
+	put(join(roots.project, "p-file.md"), file("p-name"));
+	put(join(roots.project, "ok.md"), file("ok"));
+	const res = loadMemories(roots);
+	assert.deepEqual(res.memories.map((m) => m.name), ["ok"]);
+	const errors = Object.fromEntries(res.errors.map((e) => [basename(e.path), e.error]));
+	assert.deepEqual(Object.keys(errors).sort(), ["a-notes.md", "p-file.md", "s-file.md"]);
+	assert.match(errors["a-notes.md"], /zz-thing\.md/);
+});
+
+test("write and delete agree with the index when a file is misnamed", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "misnamed-")));
+	put(join(roots.global, "a-notes.md"), file("zz-thing"));
+	assert.equal(deleteMemory(roots, "global", "zz-thing"), false);
+	writeMemory(roots, "global", { ...input, name: "zz-thing" });
+	const res = loadMemories(roots);
+	assert.deepEqual(res.memories.map((m) => [m.name, basename(m.path)]), [["zz-thing", "zz-thing.md"]]);
+	assert.deepEqual(res.errors.map((e) => basename(e.path)), ["a-notes.md"]);
+	assert.equal(deleteMemory(roots, "global", "zz-thing"), true);
+	assert.deepEqual(loadMemories(roots).memories, []);
+	assert.ok(existsSync(join(roots.global, "a-notes.md")), "the misnamed file is left alone");
 });
 
 test("loadMemories tolerates missing dirs", () => {
@@ -195,10 +238,18 @@ test("renderIndex via tool tells how to read", () => {
 
 test("renderIndex via read gives directories", () => {
 	const text = renderIndex(smallSet, "read", indexRoots, 100000).text;
-	assert.match(text, /全文用 read 工具读/);
+	assert.match(text, /相关的用 read 工具读全文/);
 	assert.ok(text.includes("/S/<类别>/<名称>.md"));
 	assert.ok(text.includes("/G/<名称>.md"));
 	assert.ok(text.includes("/P/<名称>.md"));
+});
+
+test("renderIndex via read never mentions the memory tool", () => {
+	for (const budget of [100000, 200]) {
+		const text = renderIndex(bigSet, "read", indexRoots, budget).text;
+		assert.doesNotMatch(text, /memory 工具/, `budget ${budget}`);
+		assert.doesNotMatch(text, /memory search/, `budget ${budget}`);
+	}
 });
 
 test("renderIndex degrades to names", () => {
@@ -269,6 +320,17 @@ test("findSensitive hits values only", () => {
 	}
 });
 
+test("findSensitive knows full-width colons, 密码/口令 and LRM section numbers", () => {
+	assert.deepEqual(findSensitive("密码：hunter2"), ["密码：hunter2"]);
+	assert.deepEqual(findSensitive("登录 password：hunter2"), ["password：hunter2"]);
+	assert.deepEqual(findSensitive("口令=abc"), ["口令=abc"]);
+	assert.deepEqual(findSensitive("服务器 口令 : abc"), ["口令 : abc"]);
+	for (const t of ["见 IEEE 1800-2017 §16.12.1.2", "LRM § 16.12.1.2 的 vacuous 规则", "密码学", "口令不要写进记忆"]) {
+		assert.deepEqual(findSensitive(t), [], t);
+	}
+	assert.deepEqual(findSensitive("§16.12 之后 10.0.3.17"), ["10.0.3.17"]);
+});
+
 const input = { name: "my-note", description: "简述", category: "tb", body: "正文", tags: ["a", "b"], source: "s" };
 
 test("writeMemory creates then overwrites", () => {
@@ -299,6 +361,10 @@ test("writeMemory rejects bad input", () => {
 	bad({ tags: ["a\nb"] }, /tags/);
 	bad({ tags: ["a,b"] }, /tags/);
 	bad({ tags: ["[a]"] }, /tags/);
+	// quoted as a whole and holding the other quote: no frontmatter form reads back as written
+	bad({ description: `"it's"` }, /description/);
+	bad({ source: `'say "hi"'` }, /source/);
+	bad({ tags: [`"it's"`] }, /tags/);
 	assert.throws(() => writeMemory(roots, "global", { ...input, body: "license 27000@lic-server" }), /27000@lic-server/);
 	assert.equal(existsSync(roots.global), false);
 });

@@ -1,6 +1,6 @@
 /** Memory files: parsing, serializing and loading across the seed, global and project scopes. Node built-ins only. */
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 export type Scope = "seed" | "global" | "project";
 export type WritableScope = "global" | "project";
@@ -37,10 +37,17 @@ export interface LoadResult {
 	errors: { path: string; error: string }[];
 }
 
-/** Strips one pair of matching quotes. */
+/** Strips one pair of matching quotes, unless that quote also occurs inside (`"a" 和 "b"` stays as it is). */
 function unquote(s: string): string {
 	const m = /^(["'])(.*)\1$/.exec(s);
-	return m ? m[2] : s;
+	return m && !m[2].includes(m[1]) ? m[2] : s;
+}
+
+/** The frontmatter form of a value: wrapped in the other quote if unquote would strip its own. */
+function quote(v: string): string {
+	if (unquote(v) === v) return v;
+	const q = v[0] === '"' ? "'" : '"';
+	return `${q}${v}${q}`;
 }
 
 /** Parses a memory file; throws Error with a Chinese reason. */
@@ -87,9 +94,9 @@ export function parseMemory(text: string, path: string, scope: Scope): Memory {
 }
 
 export function serializeMemory(m: Pick<Memory, "name" | "description" | "category" | "tags" | "source" | "body">): string {
-	const head = [`name: ${m.name}`, `description: ${m.description}`, `category: ${m.category}`];
-	if (m.tags.length) head.push(`tags: [${m.tags.join(", ")}]`);
-	if (m.source) head.push(`source: ${m.source}`);
+	const head = [`name: ${m.name}`, `description: ${quote(m.description)}`, `category: ${m.category}`];
+	if (m.tags.length) head.push(`tags: [${m.tags.map(quote).join(", ")}]`);
+	if (m.source) head.push(`source: ${quote(m.source)}`);
 	return `---\n${head.join("\n")}\n---\n\n${m.body.trim()}\n`;
 }
 
@@ -104,13 +111,17 @@ function listDir(dir: string, dirs: boolean): string[] {
 	}
 }
 
-/** Reads the memories of one scope; duplicates of a name inside the scope are errors and the first is kept. */
+/**
+ * Reads the memories of one scope. A file not named `<name>.md` is an error, not a memory (write and
+ * delete go by that file name); duplicates of a name inside the scope are errors and the first is kept.
+ */
 function loadScope(dir: string, scope: Scope, errors: LoadResult["errors"]): Map<string, Memory> {
 	const files = scope === "seed" ? listDir(dir, true).flatMap((d) => listDir(join(dir, d), false).map((f) => join(dir, d, f))) : listDir(dir, false).map((f) => join(dir, f));
 	const out = new Map<string, Memory>();
 	for (const path of files) {
 		try {
 			const m = parseMemory(readFileSync(path, "utf8"), path, scope);
+			if (basename(path) !== `${m.name}.md`) throw new Error(`文件名和 name 不一致：name 是 ${m.name}，文件应叫 ${m.name}.md`);
 			const prev = out.get(m.name);
 			if (prev) errors.push({ path, error: `${scope} 范围内 name 重复：${m.name}（已保留 ${prev.path}）` });
 			else out.set(m.name, m);
@@ -184,11 +195,11 @@ export type ReadVia = "tool" | "read";
 const SCOPE_MARK: Record<Scope, string> = { seed: "", global: "〔全局〕", project: "〔项目〕" };
 
 function indexHeader(via: ReadVia, roots: Roots): string {
-	const head = "以下是你积累的 DV 验证经验索引（名称：摘要）。动手前先看这里，相关的用 memory 工具 read 读全文（可一次读多条）；";
+	const head = "以下是你积累的 DV 验证经验索引（名称：摘要）。动手前先看这里，";
 	const tail = "〔项目〕〔全局〕是你或用户写入的记忆，优先于种子经验。";
 	return via === "tool"
-		? `${head}索引里没有的用 memory search 检索。${tail}`
-		: `${head}全文用 read 工具读：种子 ${roots.seed}/<类别>/<名称>.md，全局 ${roots.global}/<名称>.md，项目 ${roots.project}/<名称>.md。${tail}`;
+		? `${head}相关的用 memory 工具 read 读全文（可一次读多条）；索引里没有的用 memory search 检索。${tail}`
+		: `${head}相关的用 read 工具读全文：种子 ${roots.seed}/<类别>/<名称>.md，全局 ${roots.global}/<名称>.md，项目 ${roots.project}/<名称>.md。${tail}`;
 }
 
 /** Memories grouped by category, in the order they first appear (loadMemories already sorts them). */
@@ -289,10 +300,11 @@ export function normalizeName(raw: string): string {
 
 const SENSITIVE_RES: RegExp[] = [
 	/\b\d{2,5}@[A-Za-z0-9][\w.-]*/g,
-	/\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
+	// IPv4, but not LRM section numbers such as §16.12.1.2
+	/(?<!§ ?)\b(?:\d{1,3}\.){3}\d{1,3}\b/g,
 	/\b[A-Z_]*LICENSE_FILE\s*[=:]\s*\S+/g,
 	/\bsetenv\s+[A-Z_]*LICENSE_FILE\s+\S+/g,
-	/\b(?:password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*\S+/gi,
+	/(?:\b(?:password|passwd|pwd|token|secret|api[_-]?key)|密码|口令)\s*[:=：]\s*\S+/gi,
 ];
 
 /** The fragments of text that look like license servers, IPs or credentials. */
@@ -304,6 +316,7 @@ export function findSensitive(text: string): string[] {
 function singleLine(field: string, value: string | undefined): string {
 	const v = (value ?? "").trim();
 	if (/[\r\n]/.test(v)) throw new Error(`${field} 不能含换行`);
+	if (unquote(quote(v)) !== v) throw new Error(`${field} 首尾是同一种引号时，中间不能再有另一种引号`);
 	return v;
 }
 

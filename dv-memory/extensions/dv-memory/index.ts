@@ -10,14 +10,15 @@
  * Memories are markdown files with frontmatter (store.ts), in three scopes: seed (read-only,
  * <package>/memory/<category>/), global (<agent dir>/memory/global/) and project
  * (<agent dir>/memory/projects/<key>/). A project's own .pi/memory/ is never read.
- * Both sections are rebuilt before every run, so new memories show up on the next turn.
+ * Both sections are rebuilt before every run (persona.md is read again too), so new memories and
+ * persona edits show up on the next turn.
  *
  * Imports only node built-ins and modules pi itself provides (pi-ai, pi-tui, typebox).
  *
  * Environment:
  *   PI_DV_MEMORY=0                  the extension registers nothing
  *   PI_DV_PERSONA=0                 no persona, only the index
- *   PI_DV_MEMORY_INDEX_CHARS=12000  character budget of the index
+ *   PI_DV_MEMORY_INDEX_CHARS=16000  character budget of the index
  *   PI_SUBAGENT_DEPTH               > 0 in subagents (set by the subagents package): no persona
  */
 import { readFileSync } from "node:fs";
@@ -34,6 +35,7 @@ import {
 	loadMemories,
 	type Memory,
 	memoryRoots,
+	normalizeName,
 	queryTokens,
 	type ReadVia,
 	renderIndex,
@@ -49,15 +51,16 @@ const TOOL = "memory";
 const PACKAGE_DIR = fileURLToPath(new URL("../..", import.meta.url));
 /** PI_DV_MEMORY_SEED_DIR is for tests only. */
 const SEED_DIR = process.env.PI_DV_MEMORY_SEED_DIR || join(PACKAGE_DIR, "memory");
-const INDEX_CHARS = positiveInt(process.env.PI_DV_MEMORY_INDEX_CHARS, 12000);
+const INDEX_CHARS = positiveInt(process.env.PI_DV_MEMORY_INDEX_CHARS, 16000);
 const IS_SUBAGENT = (Number.parseInt(process.env.PI_SUBAGENT_DEPTH ?? "", 10) || 0) > 0;
 
 const SCOPE_LABEL: Record<Scope, string> = { seed: "种子", global: "全局", project: "项目" };
 const NO_MATCH = "没有匹配的记忆";
 
+/** The whole string as a positive integer, else the fallback ("12000abc" and "2.5" are not). */
 function positiveInt(raw: string | undefined, fallback: number): number {
-	const n = Number.parseInt(raw ?? "", 10);
-	return Number.isFinite(n) && n > 0 ? n : fallback;
+	const n = Number(raw);
+	return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
 /** persona.md, or undefined if it cannot be read. */
@@ -87,8 +90,10 @@ function fullText(m: Memory): string {
 	return `# ${m.name}〔${SCOPE_LABEL[m.scope]}〕\n${readFileSync(m.path, "utf8").trimEnd()}`;
 }
 
+/** `未找到 <name>` and up to three near names; a kebab-case name is searched word by word. */
 function notFoundText(memories: Memory[], name: string): string {
-	const near = queryTokens(name).length ? searchMemories(memories, name).slice(0, 3) : [];
+	const query = name.replace(/-/g, " ");
+	const near = queryTokens(query).length ? searchMemories(memories, query).slice(0, 3) : [];
 	return `未找到 ${name}${near.length ? `；相近：${near.map((h) => h.memory.name).join(", ")}` : ""}`;
 }
 
@@ -139,12 +144,14 @@ function need(p: Params, keys: (keyof Params)[]): void {
 
 export default function (pi: ExtensionAPI) {
 	if (process.env.PI_DV_MEMORY === "0") return;
-	const persona = process.env.PI_DV_PERSONA === "0" || IS_SUBAGENT ? undefined : readPersona();
+	const withPersona = process.env.PI_DV_PERSONA !== "0" && !IS_SUBAGENT;
 
 	// ------------------------------------------------------------ system prompt
 
 	pi.on("before_agent_start", (event, ctx) => {
 		const { sections, selectedTools } = event.systemPromptOptions;
+		// Read every run, so persona.md edits take effect on the next turn.
+		const persona = withPersona ? readPersona() : undefined;
 		if (persona) sections.dv_persona = persona;
 		else delete sections.dv_persona;
 
@@ -184,7 +191,13 @@ export default function (pi: ExtensionAPI) {
 				case "read": {
 					need(p, ["names"]);
 					const { memories } = loadMemories(roots);
-					const parts = p.names!.map((name) => {
+					const parts = p.names!.map((raw) => {
+						let name: string;
+						try {
+							name = normalizeName(raw);
+						} catch (e) {
+							return `${raw}：${e instanceof Error ? e.message : String(e)}`;
+						}
 						const m = memories.find((x) => x.name === name);
 						return m ? fullText(m) : notFoundText(memories, name);
 					});
@@ -206,8 +219,9 @@ export default function (pi: ExtensionAPI) {
 
 				case "delete": {
 					need(p, ["scope", "name"]);
-					if (!deleteMemory(roots, p.scope!, p.name!)) throw new Error(`没有${SCOPE_LABEL[p.scope!]}记忆 ${p.name}`);
-					return result(`已删除${SCOPE_LABEL[p.scope!]}记忆 ${p.name}`);
+					const name = normalizeName(p.name!);
+					if (!deleteMemory(roots, p.scope!, name)) throw new Error(`没有${SCOPE_LABEL[p.scope!]}记忆 ${name}`);
+					return result(`已删除${SCOPE_LABEL[p.scope!]}记忆 ${name}`);
 				}
 
 				default:

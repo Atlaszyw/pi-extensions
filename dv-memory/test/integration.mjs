@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -30,7 +30,7 @@ const SEED_TEXT =
 /** keyword in the user prompt -> [tool name, arguments] */
 const SCRIPT = {
 	MEMSEARCH: ["memory", { action: "search", query: "objection" }],
-	MEMREAD: ["memory", { action: "read", names: ["objection-drain", "no-such-memory"] }],
+	MEMREAD: ["memory", { action: "read", names: ["objection-drain", "no-such-memory", "drain-objection", "Objection Drain", "复位经验"] }],
 	MEMWRITE: [
 		"memory",
 		{
@@ -43,6 +43,8 @@ const SCRIPT = {
 		},
 	],
 	MEMLEAK: ["memory", { action: "write", scope: "global", name: "lic", description: "x", category: "tool", body: "用 27000@lic-server" }],
+	MEMDELETE: ["memory", { action: "delete", scope: "project", name: "AXI Bridge ID Reset" }],
+	MEMBADDEL: ["memory", { action: "delete", scope: "project", name: "复位经验" }],
 };
 
 /** @type {{ role: string, last: string, all: string, tools: string[] }[]} */
@@ -142,7 +144,7 @@ after(() => {
 /** Variables of the surrounding shell that would change what the extension does. */
 const CLEARED_ENV = ["PI_DV_MEMORY", "PI_DV_PERSONA", "PI_DV_MEMORY_INDEX_CHARS", "PI_SUBAGENT_DEPTH"];
 
-function startPi(env = {}, extraArgs = []) {
+function startPi(env = {}, extraArgs = [], extension = EXTENSION) {
 	const baseEnv = { ...process.env, PI_DV_MEMORY_SEED_DIR: seedDir };
 	for (const k of CLEARED_ENV) delete baseEnv[k];
 	const child = spawn(
@@ -158,7 +160,7 @@ function startPi(env = {}, extraArgs = []) {
 			"--session-dir",
 			join(agentDir, "sessions"),
 			"-e",
-			EXTENSION,
+			extension,
 			"--model",
 			"mock/main",
 		],
@@ -260,7 +262,12 @@ test("memory search and read work", async () => {
 		const read = pi.toolResults().at(-1);
 		assert.equal(read.isError, false, read.text);
 		assert.ok(read.text.includes(SEED_TEXT.trim()), read.text);
-		assert.match(read.text, /未找到 no-such-memory/);
+		assert.match(read.text, /^未找到 no-such-memory$/m);
+		// a kebab-case miss is searched word by word
+		assert.match(read.text, /^未找到 drain-objection；相近：objection-drain$/m);
+		// names are normalised like write does: "Objection Drain" is objection-drain
+		assert.equal(read.text.split("# objection-drain〔种子〕").length - 1, 2, read.text);
+		assert.match(read.text, /^复位经验：name 只能由小写字母、数字和连字符组成/m);
 	} finally {
 		await pi.stop();
 	}
@@ -281,6 +288,29 @@ test("written memory shows up next turn", async () => {
 		const next = requests.slice(before).find((r) => r.last === "hello");
 		assert.ok(next, "the next prompt reached the model");
 		assert.ok(next.all.includes("axi-bridge-id-reset〔项目〕"), next.all);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("memory delete normalises the name", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("MEMWRITE");
+		const file = join(agentDir, "memory", "projects", projectKey(realpathSync(workDir)), "axi-bridge-id-reset.md");
+		assert.ok(existsSync(file), `${file} exists`);
+
+		await pi.prompt("MEMBADDEL");
+		const bad = pi.toolResults().at(-1);
+		assert.equal(bad.isError, true, bad.text);
+		assert.match(bad.text, /name 只能由小写字母、数字和连字符组成/);
+
+		await pi.prompt("MEMDELETE");
+		const del = pi.toolResults().at(-1);
+		assert.equal(del.isError, false, del.text);
+		assert.equal(del.text, "已删除项目记忆 axi-bridge-id-reset");
+		assert.equal(existsSync(file), false);
 	} finally {
 		await pi.stop();
 	}
@@ -322,7 +352,8 @@ test("subagent gets index without persona", async () => {
 test("read-only tool set uses directories", async () => {
 	const req = await firstRequest({}, ["--tools", "read"]);
 	assert.ok(!req.tools.includes("memory"), `tools: ${req.tools.join(", ")}`);
-	assert.ok(req.all.includes("全文用 read 工具读"));
+	assert.ok(req.all.includes("相关的用 read 工具读全文"));
+	assert.ok(!req.all.includes("memory 工具"), "the model is not told to use a tool it does not have");
 	assert.ok(req.all.includes(seedDir), `the seed directory ${seedDir} is named`);
 });
 
@@ -340,13 +371,70 @@ test("PI_DV_PERSONA=0 keeps the index", async () => {
 	assert.ok(!req.all.includes("<dv_persona>"));
 });
 
-test("/memory reports counts", async () => {
-	const pi = startPi();
+test("persona.md is read before every run", async () => {
+	// A copy of the extension, so that its persona.md (next to the package root) can be edited.
+	const pkg = mkdtempSync(join(tmpdir(), "dvm-pkg-"));
+	const ext = join(pkg, "extensions", "dv-memory");
+	mkdirSync(ext, { recursive: true });
+	for (const f of ["index.ts", "store.ts"]) copyFileSync(join(ROOT, "extensions", "dv-memory", f), join(ext, f));
+	const persona = join(pkg, "persona.md");
+	writeFileSync(persona, "PERSONA-ONE\n");
+	requests = [];
+	const pi = startPi({}, [], join(ext, "index.ts"));
+	const hello = async () => {
+		const before = requests.length;
+		await pi.prompt("hello");
+		const req = requests.slice(before).find((r) => r.last === "hello");
+		assert.ok(req, "the prompt reached the model");
+		return req.all;
+	};
 	try {
-		await pi.prompt("/memory");
-		const note = await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify");
-		assert.match(note.message, /种子 1 条/);
+		assert.ok((await hello()).includes("PERSONA-ONE"));
+
+		writeFileSync(persona, "PERSONA-TWO\n");
+		const edited = await hello();
+		assert.ok(edited.includes("PERSONA-TWO"), "the edit shows up next run");
+		assert.ok(!edited.includes("PERSONA-ONE"), "the old persona is gone");
+
+		rmSync(persona);
+		const missing = await hello();
+		assert.ok(!missing.includes("<dv_persona>"), "no persona file, no persona");
+		assert.ok(missing.includes("<dv_memory>"), "the index is still there");
 	} finally {
 		await pi.stop();
+		rmSync(pkg, { recursive: true, force: true });
+	}
+});
+
+/** Starts pi with `env` and returns what /memory says. */
+async function memorySummary(env = {}) {
+	const pi = startPi(env);
+	try {
+		await pi.prompt("/memory");
+		return (await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify")).message;
+	} finally {
+		await pi.stop();
+	}
+}
+
+test("PI_DV_MEMORY_INDEX_CHARS: default 16000, malformed values fall back", async () => {
+	for (const [raw, budget] of [[undefined, 16000], ["20000", 20000], ["1e4", 10000], ["12000abc", 16000], ["2.5", 16000], ["0", 16000]]) {
+		const note = await memorySummary(raw === undefined ? {} : { PI_DV_MEMORY_INDEX_CHARS: raw });
+		assert.ok(note.includes(`（预算 ${budget}）`), `${raw}: ${note}`);
+	}
+});
+
+test("/memory reports counts and misnamed files", async () => {
+	const misnamed = join(agentDir, "memory", "global", "a-notes.md");
+	mkdirSync(dirname(misnamed), { recursive: true });
+	writeFileSync(misnamed, "---\nname: zz-thing\ndescription: d\ncategory: tb\n---\n\nb\n");
+	try {
+		const note = await memorySummary();
+		assert.match(note, /种子 1 条/);
+		assert.match(note, /全局 0 条/);
+		assert.match(note, /解析出错 1 个文件/);
+		assert.ok(note.includes("a-notes.md：文件名和 name 不一致：name 是 zz-thing，文件应叫 zz-thing.md"), note);
+	} finally {
+		rmSync(misnamed);
 	}
 });

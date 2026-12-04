@@ -44,8 +44,9 @@ test("seed dir holds only .md files", () => {
 	walk(seedDir);
 });
 
-test("seed index fits the default budget", () => {
+// The default budget is 16000; seeds get at most 12000 of it, the rest is left for global and project memories.
+test("seeds fit the 12000-char seed cap", () => {
 	const full = renderIndex(result.memories, "tool", roots, Infinity).text.length;
 	const r = renderIndex(result.memories, "tool", roots, 12000);
-	assert.equal(r.level, 1, `level-1 seed index is ${full} chars, over 12000; rendered at level ${r.level}`);
+	assert.equal(r.level, 1, `level-1 seed index is ${full} chars, over the 12000 seed cap; rendered at level ${r.level}`);
 });
