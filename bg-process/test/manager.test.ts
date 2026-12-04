@@ -1,8 +1,9 @@
 /** Unit tests of the process manager (plain node, no pi): node --test test/manager.test.ts */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 
 import {
@@ -10,6 +11,7 @@ import {
 	compilePattern,
 	describeStatus,
 	defaultName,
+	detectOutputRedirect,
 	detectShellBackground,
 	LIMITS,
 	parseInterval,
@@ -79,6 +81,8 @@ test("detectShellBackground flags real background jobs only", () => {
 		"out=$(sleep 9 &)",
 		"if true; then server & fi",
 		"cat <<EOF > f\nbody\nEOF\nserver &",
+		"2>/dev/null nohup ./x",
+		"nohup>log ./x",
 	];
 	for (const cmd of flagged) assert.ok(detectShellBackground(cmd), `should flag: ${cmd}`);
 
@@ -114,6 +118,51 @@ test("detectShellBackground flags real background jobs only", () => {
 		"echo `date &`",
 	];
 	for (const cmd of fine) assert.equal(detectShellBackground(cmd), undefined, `should allow: ${cmd}`);
+});
+
+test("detectOutputRedirect finds files that take a command's stdout", () => {
+	const cases: [string, string[]][] = [
+		["./sim > sim.log 2>&1", ["sim.log"]],
+		["make >> build.log", ["build.log"]],
+		["npm test &> out.txt", ["out.txt"]],
+		["npm test &>> out.txt", ["out.txt"]],
+		["cmd 1> o.txt 2> e.txt", ["o.txt"]],
+		["cd dir && ./run.sh >| run.log", ["run.log"]],
+		['python sim.py > "my log.txt"', ['"my log.txt"']],
+		["./sim>sim.log", ["sim.log"]],
+		["(./a > a.log; ./b)", ["a.log"]],
+		["a > x.log; b >> x.log", ["x.log"]],
+		["cat > run.sh <<'EOF'\necho hi > inner.txt\nEOF\n./run.sh", ["run.sh"]],
+		["cmd >& out.log", ["out.log"]],
+		["cmd >&out.log", ["out.log"]],
+	];
+	for (const [cmd, want] of cases) assert.deepEqual(detectOutputRedirect(cmd), want, cmd);
+
+	const fine = [
+		"cmd 2>&1 | tee log",
+		"cmd 2> err.log",
+		"cmd 2>>err.log",
+		"cmd >&2",
+		"cmd > /dev/null 2>&1",
+		"cmd &> /dev/null",
+		"exec 3> fd.log",
+		"echo 'a > b'",
+		'echo "x > y"',
+		"echo a \\> b",
+		"x=$(cmd > f.txt); echo $x",
+		"if (( a > b )); then echo y; fi",
+		"echo $(( a > b ))",
+		"cat <<EOF\na > b\nEOF",
+		"ls # > note",
+		"make && make test",
+		"echo msg >/dev/stderr",
+		"echo x > /dev/stdout",
+		"cmd > /dev/fd/2",
+		"cmd > /dev/tty",
+		'[[ "$a" > "$b" ]] && echo y',
+		"exec {fd}>f.log",
+	];
+	for (const cmd of fine) assert.deepEqual(detectOutputRedirect(cmd), [], cmd);
 });
 
 // ---------------------------------------------------------------- processes
@@ -309,7 +358,7 @@ test("setWatches replace/append/clear; a bad pattern changes nothing", async () 
 	await m.shutdown();
 });
 
-test("get by id or name; clear forgets finished processes and their logs", async () => {
+test("get by id or name; clear forgets finished processes but keeps their logs", async () => {
 	const { m } = makeManager();
 	const a = m.start({ command: "true", cwd: root, name: "job" });
 	await a.finished;
@@ -323,7 +372,7 @@ test("get by id or name; clear forgets finished processes and their logs", async
 		gone.map((p) => p.id),
 		["p1"],
 	);
-	assert.ok(!existsSync(a.logPath));
+	assert.ok(existsSync(a.logPath), "clear keeps the log file");
 	assert.deepEqual(
 		m.list().map((p) => p.id),
 		["p2"],
@@ -331,17 +380,16 @@ test("get by id or name; clear forgets finished processes and their logs", async
 	await m.shutdown();
 });
 
-test("shutdown kills running processes, stays silent and removes the log dir", async () => {
+test("shutdown kills running processes, stays silent and keeps the logs", async () => {
 	const { m, events } = makeManager();
 	const p = m.start({ command: "sleep 30", cwd: root });
 	await sleep(50);
 	const pid = p.pid as number;
-	const logDir = m.logDir;
 	await m.shutdown();
 	assert.ok(p.exited);
 	assert.ok(!pidAlive(pid));
 	assert.equal(events.length, 0, "no notifications after shutdown");
-	assert.ok(!existsSync(logDir));
+	assert.ok(existsSync(p.logPath), "the log outlives the session");
 	assert.throws(() => m.start({ command: "true", cwd: root }), /shut down/);
 });
 
@@ -452,6 +500,173 @@ test("logs live in a private directory", async () => {
 	assert.equal(statSync(p.logPath).mode & 0o077, 0);
 	assert.match(m.logDir, /pi-bg-process-[^/]+$/);
 	await m.shutdown();
+});
+
+/** Finished logs go to <proj>/.pi/log; live logs under root (instead of the OS temp dir). */
+function projectManager(proj: string) {
+	return new ProcessManager({ projectDir: proj, logParent: root, onEvent: () => {} });
+}
+const keptDir = (proj: string, m: ProcessManager) => join(proj, ".pi", "log", basename(m.logDir));
+
+test("a running process logs outside the project; at its end the log moves to <projectDir>/.pi/log", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = projectManager(proj);
+	const p = m.start({ command: "echo hi; sleep 0.3", cwd: proj });
+	const live = p.logPath;
+	assert.equal(dirname(live), m.logDir);
+	assert.ok(!live.startsWith(proj), "the live log is not under the project");
+	assert.match(basename(m.logDir), /^pi-bg-process-/);
+	await p.finished;
+	assert.equal(p.logPath, join(keptDir(proj, m), "p1.log"));
+	assert.equal(p.snapshot().logPath, p.logPath);
+	assert.equal(readFileSync(p.logPath, "utf8"), "hi\n");
+	assert.equal(statSync(keptDir(proj, m)).mode & 0o777, 0o700);
+	assert.equal(statSync(p.logPath).mode & 0o077, 0);
+	assert.equal(readFileSync(join(proj, ".pi", "log", ".gitignore"), "utf8"), "*\n");
+	assert.ok(lstatSync(live).isSymbolicLink(), "the old path still leads to the log");
+	assert.equal(readFileSync(live, "utf8"), "hi\n");
+	await m.shutdown();
+	assert.equal(readFileSync(p.logPath, "utf8"), "hi\n");
+});
+
+test("recursive grep in the project does not read its own log", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	// .pi older than the sources: grep reaches it after it has printed a lot (newest entries first on tmpfs).
+	mkdirSync(join(proj, ".pi", "log"), { recursive: true });
+	mkdirSync(join(proj, "src"));
+	for (let f = 0; f < 300; f++) writeFileSync(join(proj, "src", `f${f}.txt`), "foo line\n".repeat(50));
+	const m = projectManager(proj);
+	// A foreground bash run first (its log is dropped), then a background one.
+	for (const hidden of [true, false]) {
+		const p = m.start({ command: "grep -rn foo .", cwd: proj, hidden, stdin: "ignore" });
+		const stop = setTimeout(() => p.sendSignal("SIGKILL"), 10000);
+		await p.finished;
+		clearTimeout(stop);
+		assert.equal(p.lineCount, 15000, `hidden=${hidden}: only the project's own files`);
+		if (hidden) m.discard(p);
+	}
+	await m.shutdown();
+});
+
+test("a session with only foreground runs leaves nothing behind", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = projectManager(proj);
+	const quick = m.start({ command: "echo x", cwd: proj, hidden: true, stdin: "ignore" });
+	await quick.finished;
+	m.discard(quick);
+	m.start({ command: "sleep 30", cwd: proj, hidden: true }); // still running at shutdown
+	await sleep(50);
+	await m.shutdown();
+	assert.ok(!existsSync(join(proj, ".pi")), "nothing made in the project");
+	assert.ok(!existsSync(m.logDir), "nothing left in the temp dir");
+
+	// A project's own .pi stays.
+	mkdirSync(join(proj, ".pi"));
+	writeFileSync(join(proj, ".pi", "settings.json"), "{}");
+	const m2 = projectManager(proj);
+	const h = m2.start({ command: "true", cwd: proj, hidden: true, stdin: "ignore" });
+	await h.finished;
+	m2.discard(h);
+	await m2.shutdown();
+	assert.ok(existsSync(join(proj, ".pi", "settings.json")));
+	assert.ok(!existsSync(join(proj, ".pi", "log")));
+});
+
+test("at shutdown a revealed run's log is kept and a hidden run's log is deleted", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = projectManager(proj);
+	const shown = m.start({ command: "echo early; sleep 30", cwd: proj, hidden: true, stdin: "ignore" });
+	const hidden = m.start({ command: "echo secret; sleep 30", cwd: proj, hidden: true, stdin: "ignore" });
+	await sleep(150);
+	m.reveal(shown, "turn");
+	const hiddenLog = hidden.logPath;
+	await m.shutdown();
+	assert.equal(shown.logPath, join(keptDir(proj, m), "p1.log"));
+	assert.match(readFileSync(shown.logPath, "utf8"), /early/);
+	assert.ok(!existsSync(hiddenLog));
+	assert.ok(!existsSync(m.logDir), "nothing left in the temp dir");
+});
+
+test("when pi exits without shutdown, logs are still moved and hidden ones deleted", () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const manager = new URL("../extensions/bg-process/manager.ts", import.meta.url).href;
+	const script = `
+		import { ProcessManager } from ${JSON.stringify(manager)};
+		const m = new ProcessManager({ projectDir: ${JSON.stringify(proj)}, logParent: ${JSON.stringify(root)}, onEvent: () => {} });
+		const p = m.start({ command: "echo kept; sleep 30", cwd: ${JSON.stringify(proj)} });
+		const h = m.start({ command: "echo gone; sleep 30", cwd: ${JSON.stringify(proj)}, hidden: true, stdin: "ignore" });
+		setTimeout(() => { console.log(JSON.stringify({ dir: m.logDir, hidden: h.logPath })); process.exit(0); }, 300);
+	`;
+	const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+	assert.equal(r.status, 0, r.stderr);
+	const { dir, hidden } = JSON.parse(r.stdout);
+	assert.equal(readFileSync(join(proj, ".pi", "log", basename(dir), "p1.log"), "utf8"), "kept\n");
+	assert.ok(!existsSync(hidden));
+});
+
+test("a project dir that cannot hold logs leaves them in the temp dir", async () => {
+	const notDir = join(root, "plain-file");
+	writeFileSync(notDir, "");
+	const m = projectManager(notDir);
+	const p = m.start({ command: "echo ok", cwd: root });
+	await p.finished;
+	assert.equal(dirname(p.logPath), m.logDir);
+	await m.shutdown();
+	assert.equal(readFileSync(p.logPath, "utf8"), "ok\n");
+});
+
+test("a .pi/log that others can write to is not used", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	mkdirSync(join(proj, ".pi", "log"), { recursive: true });
+	chmodSync(join(proj, ".pi", "log"), 0o777);
+	const m = projectManager(proj);
+	const p = m.start({ command: "echo x", cwd: proj });
+	await p.finished;
+	assert.equal(dirname(p.logPath), m.logDir, "kept where it ran");
+	assert.ok(!p.logPath.startsWith(proj));
+	await m.shutdown();
+	assert.ok(existsSync(p.logPath));
+});
+
+test("a project dir that is gone is not made again", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = projectManager(proj);
+	rmSync(proj, { recursive: true });
+	const p = m.start({ command: "echo x", cwd: root });
+	await p.finished;
+	assert.ok(!existsSync(proj));
+	assert.equal(dirname(p.logPath), m.logDir);
+	await m.shutdown();
+});
+
+test("a kept-log dir removed during the session is made again", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = projectManager(proj);
+	const a = m.start({ command: "echo a", cwd: proj });
+	await a.finished;
+	rmSync(join(proj, ".pi"), { recursive: true, force: true }); // e.g. git clean -fdX
+	const b = m.start({ command: "echo b", cwd: proj });
+	await b.finished;
+	assert.equal(b.logPath, join(keptDir(proj, m), "p2.log"));
+	assert.equal(readFileSync(b.logPath, "utf8"), "b\n");
+	await m.shutdown();
+});
+
+test("two sessions in one project keep their logs apart", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const a = projectManager(proj);
+	const b = projectManager(proj);
+	const pa = a.start({ command: "echo a", cwd: proj });
+	const pb = b.start({ command: "sleep 30", cwd: proj });
+	await pa.finished;
+	assert.equal(pa.id, pb.id, "both are p1");
+	await a.shutdown();
+	await b.shutdown();
+	assert.notEqual(dirname(pa.logPath), dirname(pb.logPath));
+	assert.equal(dirname(dirname(pa.logPath)), join(proj, ".pi", "log"));
+	assert.equal(dirname(dirname(pb.logPath)), join(proj, ".pi", "log"));
+	assert.equal(readFileSync(pa.logPath, "utf8"), "a\n");
+	assert.ok(existsSync(pb.logPath));
 });
 
 // ---------------------------------------------------------------- foreground bash runs

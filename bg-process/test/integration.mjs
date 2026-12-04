@@ -8,10 +8,10 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
@@ -90,6 +90,8 @@ const SCRIPT = {
 		{ action: "start", name: "repeater", command: "while true; do echo tick; sleep 0.3; done", notify: "none", watch: [{ pattern: "tick", repeat: true }] },
 	],
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
+	REDIRECT_START: ["process", { action: "start", name: "quiet", command: "echo to-file > out.txt; sleep 5" }],
+	BASHREDIRECT: ["bash", { command: "echo begin > bash-out.txt; sleep 3" }],
 };
 
 /** The result text ends with details.hint, the part the TUI leaves out (model only). */
@@ -631,7 +633,7 @@ test("bash backgrounding is blocked with a pointer to the process tool", async (
 	}
 });
 
-test("/ps list works without a TUI, and ending the session kills running processes", async () => {
+test("/ps list works without a TUI, and ending the session kills running processes but keeps their logs", async () => {
 	requests = [];
 	const pi = startPi();
 	let pid;
@@ -652,8 +654,11 @@ test("/ps list works without a TUI, and ending the session kills running process
 		await pi.stop();
 	}
 	await eventually(() => !alive(pid), 5000, "sleeper to die with the session");
-	const logs = pi.toolResults()[0].details.processes[0].logPath;
-	assert.ok(!existsSync(dirname(logs)), "the log directory is removed even though pi exits right away");
+	// It ran with a log in the temp dir; the session's end moved it to .pi/log of the session's folder.
+	const live = pi.toolResults()[0].details.processes[0].logPath;
+	assert.ok(!live.startsWith(workDir) && !live.startsWith(realpathSync(workDir)), "the running log was outside the project");
+	assert.ok(!existsSync(dirname(live)), "the temp dir is gone");
+	assert.ok(existsSync(join(workDir, ".pi", "log", basename(dirname(live)), "p1.log")), "the log outlives the session");
 });
 
 test("children left behind by a finished command are reported and die with the session", async () => {
@@ -711,6 +716,22 @@ test("a long bash command moves to the background and its exit is reported", asy
 		await eventually(() => requests.some((x) => x.last.includes("[bg-process] p1") && x.last.includes("exited 0")), 15000, "exit notice");
 		const notice = requests.find((x) => x.last.includes("[bg-process] p1"));
 		assert.match(notice.last, /end/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("a redirect to a file is pointed out to the model, not in the tool box", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "1" });
+	try {
+		await pi.prompt("REDIRECT_START");
+		assert.match(requests[0].all, /--exclude-dir=\.pi/, "the model is told to leave kept logs out of searches");
+		let r = pi.toolResults().at(-1);
+		assertHint(r, /out\.txt by shell redirection/);
+		await pi.prompt("BASHREDIRECT");
+		r = pi.toolResults().at(-1);
+		assertHint(r, /bash-out\.txt by shell redirection/);
 	} finally {
 		await pi.stop();
 	}

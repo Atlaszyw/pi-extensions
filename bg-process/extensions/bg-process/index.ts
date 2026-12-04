@@ -12,7 +12,8 @@
  * and a log file. When it exits, or one of its watch patterns matches a line, the
  * agent gets a `bg-process` message (and a new turn when idle), so it never has to
  * poll. Processes belong to the session: session shutdown (quit, /new, /resume,
- * /fork, /reload) kills them and removes their logs.
+ * /fork, /reload) kills them. A log is written in a private temp dir while its process
+ * runs and moves to .pi/log of the session's folder when it ends, where it is kept.
  *
  * Long output reaches the model as a digest (digest.ts): error, warning and summary lines,
  * numbered as in the log file, then the last lines, within a character budget. People see
@@ -53,7 +54,7 @@ import {
 	getShellConfig,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, sliceByColumn, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import {
@@ -68,6 +69,7 @@ import {
 import {
 	compilePattern,
 	describeStatus,
+	detectOutputRedirect,
 	detectShellBackground,
 	formatDuration,
 	type KillSignal,
@@ -81,6 +83,7 @@ import {
 	type StreamFilter,
 	type WatchSpec,
 } from "./manager.ts";
+import { type Columns, hStep, hWindow, maxOffset } from "./hscroll.ts";
 
 const NAME = "bg-process";
 const NAME_TOOL = "process";
@@ -276,7 +279,7 @@ const parameters = Type.Object({
 		description:
 			"start: run command in the background. list: all processes. output: recent lines. " +
 			"wait: block until exit, an `until` match or timeout. write: send stdin. kill: stop the process tree. " +
-			"clear: forget finished processes. watch: change the watch patterns of a running process.",
+			"clear: forget finished processes (their log files stay). watch: change the watch patterns of a running process.",
 	}),
 	command: Type.Optional(Type.String({ description: "start: shell command (run with bash -c)" })),
 	name: Type.Optional(Type.String({ description: "start: short label, usable instead of the id" })),
@@ -396,6 +399,18 @@ const oneLine = (text: string, max = 80) => {
 };
 
 const quote = (text: string) => JSON.stringify(text);
+
+/** For the model: the command sends its output to files by shell redirection, where bg-process cannot see it. */
+function redirectNote(command: string, logPath: string): string | undefined {
+	const targets = detectOutputRedirect(command);
+	if (!targets.length) return undefined;
+	return (
+		`It sends output to ${targets.join(", ")} by shell redirection, so bg-process does not see that output: ` +
+		`it is not in its log (${logPath}), digests, watch matches or exit message. If that is the output to follow, ` +
+		"read that file for now, and next time run the command without the redirection (bg-process keeps the log " +
+		"itself), or pipe it through tee (cmd 2>&1 | tee <file>) if you also want the file."
+	);
+}
 
 function header(s: Snapshot): string {
 	const pid = s.pid ? `pid ${s.pid}, ` : "";
@@ -703,7 +718,12 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	function getManager(): ProcessManager {
 		if (!manager) {
-			manager = new ProcessManager({ onEvent, onChange: updateStatus, onOutput: () => monitor?.poke() });
+			manager = new ProcessManager({
+				projectDir: sessionCtx?.cwd ?? process.cwd(),
+				onEvent,
+				onChange: updateStatus,
+				onOutput: () => monitor?.poke(),
+			});
 		}
 		return manager;
 	}
@@ -962,6 +982,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
 			"Periodic checks (checkEvery, seconds): for a task likely to run long (over about 10 minutes: long simulations, regressions, big builds), set checkEvery on process start yourself, about a tenth of the expected run time and at least 120 (e.g. 180 for a 30-minute simulation, 600 for 2 hours; 300 if you cannot tell). Leave it out for short tasks: the exit message is enough. If the user asks for an interval, use theirs. Answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
+			"Do not redirect a command's output to a file (> file, >> file, &> file, > file 2>&1) in process start or in bash commands that may run long: bg-process captures stdout and stderr itself into a log you can read, grep and get digests of; redirected output never reaches the log, digests, watches or exit messages. If you also want the output in a file, pipe it through tee (cmd 2>&1 | tee file).",
+			"Logs of finished background processes are kept in .pi/log of the session's folder, so leave .pi out when you search the project recursively (grep -r --exclude-dir=.pi …, find . -path ./.pi -prune -o …; rg and git grep skip it already).",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
 		parameters,
@@ -1024,16 +1046,18 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const r = await proc.wait({ timeoutMs: START_GRACE_MS, signal });
 					const s = proc.snapshot();
 					const matches = heldText(r.events);
+					const redirected = redirectNote(s.command, s.logPath);
 					if (proc.exited) {
 						const text = `${header(s)}\n${outputOf(proc, VIEW.start).text}\nlog: ${s.logPath}${matches ? `\n${matches}` : ""}`;
-						return result(text, [proc], { isError: s.status !== "exited" });
+						return result(text, [proc], { isError: s.status !== "exited", hint: redirected });
 					}
 					const watching = s.watches.length
 						? `watching: ${s.watches.map((w) => quote(w.pattern)).join(", ")}`
 						: "no watches";
-					const notify = s.notify === "turn" ? "you will be messaged on exit" : `exit notify: ${s.notify}`;
+					// The default (turn) goes unsaid in the box: the hint tells the model its exit starts a turn.
+					const notify = s.notify === "turn" ? "" : `; exit notify: ${s.notify}`;
 					seen(proc);
-					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}; ${notify}.`;
+					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}${notify}.`;
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
 					const hint =
@@ -1044,6 +1068,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 									? "No need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn."
 									: "",
 							checkNote ?? "",
+							redirected ?? "",
 						]
 							.filter(Boolean)
 							.join(" ") || undefined;
@@ -1302,7 +1327,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				"the background too.",
 			promptGuidelines: [
 				...(base.promptGuidelines ?? []),
-				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns.`,
+				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns. Do not redirect such a command's output to a file: bg-process captures it.`,
 			],
 			renderResult(result, options, theme, context) {
 				return base.renderResult
@@ -1374,6 +1399,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			by === "user"
 				? `The user moved it to the background after ${formatDuration(s.runtimeMs)} as ${s.id} (pid ${s.pid}).`
 				: `Still running after ${AUTO_BG_S} s, so it was moved to the background as ${s.id} (pid ${s.pid}) instead of blocking.`;
+		const redirected = redirectNote(s.command, s.logPath);
 		// Model only (withoutHint keeps it out of the bash box).
 		const hint =
 			(by === "user"
@@ -1384,7 +1410,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			(checkPolicy.mode === "auto"
 				? "If it will run long (over about 10 minutes), set periodic checks: process action watch with checkEvery. "
 				: "") +
-			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.`;
+			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.` +
+			(redirected ? ` ${redirected}` : "");
 		const text = `${shown}\n\n[bg-process] ${why}${deadline} Full log: ${s.logPath}\n\n${hint}`;
 		return {
 			content: [{ type: "text" as const, text }],
@@ -1786,6 +1813,17 @@ class MonitorWidget implements Component {
 	}
 }
 
+/** Display columns of plain text for horizontal scrolling (wide characters count as two). */
+const COLS: Columns = { width: visibleWidth, slice: (s, a, n) => sliceByColumn(s, a, n, true) };
+
+const untab = (text: string) => text.replace(/\t/g, "    ");
+
+/** Plain text from column off, one column more than view (pad() then marks a cut on the right with …). */
+function visibleSlice(text: string, off: number, view: number): string {
+	if (off <= 0 && !Number.isFinite(view)) return text;
+	return sliceByColumn(text, off, Number.isFinite(view) ? view + 1 : visibleWidth(text), true);
+}
+
 class ProcessPanel implements Component {
 	private selected = 0;
 	private mode: "list" | "logs" = "list";
@@ -1793,6 +1831,11 @@ class ProcessPanel implements Component {
 	private keyOnly = false;
 	/** Logs mode: absolute number of the top line shown, or undefined to follow new output. */
 	private top: number | undefined;
+	/** Columns scrolled to the right (←/→): the command column in list mode, the lines in logs mode. */
+	private hOffset = 0;
+	/** The furthest right worth scrolling, and the scrolled width, as of the last render. */
+	private hMax = 0;
+	private hView = 0;
 	private ticker: NodeJS.Timeout;
 	private closed = false;
 	private readonly tui: TUI;
@@ -1814,6 +1857,7 @@ class ProcessPanel implements Component {
 			this.selected = idx;
 			this.mode = "logs";
 			this.top = undefined;
+			this.hOffset = 0;
 		}
 	}
 
@@ -1871,10 +1915,15 @@ class ProcessPanel implements Component {
 		const is = (id: string) => this.actions.matches(data, id);
 		const proc = this.current();
 		const page = Math.max(1, this.logRoom() - 1);
-		if (is("tui.select.cancel") || data === "q") {
+		if (is("tui.editor.cursorLeft")) {
+			this.hOffset = Math.max(0, Math.min(this.hOffset, this.hMax) - hStep(this.hView));
+		} else if (is("tui.editor.cursorRight")) {
+			this.hOffset = Math.min(this.hMax, this.hOffset + hStep(this.hView));
+		} else if (is("tui.select.cancel") || data === "q") {
 			if (this.mode === "logs") {
 				this.mode = "list";
 				this.top = undefined;
+				this.hOffset = 0;
 			} else {
 				this.close();
 				return;
@@ -1885,6 +1934,7 @@ class ProcessPanel implements Component {
 			else if ((is("tui.select.confirm") || data === "l") && proc) {
 				this.mode = "logs";
 				this.top = undefined;
+				this.hOffset = 0;
 			} else if (data === "x" && proc?.alive) this.actions.kill(proc);
 			else if (data === "c") this.actions.clear();
 			else return;
@@ -1929,15 +1979,26 @@ class ProcessPanel implements Component {
 		if (this.mode === "list") {
 			const listRows = Math.min(Math.max(procs.length, 1), Math.max(1, Math.min(Math.floor(height / 3), height - 6)));
 			if (!procs.length) {
+				this.hMax = 0;
 				out.push(pad(t.fg("dim", " No background processes. The agent starts them with the process tool.")));
 			} else {
 				const start = Math.max(0, Math.min(this.selected - listRows + 1, procs.length - listRows));
-				for (const p of procs.slice(start, start + listRows)) {
+				// Fixed columns, then the whole command, which ←/→ scroll (all rows together).
+				const rows = procs.slice(start, start + listRows).map((p) => {
 					const s = p.snapshot();
 					const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
 					const mark = p === proc ? t.fg("accent", "›") : " ";
-					const row = `${mark}${t.fg(color, icon)} ${t.fg("toolTitle", s.id.padEnd(4))} ${t.bold(oneLine(s.name, 24).padEnd(24))} ${t.fg(color, describeStatus(s).padEnd(16))} ${t.fg("dim", formatDuration(s.runtimeMs).padStart(7))}  ${t.fg("muted", oneLine(s.command, 200))}`;
-					out.push(pad(p === proc ? t.bg("selectedBg", row) : row));
+					const prefix = `${mark}${t.fg(color, icon)} ${t.fg("toolTitle", s.id.padEnd(4))} ${t.bold(oneLine(s.name, 24).padEnd(24))} ${t.fg(color, describeStatus(s).padEnd(16))} ${t.fg("dim", formatDuration(s.runtimeMs).padStart(7))}  `;
+					const command = s.command.replace(/\s+/g, " ").trim();
+					return { p, prefix, command, view: Math.max(1, inner - visibleWidth(prefix)) };
+				});
+				this.hMax = Math.max(0, ...rows.map((r) => maxOffset(visibleWidth(r.command), r.view, COLS)));
+				this.hView = Math.min(...rows.map((r) => r.view));
+				const off = Math.min(this.hOffset, this.hMax);
+				for (const r of rows) {
+					// One column more than fits, so pad() marks a cut on the right with …
+					const row = r.prefix + t.fg("muted", hWindow(r.command, off, r.view + 1, COLS));
+					out.push(pad(r.p === proc ? t.bg("selectedBg", row) : row));
 				}
 			}
 			const label = proc ? `${proc.id} ${oneLine(proc.name, 30)} · ${proc.logPath}` : "";
@@ -1947,13 +2008,18 @@ class ProcessPanel implements Component {
 			for (const l of lines) out.push(pad(this.styleLine(l)));
 			for (let i = lines.length; i < room; i++) out.push(pad(""));
 			out.push(rule("├", "", "┤"));
-			out.push(pad(t.fg("dim", " ↑↓ select · enter logs · x kill · c clear finished · esc close")));
+			out.push(pad(t.fg("dim", " ↑↓ select · ←→ scroll · enter logs · x kill · c clear finished · esc close")));
 		} else if (proc) {
 			const s = proc.snapshot();
 			const room = this.logRoom();
 			const { all, base } = this.logLines(proc);
 			const start = this.top === undefined ? Math.max(0, all.length - room) : Math.max(0, this.top - base);
 			const slice = all.slice(start, start + room);
+			// ←/→ scroll the lines shown; the L<n> column of key lines stays.
+			const view = Math.max(1, inner - (this.keyOnly ? 9 : 1));
+			this.hView = view;
+			this.hMax = Math.max(0, ...slice.map((l) => visibleWidth(untab(l.text)) - view));
+			const off = Math.min(this.hOffset, this.hMax);
 			const range = this.keyOnly
 				? slice.length
 					? `key lines ${start + 1}-${start + slice.length} of ${all.length} in memory`
@@ -1961,8 +2027,8 @@ class ProcessPanel implements Component {
 				: slice.length
 					? `lines ${base + start + 1}-${base + start + slice.length} of ${base + all.length}`
 					: "no output";
-			const pos =
-				this.top === undefined ? t.fg("success", ` following · ${range}`) : t.fg("warning", ` paused · ${range}`);
+			const at = off > 0 ? `${range} · col +${off}` : range;
+			const pos = this.top === undefined ? t.fg("success", ` following · ${at}`) : t.fg("warning", ` paused · ${at}`);
 			const counts = keyCounts(t, proc.keys.lines);
 			out.push(
 				rule(
@@ -1971,25 +2037,26 @@ class ProcessPanel implements Component {
 					"┤",
 				),
 			);
-			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l) : this.styleLine(l)));
+			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l, off, view) : this.styleLine(l, off, view)));
 			for (let i = slice.length; i < room; i++) out.push(pad(""));
 			out.push(rule("├", "", "┤"));
 			const filter = this.keyOnly ? "e all lines" : "e key lines";
-			out.push(pad(t.fg("dim", ` ↑↓ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
+			out.push(pad(t.fg("dim", ` ↑↓ ←→ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
 		}
 		out.push(rule("╰", "", "╯"));
 		return out;
 	}
 
-	private styleLine(l: Line): string {
-		const text = ` ${l.text.replace(/\t/g, "    ")}`;
+	/** An output line, scrolled to column off of a view `view` columns wide. */
+	private styleLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
+		const text = ` ${visibleSlice(untab(l.text), off, view)}`;
 		return l.stream === "stderr" ? this.theme.fg("warning", text) : this.theme.fg("toolOutput", text);
 	}
 
 	/** A key line with its log line number, colored by kind. */
-	private styleKeyLine(l: Line): string {
+	private styleKeyLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
 		const num = this.theme.fg("dim", ` ${`L${l.n ?? "…"}`.padStart(7)} `);
-		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], l.text.replace(/\t/g, "    "));
+		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], visibleSlice(untab(l.text), off, view));
 	}
 
 	dispose(): void {

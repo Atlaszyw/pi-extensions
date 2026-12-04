@@ -4,7 +4,7 @@
 
 人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
 
-整个扩展只有 `extensions/bg-process/` 下的三个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
+整个扩展只有 `extensions/bg-process/` 下的四个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`、面板横向滚动 `hscroll.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
 
 ## 安装
 
@@ -24,7 +24,7 @@ pi install ~/Projects/pi-extensions/bg-process
 | `wait` | 阻塞到进程结束、出现 `until` 匹配的新行，或超时；也会提前结束，见下文 | `id`，可选 `until`、`timeout`（秒，默认 60；交互会话里单次最多 60，一次性会话最多 3600）、`tail` |
 | `write` | 写 stdin（REPL、交互式 CLI），返回写入后的新输出 | `id`、`input`（要换行就带 `\n`），可选 `end`（关闭 stdin）、`until`、`timeout`（默认 1 秒） |
 | `kill` | 结束整个进程组：先发 `signal`（默认 SIGTERM），3 秒内组里还有进程就补 SIGKILL | `id`，可选 `signal` |
-| `clear` | 清掉已结束的进程及其日志，运行中的不动 | 可选 `id` |
+| `clear` | 从列表里清掉已结束的进程，日志文件保留，运行中的不动 | 可选 `id` |
 | `watch` | 修改运行中进程的 watch、退出通知方式或定时检查 | `id`，以及 `watch`（`watchMode` 为 `append`（默认）、`replace` 或 `clear`）、`notify`、`checkEvery`（`0` 关闭）中的至少一项 |
 
 `id` 也可以写进程名（同名时优先取正在运行的那个）。`grep`、`until` 默认按字面子串匹配，`regex: true` 改为正则，`ignoreCase: true` 忽略大小写。
@@ -50,6 +50,14 @@ pi install ~/Projects/pi-extensions/bg-process
 - 这些写给模型的指示（“不用等”“先给用户一句进度”“先回应用户”“没有要求不要重启”等）放在工具结果文本的末尾，同时记在 `details.hint` 里：模型照常收到，process 和 bash 的工具框不显示（展开后也不显示），框里只留事实，例如“已转到后台，id p2”“还在跑，已等 60 秒”。
 
 用 deepseek-v4-pro 实测（75 秒的仿真，提示“跑完告诉我结果”）：改之前，模型 `start` 后立刻 `wait 120`，沉默 73 秒；改之后，模型先说明在跑什么并结束这一轮，退出消息到来时自动汇报结果；必须等结果的任务按 60 秒分段等待，中间给一句进度。
+
+### 不要把输出重定向到文件
+
+模型常把命令写成 `./run_sim > sim.log 2>&1`：输出都进了 `sim.log`，bg-process 什么也捕获不到，日志、摘要、watch、退出消息全是空的。所以：
+
+- `process` 和 `bash` 的工具说明里写明：不要把输出重定向到文件，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `cmd 2>&1 | tee file`。
+- `process start` 和转到后台的 bash 命令，如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`、`>& 文件`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `tee`。这句只给模型，工具框里不显示；命令照常运行，不拦截。
+- 不算重定向的：只重定向 stderr 或其他 fd（`2> err.log`、`3> x`）、fd 复制（`>&2`、`2>&1`）、`/dev/` 下的设备（`/dev/null`、`/dev/stderr`、`/dev/tty` 等）、`{fd}>` 这种具名 fd、`[[ a > b ]]` 里的比较、引号里的 `>`、`$( )` 里的重定向（输出被捕获了）、heredoc 正文、注释、`(( a > b ))`。`cat > run.sh <<EOF` 这种写文件的准备步骤会被提到，提示里写的是“如果这是要看的输出”，模型自己判断。
 
 ### 定时检查
 
@@ -131,13 +139,17 @@ agent 正在跑前台 bash 命令，或者正在 `wait` 时，底部状态栏会
 ### 输出和日志
 
 - 每个进程在内存里保留最近 5000 行；去掉 ANSI 颜色，`\r` 进度条只保留最后的状态；单行超过 4000 字符会截断。给模型看的原始行每行最多 500 字符，摘要里每行最多 300 字符。
-- 完整输出写在 `$TMPDIR/pi-bg-process-XXXXXX/<id>.log`：目录用 mkdtemp 建，权限 0700，日志文件 0600，同机其他用户读不到；stdout 和 stderr 按到达顺序混在一起，单个文件上限 50 MB。agent 可以直接用 `read` 看。`output` 和 `wait` 的结果里，stderr 行以 `[err] ` 开头。
+- 进程运行期间，完整输出写在 `$TMPDIR/pi-bg-process-XXXXXX/<id>.log`：每个会话一个目录，用 mkdtemp 建，权限 0700，日志文件 0600，同机其他用户读不到。stdout 和 stderr 按到达顺序混在一起，单个文件上限 50 MB。agent 可以直接用 `read` 看。`output` 和 `wait` 的结果里，stderr 行以 `[err] ` 开头。
+- 进程结束时（包括会话结束时被结束的进程），它的日志移到 `<启动 pi 的目录>/.pi/log/pi-bg-process-XXXXXX/<id>.log`（目录名和临时目录相同），会话结束后保留，`clear` 也不删，扩展不自动清理，不要的时候自己删。原来的临时路径留一个指向新位置的链接，会话里之前拿到的路径照样能读；退出消息、`wait` 的结果和 `process list` 里给的已经是新路径。
+- 为什么运行时不直接写在 `.pi/log`：`grep -rn foo .`、回归脚本里的 `grep UVM_ERROR $(find . -name '*.log')` 这类在项目里递归读文件的命令，会读到自己正在写的日志，读到的匹配又写回日志，一直循环到 50 MB 上限。已结束进程的日志不再增长，留在项目里只是会被搜到；工具说明里提醒了模型递归搜索时排除 `.pi`（`grep -r --exclude-dir=.pi`，`rg` 和 `git grep` 本来就跳过）。
+- 第一次往 `.pi/log` 里放日志时，扩展会在里面写一个内容为 `*` 的 `.gitignore`，日志不会被 git 提交。只跑过前台 bash 命令的会话不会建 `.pi/log`。60 秒内结束的前台 bash 命令也先写日志（转后台时日志从命令开始记起），结束后删掉，它的输出已经在 bash 结果里。
+- 以下情况日志留在临时目录，不移进项目：启动目录已经不存在（不会重新建出来）、`.pi` 不是目录、`.pi/log` 不属于你或者别人也能写（共享的组可写目录里，别人可能把会话目录换成链接）。会话中途 `.pi/log` 被删（例如 `git clean -fdX`）时，下一个结束的进程会把它重新建好。
 
 ### 进程的生命周期
 
 - 命令用 `bash -c` 执行（没有 bash 时用 `/bin/sh`，`PI_BG_PROCESS_SHELL` 可以指定），继承 pi 的环境变量，每个进程自成一个进程组，`kill` 能结束它派生出的所有子进程。
 - 命令本身结束了、但它启动的子进程（例如 `server & echo ok`）还留在进程组里时，状态会写成“exited 0, but processes it started still run in its group”。这些子进程仍归扩展管：`kill` 结束它们，`clear` 不会清掉这条记录，会话结束时一起清理。
-- 进程属于当前会话：退出 pi、`/new`、`/resume`、`/fork`、`/reload` 时，扩展对每个还有成员的进程组发 SIGTERM，1.5 秒后对剩下的发 SIGKILL，并删除日志目录。pi 异常退出时，`exit` 钩子也会 SIGKILL 剩下的进程组。
+- 进程属于当前会话：退出 pi、`/new`、`/resume`、`/fork`、`/reload` 时，扩展对每个还有成员的进程组发 SIGTERM，1.5 秒后对剩下的发 SIGKILL，再把这些进程的日志移进 `.pi/log`。pi 异常退出时，`exit` 钩子也会 SIGKILL 剩下的进程组并移走日志。
 - 状态：`running`、`exited`（退出码 0）、`failed`（非 0、启动失败，或因 SIGSEGV、SIGABRT、SIGKILL（例如 OOM）等信号崩溃）、`killed`（被 `kill`、`/ps` 结束，或被外部的 SIGTERM、SIGINT、SIGHUP 结束）。
 
 ## bash 超时自动转后台
@@ -185,7 +197,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 /ps check        定时检查：/ps check 10m（新进程和在跑的全部）、/ps check <id> 10m、/ps check off，不带参数显示当前设置
 ```
 
-面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。
+面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`←→` 左右移动命令列看完整命令（所有行一起移动，id、名称、状态、时长列不动，移动后命令前显示 `←+N`），`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`←→` 左右移动输出（标题栏显示 `col +N`，关键行的行号列不动），`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。`←→` 每次移动约三分之一的可见宽度，最多移到最长那行的结尾刚好露出；在列表和日志视图之间切换时回到最左边。
 
 ### 监视区
 
@@ -214,9 +226,10 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 ## 测试
 
 ```sh
-node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测等（不需要 pi）
+node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、重定向检测、日志（运行时在临时目录、结束后移进 .pi/log、递归 grep 不读到自己的日志、异常退出、退回临时目录、不安全的 .pi/log）等（不需要 pi）
+node --test test/hscroll.test.ts   # /ps 面板左右滚动的列计算（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束清理
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向提示、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束时结束进程并保留日志
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。
