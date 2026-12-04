@@ -1,18 +1,24 @@
 /** Unit tests of memory parsing and loading (plain node, no pi): node --test test/store.test.ts */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 
 import {
+	deleteMemory,
+	findSensitive,
 	loadMemories,
 	memoryRoots,
+	normalizeName,
 	parseMemory,
 	projectKey,
 	projectRoot,
+	queryTokens,
 	renderIndex,
+	searchMemories,
 	serializeMemory,
+	writeMemory,
 	type Memory,
 	type Roots,
 } from "../extensions/dv-memory/store.ts";
@@ -216,4 +222,111 @@ test("renderIndex degrades to counts", () => {
 	assert.match(r.text, /^- p1〔项目〕：项目的$/m);
 	assert.ok(r.text.includes("memory search"));
 	assert.ok(renderIndex(bigSet, "read", indexRoots, 200).text.includes("用 ls 浏览 /S/<类别>/ 。"));
+});
+
+test("queryTokens splits ascii and cjk", () => {
+	assert.deepEqual(queryTokens("复位时清空 Scoreboard, config_db"), ["复位", "位时", "时清", "清空", "scoreboard", "config_db"]);
+});
+
+/** A memory with searchable body and tags. */
+const sm = (name: string, o: Partial<Memory> = {}): Memory => ({ ...mem(name, "global"), description: "", ...o });
+
+test("searchMemories ranks name > description/tags > body", () => {
+	const ms = [sm("in-body", { body: "an objection here" }), sm("x-tags", { tags: ["objection"] }), sm("objection-name"), sm("none", { body: "nothing" })];
+	const hits = searchMemories(ms, "objection");
+	assert.deepEqual(hits.map((h) => [h.memory.name, h.score]), [["objection-name", 3], ["x-tags", 2], ["in-body", 1]]);
+	assert.deepEqual(searchMemories([sm("d", { description: "Objection" })], "objection").map((h) => h.score), [2]);
+});
+
+test("searchMemories filters by category and limit", () => {
+	const ms = [sm("a1", { category: "tb", body: "foo" }), sm("a2", { category: "tb", body: "foo" }), sm("b1", { category: "debug", body: "foo" })];
+	const hits = searchMemories(ms, "foo", { category: "tb", limit: 1 });
+	assert.equal(hits.length, 1);
+	assert.equal(hits[0].memory.category, "tb");
+});
+
+test("searchMemories empty query lists all", () => {
+	const ms = [...Array.from({ length: 12 }, (_, i) => sm(`z${String(i).padStart(2, "0")}`, { category: "process" })), sm("t", { category: "tb" })];
+	const hits = searchMemories(ms, "");
+	assert.equal(hits.length, 13);
+	assert.ok(hits.every((h) => h.score === 0));
+	assert.equal(hits[0].memory.name, "t");
+});
+
+test("normalizeName", () => {
+	assert.equal(normalizeName("AXI Bridge_ID reset"), "axi-bridge-id-reset");
+	assert.equal(normalizeName("--a--b--"), "a-b");
+	assert.throws(() => normalizeName("复位经验"), /小写字母/);
+	assert.throws(() => normalizeName("a".repeat(65)));
+});
+
+test("findSensitive hits values only", () => {
+	for (const t of ["27000@lic-server", "10.0.3.17", "LM_LICENSE_FILE=5280@host", "setenv SNPSLMD_LICENSE_FILE /opt/x", "password: hunter2", "api_key=abc"]) {
+		assert.ok(findSensitive(t).length > 0, t);
+	}
+	for (const t of ["设置 LM_LICENSE_FILE 环境变量", "seed 12345", "UVM 1.2", "email the designer"]) {
+		assert.deepEqual(findSensitive(t), [], t);
+	}
+});
+
+const input = { name: "my-note", description: "简述", category: "tb", body: "正文", tags: ["a", "b"], source: "s" };
+
+test("writeMemory creates then overwrites", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "write-")));
+	const r = writeMemory(roots, "project", input);
+	assert.equal(r.created, true);
+	assert.equal(r.name, "my-note");
+	assert.equal(r.path, join(roots.project, "my-note.md"));
+	assert.equal(readFileSync(join(roots.project, "PROJECT"), "utf8"), roots.projectPath);
+	const m = loadMemories(roots).memories[0];
+	for (const k of ["name", "description", "category", "tags", "source", "body"] as const) assert.deepEqual(m[k], input[k]);
+	assert.equal(m.scope, "project");
+	const again = writeMemory(roots, "project", { ...input, body: "新正文" });
+	assert.equal(again.created, false);
+	assert.equal(loadMemories(roots).memories[0].body, "新正文");
+});
+
+test("writeMemory rejects bad input", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "bad-")));
+	const bad = (o: object, re: RegExp) => assert.throws(() => writeMemory(roots, "global", { ...input, ...o }), re);
+	bad({ description: "长".repeat(61) }, /description/);
+	bad({ description: "a\nb" }, /description/);
+	bad({ body: "  " }, /body/);
+	bad({ category: "" }, /category/);
+	bad({ category: "a b" }, /category/);
+	bad({ category: "t\nb" }, /category/);
+	bad({ source: "a\nb" }, /source/);
+	bad({ tags: ["a\nb"] }, /tags/);
+	bad({ tags: ["a,b"] }, /tags/);
+	bad({ tags: ["[a]"] }, /tags/);
+	assert.throws(() => writeMemory(roots, "global", { ...input, body: "license 27000@lic-server" }), /27000@lic-server/);
+	assert.equal(existsSync(roots.global), false);
+});
+
+test("writeMemory trims and lowercases fields", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "trim-")));
+	writeMemory(roots, "global", { ...input, description: "  简述 ", category: " TB ", tags: [" a ", ""], source: " s " });
+	const m = loadMemories(roots).memories[0];
+	assert.deepEqual([m.description, m.category, m.tags, m.source], ["简述", "tb", ["a"], "s"]);
+});
+
+test("writeMemory is atomic", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "atomic-")));
+	for (let i = 0; i < 20; i++) writeMemory(roots, "project", { ...input, body: `v${i}` });
+	assert.deepEqual(readdirSync(roots.project).sort(), ["PROJECT", "my-note.md"]);
+});
+
+test("writeMemory never touches seed", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "seedw-")));
+	assert.throws(() => writeMemory(roots, "seed" as never, input), /global 或 project/);
+	assert.equal(existsSync(roots.seed), false);
+});
+
+test("deleteMemory", () => {
+	const roots = rootsIn(mkdtempSync(join(root, "del-")));
+	const { path } = writeMemory(roots, "global", input);
+	assert.equal(deleteMemory(roots, "global", "my-note"), true);
+	assert.equal(existsSync(path), false);
+	assert.equal(deleteMemory(roots, "global", "my-note"), false);
+	assert.throws(() => deleteMemory(roots, "global", "../x"), /name/);
 });
