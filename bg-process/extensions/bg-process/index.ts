@@ -1031,9 +1031,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const watching = s.watches.length
 						? `watching: ${s.watches.map((w) => quote(w.pattern)).join(", ")}`
 						: "no watches";
-					const notify = s.notify === "turn" ? "you will be messaged on exit" : `exit notify: ${s.notify}`;
+					// The default (turn) goes unsaid in the box: the hint tells the model its exit starts a turn.
+					const notify = s.notify === "turn" ? "" : `; exit notify: ${s.notify}`;
 					seen(proc);
-					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}; ${notify}.`;
+					let text = `started ${header(s)}\nlog: ${s.logPath}\n${watching}${notify}.`;
 					if (matches) text += `\n${matches}`;
 					if (proc.lineCount) text += `\n${tailBlock(proc, 10, "output so far")}`;
 					const hint =
