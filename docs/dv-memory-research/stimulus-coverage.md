@@ -238,7 +238,7 @@
 - 来源：https://dvcon-proceedings.org/wp-content/uploads/asynchronous-behaviors-meet-their-match-with-systemverilog-assertions.pdf ；https://accellera.org/images/eda/sv-ec/att-4694/default_disable_1648.070904_dk.pdf ；通用经验（$past 部分）
 
 ### 采样值函数和 X 的几个"写了等于没写"
-- 规则/经验：(1) `$stable/$past/$rose(sig[idx])` 中 idx 可变时，改用 generate 展开（`(i==idx) |-> $stable(sig[i])`）；(2) action block 里打印信号要用 `$sampled(sig)`；(3) 判断 X 用 `$isunknown`，不要写 `== 1'bx`；(4) `$onehot(v)` 要配 `!$isunknown(v)`；(5) 时钟要写边沿 `@(posedge clk)`，门控时钟写 `@(clk iff en)`，不要写 `@(clk && en)`；(6) 不要写 `not (a |-> b)`，它等价于 `a && !b`，要求 a 每拍都为真。
+- 规则/经验：(1) `$stable/$past/$rose(sig[idx])` 中 idx 可变时，改用 generate 展开（`(i==idx) |-> $stable(sig[i])`）；(2) action block 里打印信号要用 `$sampled(sig)`；(3) 判断 X 用 `$isunknown`，不要写 `== 1'bx`；(4) `$onehot(v)` 要配 `!$isunknown(v)`；(5) 时钟要写边沿 `@(posedge clk)`，门控时钟写 `@(posedge clk iff en)`，不要写 `@(clk && en)`；(6) 不要写 `not (a |-> b)`，它等价于 `a && !b`，要求 a 每拍都为真。
 - 原因：采样值函数连索引也取过去的值，会拿 sig[6] 的当前值和 sig[5] 的旧值比较。action block 打印的是当前值，与判定所用的值差一拍，误导调试。`== x` 恒为假，`!(a==1'bx)` 永远不会失败。$onehot 对含 X 的向量会返回真。没写边沿的时钟双沿触发，`b[*8]` 实际只数了 4 个周期。`clk && en` 中 en 的毛刺会产生假时钟沿。
 - 怎么用：把以上六条做成 SVA lint 规则，新写的断言逐条过一遍。
 - 来源：https://dvcon-proceedings.org/wp-content/uploads/systemverilog-assertion-linting-closing-potentially-critical-verification-holes.pdf
