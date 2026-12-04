@@ -66,7 +66,6 @@ export function parseMemory(text: string, path: string, scope: Scope): Memory {
 	const name = unquote(fields.get("name")!);
 	const description = unquote(fields.get("description")!);
 	if (!NAME_RE.test(name) || name.length > NAME_MAX) throw new Error(`name 不合法：${name}`);
-	if (description.length > DESCRIPTION_MAX) throw new Error(`description 超过 ${DESCRIPTION_MAX} 个字符`);
 
 	const rawTags = fields.get("tags") ?? "";
 	const inner = /^\[(.*)\]$/.exec(rawTags);

@@ -63,6 +63,12 @@ test("parseMemory rejects missing fields", () => {
 	assert.throws(() => parseMemory("just text\n", "/p/x.md", "seed"));
 });
 
+test("parseMemory accepts a long description", () => {
+	const long = "长".repeat(100);
+	const m = parseMemory(`---\nname: x\ndescription: ${long}\ncategory: tb\n---\n\nb\n`, "/p/x.md", "global");
+	assert.equal(m.description, long);
+});
+
 test("serializeMemory round-trips", () => {
 	const m = { name: "x-y", description: "简述", category: "debug", tags: ["a", "b"], source: "s", body: "line1\n\n---\n\nline2" };
 	const back = parseMemory(serializeMemory(m), "/p/x.md", "project");
