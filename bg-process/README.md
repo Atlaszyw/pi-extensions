@@ -31,7 +31,7 @@ pi install ~/Projects/pi-extensions/bg-process
 
 ### 通知：什么时候会叫醒 agent
 
-- **watch 匹配**：`watch` 是一组 `{pattern, regex?, ignoreCase?, stream?, repeat?}`，按完整行匹配。默认只触发一次；`repeat: true` 每次匹配都通知，但同一个 watch 5 秒内最多一条，期间的匹配会合并成“N 次匹配，显示最新一行”。
+- **watch 匹配**：`watch` 是一组 `{pattern, regex?, ignoreCase?, stream?, repeat?}`，按完整行匹配。默认只触发一次；`repeat: true` 每次匹配都通知，但同一个 watch 5 秒内最多一条，期间的匹配会合并成“N 次匹配，显示最新一行”。自动叫醒暂停期间（见下面的“刹车”），repeat watch 的匹配不再开始新的一轮，改为附在用户的下一轮里。
 - **进程退出**：由 `notify` 决定：`turn`（默认）立即发消息，agent 空闲时会开始新一轮；`context` 只附在下一轮对话里，不打断；`none` 不通知。
 - 250 ms 内的多个事件合并成一条 `bg-process` 消息，消息里带输出（不超过 15 行的原样给出，更长的给摘要）和完整日志路径。
 - 不会重复通知：`start` 的头 0.8 秒里就结束的命令（例如命令不存在）直接作为 `start` 的结果返回，失败时标为错误；`wait`、`write`、`kill` 执行期间发生的退出和 watch 匹配（包括还在 250 ms 合并窗口里、没发出去的）写进这次工具调用的结果里，不再单独发消息。同时有几个 `wait` 时，每个事件只交给其中一个。退出消息已经发出后才 `wait` 的，结果里会注明“已在 bg-process 消息里报告过”。
@@ -71,7 +71,18 @@ pi install ~/Projects/pi-extensions/bg-process
 - 只在 agent 空闲时发送。模型正在工作时推迟到它空闲后再发，错过的不会堆积成多条；模型正在 `wait` 这个进程时不发，`wait` 结束后重新计时。
 - 模型通过 `output`、`wait`、`start` 看过输出后，从那时起重新计时，下一次只带之后的新输出。
 - 进程结束就停止检查（退出照常通知）。只在交互和 RPC 会话里有效，一次性会话（`pi -p`、子代理）里不检查。
+- 检查消息尽量短：新输出不超过 3 行时原样给出；超过 3 行但没有错误、警告行时，只给“N 行新输出，没有错误或警告”、最新的 2 条汇总行（例如 `30 passed`）和最后 3 行；有错误或警告时才给完整摘要。检查消息会留在对话历史里，长时间运行时这样能省下大部分上下文。
+- 连续 3 次检查都没有新输出（没换行的进度行变了也算有进展），间隔翻倍，最长 30 分钟（原间隔本来就更长的不再翻倍）；一有新输出就恢复原间隔。检查消息里写明下一次什么时候来，界面上显示 `next in 8m`。
 - 界面上折叠显示为一行，例如 `◷ p1 sim check: +32 lines 1 warn · running 31s`；展开后显示新输出，不显示给模型的指示。`process list` 和其他结果的状态行里会标出 `checked every 10m`。
+
+### 刹车：扩展自己开始的轮次
+
+退出、watch 匹配和定时检查都会在你没说话时开始模型的一轮。为了不在无人值守时一直跑下去，出现下面两种情况时，定时检查和 repeat watch 的叫醒会暂停，直到你下一次发消息：
+
+- 你按 Esc 中断了一个由 bg-process 开始的轮次；
+- 从你上一条消息算起，bg-process 已经开始了 30 轮（`PI_BG_PROCESS_MAX_AUTO_TURNS` 可改，`0` 表示不限）。
+
+暂停时会弹出提示，底部状态栏显示 `checks paused`，`/ps check` 也会注明。进程退出和一次性的 watch 照常叫醒模型（它们本身次数有限）。你发消息后自动恢复，每个检查从那时起重新计时，下一次检查带上暂停期间的全部新输出。不想要检查就用 `/ps check off`。
 
 ### `wait` 什么时候提前结束
 
@@ -205,7 +216,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 ```sh
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测等（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、定时检查（checkEvery、/ps check）、会话结束清理
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束清理
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。

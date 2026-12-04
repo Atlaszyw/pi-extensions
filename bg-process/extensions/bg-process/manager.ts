@@ -236,6 +236,11 @@ export class Proc {
 	checkBy: "user" | "agent" = "user";
 	checkedAt = Date.now();
 	checkedLine = 0;
+	/** The unfinished last line when the agent last saw the output (a progress bar moving is progress). */
+	checkedPartial = "";
+	/** Periodic checks in a row that found nothing new, and the longer interval that follows. */
+	checkQuiet = 0;
+	checkBackoffMs = 0;
 	private readonly onRaw?: (chunk: Buffer) => void;
 	private readonly stdinMode: "pipe" | "ignore";
 	/** What the shell runs (command is what is shown). */

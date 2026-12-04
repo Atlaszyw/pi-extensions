@@ -32,6 +32,8 @@
  *                                    process: auto (default: the agent sets an interval for long tasks),
  *                                    off, or an interval such as 10m for every process (also /ps check)
  *   PI_BG_PROCESS_CHECK_MIN=30       shortest interval between periodic checks (seconds)
+ *   PI_BG_PROCESS_MAX_AUTO_TURNS=30  turns this extension may start between two user messages before
+ *                                    it pauses periodic checks and repeating watches (0 = no limit)
  *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (/ps monitor turns it on)
  *   PI_BG_PROCESS_MONITOR_LINES=8    output lines in the monitor, shared by up to 3 processes
  */
@@ -161,6 +163,17 @@ function parseCheckPolicy(value: string | undefined, min: number): CheckPolicy {
 }
 
 const CHECK_POLICY = parseCheckPolicy(process.env.PI_BG_PROCESS_CHECK_EVERY, CHECK_MIN_S);
+/** Checks in a row with nothing new before the interval starts doubling, and its cap. */
+const CHECK_QUIET_LIMIT = 3;
+const CHECK_BACKOFF_MAX_MS = 30 * 60_000;
+/** Lines a check shows when the new output has no errors or warnings. */
+const CHECK_BRIEF_LINES = 3;
+/**
+ * Turns this extension may start between two user messages; then periodic checks and repeating
+ * watches stop waking the agent until the user writes again (0 = no limit).
+ */
+const MAX_AUTO_TURNS = parseCount(process.env.PI_BG_PROCESS_MAX_AUTO_TURNS, 30, 0, 100_000);
+
 /** How often due checks are looked for. */
 const CHECK_TICK_MS = Math.min(1000, CHECK_MIN_S * 500);
 
@@ -410,6 +423,11 @@ function outputOf(proc: Proc, view: DigestOptions): { text: string; whole: boole
 	return d.whole ? { text: `output:\n${d.text}`, whole: true } : d;
 }
 
+/** The unfinished last line(s) of a running process, to tell whether a progress line moved. */
+function partialText(proc: Proc): string {
+	return proc.exited ? "" : proc.partialLines().map((l) => l.text).join("\n");
+}
+
 /** Output after line `from`, for a periodic check: as it is when short, else a digest of it. */
 function newOutputOf(proc: Proc, from: number, view: DigestOptions, ago: string) {
 	const fresh = proc.lineCount - from;
@@ -425,6 +443,27 @@ function newOutputOf(proc: Proc, from: number, view: DigestOptions, ago: string)
 	for (const l of lines) if (l.n !== undefined) keys.add(l.n, l);
 	const first = lines.find((l) => l.n !== undefined)?.n ?? from + 1;
 	const lost = first > from + 1 ? `(L${from + 1}-${first - 1} are no longer in memory, only in the log)\n` : "";
+	// Plain progress (no error or warning lines): a line of counts, the latest summary lines
+	// and the last few lines, so a long run of checks does not fill the context.
+	if (lines.length > CHECK_BRIEF_LINES && !keys.lines.error && !keys.lines.warning) {
+		const last = lines.slice(-CHECK_BRIEF_LINES);
+		const shownN = new Set(last.map((l) => l.n));
+		const summaries = [...keys.groups.summary.values()]
+			.filter((g) => !shownN.has(g.last.n))
+			.sort((a, b) => b.last.n - a.last.n)
+			.slice(0, 2)
+			.reverse()
+			.map((g) => `L${g.last.n} ${formatLine(g.last, 300)}`);
+		const nums = last.map((l) => l.n).filter((n) => n !== undefined);
+		const range = nums.length ? ` (L${nums[0]}-${nums.at(-1)})` : "";
+		const text = [
+			`${fresh} new lines, no error or warning lines.`,
+			...(summaries.length ? ["latest summary lines:", ...summaries] : []),
+			`last ${last.length} lines${range}:`,
+			...last.map((l) => formatLine(l, 300)),
+		].join("\n");
+		return { text: `${lost}${text}`, fresh, errors: 0, warnings: 0 };
+	}
 	const d = digest({ total: proc.lineCount, from, recent: lines.slice(-Math.max(view.tail, view.whole + 1)), keys }, view);
 	return {
 		text: `${lost}${d.whole ? `new output:\n${d.text}` : d.text}`,
@@ -492,17 +531,54 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	let checkPolicy: CheckPolicy = CHECK_POLICY;
 	/** Processes the agent is waiting for right now: no periodic check needed. */
 	const waitingOn = new Map<Proc, number>();
+	/** Turns this extension started since the user last wrote. */
+	let autoTurns = 0;
+	/** Whether the current run was started by a message of this extension. */
+	let runByUs = false;
+	/**
+	 * Why periodic checks and repeating watches do not wake the agent until the user writes
+	 * again: the user stopped a turn they started, or they started MAX_AUTO_TURNS turns.
+	 */
+	let autoPaused: "aborted" | "limit" | undefined;
+
+	function pauseAuto(why: "aborted" | "limit") {
+		if (autoPaused) return;
+		autoPaused = why;
+		const reason =
+			why === "aborted"
+				? "you stopped a turn they started"
+				: `${autoTurns} turns started by background processes since your last message`;
+		ui?.notify(
+			`bg-process: periodic checks and repeating watches paused until your next message (${reason}); exits still report. /ps check off stops the checks.`,
+			"info",
+		);
+		updateStatus();
+	}
+
+	/** The user wrote: automatic wake-ups may start again, each check a full interval from now. */
+	function userActive() {
+		autoTurns = 0;
+		runByUs = false;
+		if (!autoPaused) return;
+		autoPaused = undefined;
+		const now = Date.now();
+		for (const p of manager?.running() ?? []) if (p.checkEveryMs > 0) p.checkedAt = now;
+		updateStatus();
+	}
 
 	/** The agent has just seen the output of proc: the next periodic check starts from here. */
 	function seen(proc: Proc) {
 		proc.checkedAt = Date.now();
 		proc.checkedLine = proc.lineCount;
+		proc.checkedPartial = partialText(proc);
 	}
 
 	/** Periodic checks of proc every `seconds` (at least CHECK_MIN_S), or none for 0. */
 	function setCheck(proc: Proc, seconds: number, by: "user" | "agent") {
 		proc.checkEveryMs = seconds > 0 ? Math.max(seconds, CHECK_MIN_S) * 1000 : 0;
 		proc.checkBy = by;
+		proc.checkQuiet = 0;
+		proc.checkBackoffMs = 0;
 		seen(proc);
 	}
 
@@ -529,11 +605,11 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	function checkTick() {
 		const ctx = sessionCtx;
 		const m = manager;
-		if (!ctx || !m) return;
+		if (!ctx || !m || autoPaused) return;
 		const now = Date.now();
 		const ready: Proc[] = [];
 		for (const p of m.running()) {
-			if (p.checkEveryMs <= 0 || now - p.checkedAt < p.checkEveryMs) continue;
+			if (p.checkEveryMs <= 0 || now - p.checkedAt < (p.checkBackoffMs || p.checkEveryMs)) continue;
 			if (waitingOn.has(p)) seen(p); // the agent is watching it already
 			else ready.push(p);
 		}
@@ -541,16 +617,28 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		const checks = ready.map((p) => {
 			const ago = formatDuration(now - p.checkedAt);
 			const out = newOutputOf(p, p.checkedLine, VIEW.check, ago);
+			const moved = out.fresh === 0 && partialText(p) !== p.checkedPartial; // a progress line changed
 			const s = p.snapshot();
 			seen(p);
+			// Nothing new several times in a row: double the interval (up to 30 min) until output resumes.
+			const every = formatInterval(p.checkEveryMs / 1000);
+			p.checkQuiet = out.fresh === 0 && !moved ? p.checkQuiet + 1 : 0;
+			p.checkBackoffMs =
+				p.checkQuiet >= CHECK_QUIET_LIMIT
+					? Math.min(Math.max(p.checkEveryMs, CHECK_BACKOFF_MAX_MS), (p.checkBackoffMs || p.checkEveryMs) * 2)
+					: 0;
+			const next = p.checkBackoffMs ? formatInterval(p.checkBackoffMs / 1000) : undefined;
+			const backoff = next
+				? `\nNothing new in ${p.checkQuiet} checks in a row: the next check comes in ${next}, back to every ${every} once there is output.`
+				: "";
 			const by = p.checkBy === "agent" ? "set by you" : "set by the user";
 			return {
 				by: p.checkBy,
 				text:
-					`[bg-process] periodic check of ${s.id} ${quote(s.name)} (every ${formatInterval(p.checkEveryMs / 1000)}, ${by}): ` +
+					`[bg-process] periodic check of ${s.id} ${quote(s.name)} (every ${every}, ${by}): ` +
 					`running ${formatDuration(s.runtimeMs)}, ${s.lines} lines in all, ${out.fresh} new since you last saw its output ${ago} ago\n` +
-					`${out.text}\nfull log: ${s.logPath}`,
-				detail: { process: s, fresh: out.fresh, errors: out.errors, warnings: out.warnings, ago },
+					`${out.text}${backoff}\nfull log: ${s.logPath}`,
+				detail: { process: s, fresh: out.fresh, moved, errors: out.errors, warnings: out.warnings, ago, next },
 			};
 		});
 		const hint = checkHint(new Set(checks.map((c) => c.by)));
@@ -646,6 +734,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		if (all.length) parts.push(running ? t.fg("accent", `⚙ ${running} running`) : t.fg("dim", `⚙ ${all.length} finished`));
 		if (failed) parts.push(t.fg("error", `${failed} failed`));
 		if (blocking) parts.push(t.fg("dim", `${BG_KEY} → background`));
+		if (autoPaused && running) parts.push(t.fg("warning", "checks paused"));
 		ui.setStatus(NAME, parts.join(t.fg("dim", " · ")));
 	}
 
@@ -665,7 +754,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	}
 
 	function modeOf(e: ProcEvent): NotifyMode {
-		if (e.kind === "match") return "turn";
+		if (e.kind === "match") return e.watch.repeat && autoPaused ? "context" : "turn";
 		if (e.proc.killedBy === "user") return e.proc.notify === "none" ? "none" : "context";
 		return e.proc.notify;
 	}
@@ -702,7 +791,15 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			| {
 					events?: { kind: string; process: Snapshot; pattern?: string; line?: string }[];
 					running?: Snapshot[];
-					checks?: { process: Snapshot; fresh: number; errors: number; warnings: number; ago: string }[];
+					checks?: {
+						process: Snapshot;
+						fresh: number;
+						moved?: boolean;
+						errors: number;
+						warnings: number;
+						ago: string;
+						next?: string;
+					}[];
 					hint?: string;
 			  }
 			| undefined;
@@ -713,9 +810,15 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		if (details?.checks) {
 			const lines = details.checks.map((c) => {
 				const p = c.process;
-				const news = c.fresh > 0 ? `+${c.fresh} lines` : theme.fg("warning", `no new output for ${c.ago}`);
+				const news =
+					c.fresh > 0
+						? `+${c.fresh} lines`
+						: c.moved
+							? "progress line moved"
+							: theme.fg("warning", `no new output for ${c.ago}`);
 				const counts = keyCounts(theme, { error: c.errors, warning: c.warnings, summary: 0 });
-				return `${theme.fg("accent", "◷")} ${theme.fg("toolTitle", `${p.id} ${p.name}`)} ${theme.fg("muted", "check:")} ${news}${counts ? ` ${counts}` : ""} ${theme.fg("dim", `· running ${formatDuration(p.runtimeMs)}`)}`;
+				const next = c.next ? theme.fg("dim", ` · next in ${c.next}`) : "";
+				return `${theme.fg("accent", "◷")} ${theme.fg("toolTitle", `${p.id} ${p.name}`)} ${theme.fg("muted", "check:")} ${news}${counts ? ` ${counts}` : ""} ${theme.fg("dim", `· running ${formatDuration(p.runtimeMs)}`)}${next}`;
 			});
 			let text = lines.join("\n");
 			if (options.expanded) text += `\n${theme.fg("dim", shown)}`;
@@ -771,8 +874,23 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	// A message the user sends while the agent sits in process wait should not have to wait for it.
 	pi.on("input", (event) => {
+		if (event.source !== "extension") userActive();
 		if (event.streamingBehavior === "steer" && event.source !== "extension") interruptWaits("user-message");
 		return { action: "continue" as const };
+	});
+
+	// Brakes on the turns this extension starts (exit notices, watch matches, periodic checks).
+	pi.on("before_agent_start", (event) => {
+		runByUs = event.messageType === "custom" && event.message.customType === MESSAGE_TYPE;
+		if (event.messageType === "user") userActive();
+		if (!runByUs) return;
+		autoTurns++;
+		if (MAX_AUTO_TURNS > 0 && autoTurns >= MAX_AUTO_TURNS) pauseAuto("limit");
+	});
+
+	pi.on("agent_settled", (event) => {
+		if (event.aborted && runByUs) pauseAuto("aborted");
+		runByUs = false;
 	});
 
 	pi.registerShortcut(BG_KEY as Parameters<ExtensionAPI["registerShortcut"]>[0], {
@@ -794,6 +912,9 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		checkTimer = undefined;
 		sessionCtx = undefined;
 		waitingOn.clear();
+		autoTurns = 0;
+		runByUs = false;
+		autoPaused = undefined;
 		ui = undefined;
 		const m = manager;
 		manager = undefined;
@@ -1457,8 +1578,9 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const running = manager?.running() ?? [];
 					const each = () => running.map((p) => `${p.id} ${every(p)}`).join(", ");
 					if (!rest.length) {
+						const paused = autoPaused ? " (paused until your next message)" : "";
 						say(
-							`periodic checks: ${describePolicy(checkPolicy)}${running.length ? `; ${each()}` : ""}. ` +
+							`periodic checks: ${describePolicy(checkPolicy)}${paused}${running.length ? `; ${each()}` : ""}. ` +
 								`Set with /ps check auto|off|<interval> or /ps check <id> <interval|off>, e.g. /ps check 10m (at least ${formatInterval(CHECK_MIN_S)})`,
 						);
 						return;

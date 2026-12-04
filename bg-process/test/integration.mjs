@@ -66,6 +66,29 @@ const SCRIPT = {
 		{ action: "start", name: "ticker", command: "for i in 1 2 3 4 5 6; do echo tick-$i; sleep 0.5; done; sleep 60", checkEvery: 1 },
 	],
 	CHECK_SLEEPER_ON: ["process", { action: "watch", id: "sleeper", checkEvery: 1 }],
+	CHATTY: [
+		"process",
+		{
+			action: "start",
+			name: "chatty",
+			command: 'sleep 1; for i in $(seq 1 40); do echo step-$i; [ $i = 30 ] && echo "30 passed"; sleep 0.02; done; sleep 60',
+			checkEvery: 1,
+		},
+	],
+	CHATTY_ERR: [
+		"process",
+		{
+			action: "start",
+			name: "chatty",
+			command: "sleep 1; for i in $(seq 1 40); do echo step-$i; [ $i = 30 ] && echo \"error: step $i broke\" >&2; sleep 0.02; done; sleep 60",
+			checkEvery: 1,
+		},
+	],
+	SLOWCHECK: ["process", { action: "start", name: "slowcheck", command: "sleep 60", checkEvery: 1 }],
+	REPEATER: [
+		"process",
+		{ action: "start", name: "repeater", command: "while true; do echo tick; sleep 0.3; done", notify: "none", watch: [{ pattern: "tick", repeat: true }] },
+	],
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
 };
 
@@ -120,6 +143,11 @@ const server = createServer((req, res) => {
 			]);
 		}
 		if (last.role === "tool") return reply("ACK-TOOL");
+		if (lastText.includes('periodic check of p1 "slowcheck"')) {
+			const t = setTimeout(() => reply("ACK-NOTICE"), 4000);
+			res.on("close", () => clearTimeout(t));
+			return;
+		}
 		if (lastText.includes("[bg-process]")) return reply("ACK-NOTICE");
 		return reply("ACK");
 	});
@@ -438,6 +466,111 @@ test("an interval set by the user applies to new processes, and the agent is tol
 		const check = requests.find((x) => x.last.includes("periodic check of p1")).last;
 		assert.match(check, /Where the user set the interval, keep it unless they ask otherwise\.$/);
 		assert.doesNotMatch(check, /Where you set the interval/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("a check of plain progress is brief; one with an error line gets the digest", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	try {
+		await pi.prompt("CHATTY");
+		await eventually(() => requests.some((r) => /periodic check of p1 "chatty"[^\n]*\n[1-9]\d* new lines, no error/.test(r.last)), 10000, "a brief check");
+		const brief = requests.find((r) => /periodic check of p1 "chatty"[^\n]*\n[1-9]\d* new lines, no error/.test(r.last)).last;
+		assert.match(brief, /new lines, no error or warning lines\.\nlatest summary lines:\nL\d+ 30 passed\nlast 3 lines \(L\d+-\d+\):\nstep-\d+\nstep-\d+\nstep-\d+\n/);
+		assert.doesNotMatch(brief, /\[digest of/);
+	} finally {
+		await pi.stop();
+	}
+	requests = [];
+	const pi2 = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	try {
+		await pi2.prompt("CHATTY_ERR");
+		await eventually(() => requests.some((r) => /periodic check of p1 "chatty"[^\n]*\n\[digest of \d+ (new )?lines/.test(r.last)), 10000, "a check with the digest");
+		const full = requests.find((r) => /periodic check of p1 "chatty"[^\n]*\n\[digest of/.test(r.last)).last;
+		assert.match(full, /1 error line;[^\n]*\nerrors \(1 kind\):\nL\d+ \[err\] error: step 30 broke\n/);
+	} finally {
+		await pi2.stop();
+	}
+});
+
+test("checks that find nothing new three times in a row double their interval", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
+	try {
+		await pi.prompt("SLEEPER");
+		await pi.send({ type: "prompt", message: "/ps check p1 1" });
+		await eventually(() => checks().length >= 4, 20000, "four checks");
+		const texts = checks().map((r) => r.last);
+		assert.doesNotMatch(texts[1], /Nothing new in/);
+		assert.match(texts[2], /\nNothing new in 3 checks in a row: the next check comes in 2s, back to every 1s once there is output\./);
+		assert.match(texts[3], /Nothing new in 4 checks in a row: the next check comes in 4s/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("turns started by the extension stop at the limit, until the user writes again", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_MAX_AUTO_TURNS: "2" });
+	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
+	try {
+		await pi.prompt("SLEEPER");
+		await pi.send({ type: "prompt", message: "/ps check p1 1" });
+		const note = await pi.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && /paused until your next message/.test(m.message),
+		);
+		assert.match(note.message, /\(2 turns started by background processes since your last message\)/);
+		await sleep(3000);
+		assert.equal(checks().length, 2, "no checks while paused");
+		await pi.send({ type: "prompt", message: "/ps check" });
+		const shown = await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /^periodic checks: /.test(m.message));
+		assert.match(shown.message, /\(paused until your next message\)/);
+		await pi.prompt("LIST");
+		await eventually(() => checks().length > 2, 10000, "checks to resume after the user wrote");
+	} finally {
+		await pi.stop();
+	}
+	requests = [];
+	const pi2 = startPi({ PI_BG_PROCESS_MAX_AUTO_TURNS: "1" });
+	// Turns a match started: the user-role notices (start's own result quotes the first match too).
+	const woke = () => requests.filter((r) => r.role === "user" && r.last.startsWith("[bg-process]") && r.last.includes('watch "tick" matched'));
+	try {
+		await pi2.prompt("REPEATER");
+		// The first match may join the user's own turn (it does not count); wait for the pause.
+		await pi2.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && /paused until your next message/.test(m.message),
+			20000,
+		);
+		await eventually(() => woke().length >= 1, 5000, "the turn that reached the limit");
+		const n = woke().length;
+		await sleep(6500); // past the 5 s gap of a repeating watch
+		assert.equal(woke().length, n, "a paused repeating watch does not start turns");
+		await pi2.prompt("LIST");
+		assert.match(requests.at(-2).all, /watch "tick" matched/, "the match comes with the user's next turn");
+	} finally {
+		await pi2.stop();
+	}
+});
+
+test("stopping a turn a periodic check started pauses the checks until the user writes", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "slowcheck"'));
+	try {
+		await pi.prompt("SLOWCHECK");
+		await eventually(() => checks().length === 1, 10000, "a check");
+		await pi.send({ type: "abort" });
+		const note = await pi.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && /paused until your next message/.test(m.message),
+		);
+		assert.match(note.message, /\(you stopped a turn they started\)/);
+		await sleep(2500);
+		assert.equal(checks().length, 1, "no checks after the stop");
+		await pi.prompt("LIST");
+		await eventually(() => checks().length > 1, 10000, "checks to resume after the user wrote");
 	} finally {
 		await pi.stop();
 	}
