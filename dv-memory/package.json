@@ -1,0 +1,10 @@
+{
+  "name": "pi-dv-memory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: a senior DV verification engineer persona and a searchable, growing memory of verification experience. No npm dependencies.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": { "extensions": ["./extensions/dv-memory/index.ts"] },
+  "scripts": { "test": "node --test test/*.test.ts", "test:integration": "node --test test/integration.mjs" }
+}

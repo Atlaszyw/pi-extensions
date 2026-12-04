@@ -24,6 +24,7 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
   - 已验证：本机 pi 能连上 server，28 个工具全部注册；断网安装到全新的 pi 配置目录后同样能连上；在清华服务器上用真实的 Verdi（Python 3.14 和 Verdi 自带的 3.6）跑通了单元测试和波形/覆盖率查询；DeepSeek 在 pi 里自己通过 tool_search 找到工具，答对了一个失败用例的错误、取值和驱动语句。
   - 行为检查器流程在远程机器上调用 `~/Tools/fsdb_tool/fsdbq`，要更新那份工具，在那台机器上运行 `dv-debug/scripts/install-tools.sh`。
   - covq 也在 fsdbq 的后台进程里运行（2026-12-01 起），两个工具共用一个 Verdi license：只有第一次调用要签出（清华服务器上约 10 秒），之后每次调用都在 1 秒内。参数里带 `/dev/fd/N`（bash 的 `<(...)`）的调用会改为直接运行，因为后台打不开调用方的文件描述符。
+- **dv-memory 是单扩展包，不属于上面三个 skill 组**（2026-12-04 起）：`dv-memory/` 给 pi 一个资深 DV 工程师的人设（`persona.md`）和一份可检索、会增长的验证经验记忆。种子经验 143 条放在 `memory/<类别>/`，来源整理在 `docs/dv-memory-research/`；agent 自己学到的写进 `~/.pi/agent/memory/` 下的全局或项目目录，不写进芯片项目的仓库。没有 skill、子代理和编排命令，不依赖其他包；装了 `subagents` 的话，子代理只拿记忆索引、不带人设。用法、环境变量、怎么改人设和加种子见 `dv-memory/README.md`。
 - **依赖**：dv-rampup 和 dv-vp 互相引用对方的 skill，**应该一起装**；dv-debug 可以单独装。连接 THU 服务器的 `thu-remote-eda` skill 只在本机用，是 pi 的本地 skill（`~/.pi/agent/skills/thu-remote-eda/`，`~/.claude/skills/` 里的链接也指向它），不在这个仓库里。
 - **Claude Code 照常可用**：`~/.claude/skills` 是一个普通目录，里面是指向 `~/Projects/pi-extensions/*/skills/*` 的软链接，Claude Code 自己的 `synced/` 也在里面。以后新加 skill，要在这里补一个软链接，Claude Code 才能看到。
 - analyse-tool 已经删除，其他 skill 里对它的引用也清理掉了。备份在 `~/Projects/pi-extensions/.removed/analyse-tool-20261201.tar.gz`（已加入 `.gitignore`）。
