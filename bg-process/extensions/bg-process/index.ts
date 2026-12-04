@@ -53,7 +53,7 @@ import {
 	getShellConfig,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, sliceByColumn, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import {
@@ -82,6 +82,7 @@ import {
 	type StreamFilter,
 	type WatchSpec,
 } from "./manager.ts";
+import { type Columns, hStep, hWindow, maxOffset } from "./hscroll.ts";
 
 const NAME = "bg-process";
 const NAME_TOOL = "process";
@@ -1810,6 +1811,17 @@ class MonitorWidget implements Component {
 	}
 }
 
+/** Display columns of plain text for horizontal scrolling (wide characters count as two). */
+const COLS: Columns = { width: visibleWidth, slice: (s, a, n) => sliceByColumn(s, a, n, true) };
+
+const untab = (text: string) => text.replace(/\t/g, "    ");
+
+/** Plain text from column off, one column more than view (pad() then marks a cut on the right with …). */
+function visibleSlice(text: string, off: number, view: number): string {
+	if (off <= 0 && !Number.isFinite(view)) return text;
+	return sliceByColumn(text, off, Number.isFinite(view) ? view + 1 : visibleWidth(text), true);
+}
+
 class ProcessPanel implements Component {
 	private selected = 0;
 	private mode: "list" | "logs" = "list";
@@ -1817,6 +1829,11 @@ class ProcessPanel implements Component {
 	private keyOnly = false;
 	/** Logs mode: absolute number of the top line shown, or undefined to follow new output. */
 	private top: number | undefined;
+	/** Columns scrolled to the right (←/→): the command column in list mode, the lines in logs mode. */
+	private hOffset = 0;
+	/** The furthest right worth scrolling, and the scrolled width, as of the last render. */
+	private hMax = 0;
+	private hView = 0;
 	private ticker: NodeJS.Timeout;
 	private closed = false;
 	private readonly tui: TUI;
@@ -1838,6 +1855,7 @@ class ProcessPanel implements Component {
 			this.selected = idx;
 			this.mode = "logs";
 			this.top = undefined;
+			this.hOffset = 0;
 		}
 	}
 
@@ -1895,10 +1913,15 @@ class ProcessPanel implements Component {
 		const is = (id: string) => this.actions.matches(data, id);
 		const proc = this.current();
 		const page = Math.max(1, this.logRoom() - 1);
-		if (is("tui.select.cancel") || data === "q") {
+		if (is("tui.editor.cursorLeft")) {
+			this.hOffset = Math.max(0, Math.min(this.hOffset, this.hMax) - hStep(this.hView));
+		} else if (is("tui.editor.cursorRight")) {
+			this.hOffset = Math.min(this.hMax, this.hOffset + hStep(this.hView));
+		} else if (is("tui.select.cancel") || data === "q") {
 			if (this.mode === "logs") {
 				this.mode = "list";
 				this.top = undefined;
+				this.hOffset = 0;
 			} else {
 				this.close();
 				return;
@@ -1909,6 +1932,7 @@ class ProcessPanel implements Component {
 			else if ((is("tui.select.confirm") || data === "l") && proc) {
 				this.mode = "logs";
 				this.top = undefined;
+				this.hOffset = 0;
 			} else if (data === "x" && proc?.alive) this.actions.kill(proc);
 			else if (data === "c") this.actions.clear();
 			else return;
@@ -1953,15 +1977,26 @@ class ProcessPanel implements Component {
 		if (this.mode === "list") {
 			const listRows = Math.min(Math.max(procs.length, 1), Math.max(1, Math.min(Math.floor(height / 3), height - 6)));
 			if (!procs.length) {
+				this.hMax = 0;
 				out.push(pad(t.fg("dim", " No background processes. The agent starts them with the process tool.")));
 			} else {
 				const start = Math.max(0, Math.min(this.selected - listRows + 1, procs.length - listRows));
-				for (const p of procs.slice(start, start + listRows)) {
+				// Fixed columns, then the whole command, which ←/→ scroll (all rows together).
+				const rows = procs.slice(start, start + listRows).map((p) => {
 					const s = p.snapshot();
 					const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
 					const mark = p === proc ? t.fg("accent", "›") : " ";
-					const row = `${mark}${t.fg(color, icon)} ${t.fg("toolTitle", s.id.padEnd(4))} ${t.bold(oneLine(s.name, 24).padEnd(24))} ${t.fg(color, describeStatus(s).padEnd(16))} ${t.fg("dim", formatDuration(s.runtimeMs).padStart(7))}  ${t.fg("muted", oneLine(s.command, 200))}`;
-					out.push(pad(p === proc ? t.bg("selectedBg", row) : row));
+					const prefix = `${mark}${t.fg(color, icon)} ${t.fg("toolTitle", s.id.padEnd(4))} ${t.bold(oneLine(s.name, 24).padEnd(24))} ${t.fg(color, describeStatus(s).padEnd(16))} ${t.fg("dim", formatDuration(s.runtimeMs).padStart(7))}  `;
+					const command = s.command.replace(/\s+/g, " ").trim();
+					return { p, prefix, command, view: Math.max(1, inner - visibleWidth(prefix)) };
+				});
+				this.hMax = Math.max(0, ...rows.map((r) => maxOffset(visibleWidth(r.command), r.view, COLS)));
+				this.hView = Math.min(...rows.map((r) => r.view));
+				const off = Math.min(this.hOffset, this.hMax);
+				for (const r of rows) {
+					// One column more than fits, so pad() marks a cut on the right with …
+					const row = r.prefix + t.fg("muted", hWindow(r.command, off, r.view + 1, COLS));
+					out.push(pad(r.p === proc ? t.bg("selectedBg", row) : row));
 				}
 			}
 			const label = proc ? `${proc.id} ${oneLine(proc.name, 30)} · ${proc.logPath}` : "";
@@ -1971,13 +2006,18 @@ class ProcessPanel implements Component {
 			for (const l of lines) out.push(pad(this.styleLine(l)));
 			for (let i = lines.length; i < room; i++) out.push(pad(""));
 			out.push(rule("├", "", "┤"));
-			out.push(pad(t.fg("dim", " ↑↓ select · enter logs · x kill · c clear finished · esc close")));
+			out.push(pad(t.fg("dim", " ↑↓ select · ←→ scroll · enter logs · x kill · c clear finished · esc close")));
 		} else if (proc) {
 			const s = proc.snapshot();
 			const room = this.logRoom();
 			const { all, base } = this.logLines(proc);
 			const start = this.top === undefined ? Math.max(0, all.length - room) : Math.max(0, this.top - base);
 			const slice = all.slice(start, start + room);
+			// ←/→ scroll the lines shown; the L<n> column of key lines stays.
+			const view = Math.max(1, inner - (this.keyOnly ? 9 : 1));
+			this.hView = view;
+			this.hMax = Math.max(0, ...slice.map((l) => visibleWidth(untab(l.text)) - view));
+			const off = Math.min(this.hOffset, this.hMax);
 			const range = this.keyOnly
 				? slice.length
 					? `key lines ${start + 1}-${start + slice.length} of ${all.length} in memory`
@@ -1985,8 +2025,8 @@ class ProcessPanel implements Component {
 				: slice.length
 					? `lines ${base + start + 1}-${base + start + slice.length} of ${base + all.length}`
 					: "no output";
-			const pos =
-				this.top === undefined ? t.fg("success", ` following · ${range}`) : t.fg("warning", ` paused · ${range}`);
+			const at = off > 0 ? `${range} · col +${off}` : range;
+			const pos = this.top === undefined ? t.fg("success", ` following · ${at}`) : t.fg("warning", ` paused · ${at}`);
 			const counts = keyCounts(t, proc.keys.lines);
 			out.push(
 				rule(
@@ -1995,25 +2035,26 @@ class ProcessPanel implements Component {
 					"┤",
 				),
 			);
-			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l) : this.styleLine(l)));
+			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l, off, view) : this.styleLine(l, off, view)));
 			for (let i = slice.length; i < room; i++) out.push(pad(""));
 			out.push(rule("├", "", "┤"));
 			const filter = this.keyOnly ? "e all lines" : "e key lines";
-			out.push(pad(t.fg("dim", ` ↑↓ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
+			out.push(pad(t.fg("dim", ` ↑↓ ←→ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
 		}
 		out.push(rule("╰", "", "╯"));
 		return out;
 	}
 
-	private styleLine(l: Line): string {
-		const text = ` ${l.text.replace(/\t/g, "    ")}`;
+	/** An output line, scrolled to column off of a view `view` columns wide. */
+	private styleLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
+		const text = ` ${visibleSlice(untab(l.text), off, view)}`;
 		return l.stream === "stderr" ? this.theme.fg("warning", text) : this.theme.fg("toolOutput", text);
 	}
 
 	/** A key line with its log line number, colored by kind. */
-	private styleKeyLine(l: Line): string {
+	private styleKeyLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
 		const num = this.theme.fg("dim", ` ${`L${l.n ?? "…"}`.padStart(7)} `);
-		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], l.text.replace(/\t/g, "    "));
+		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], visibleSlice(untab(l.text), off, view));
 	}
 
 	dispose(): void {

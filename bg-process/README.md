@@ -4,7 +4,7 @@
 
 人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
 
-整个扩展只有 `extensions/bg-process/` 下的三个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
+整个扩展只有 `extensions/bg-process/` 下的四个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`、面板横向滚动 `hscroll.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
 
 ## 安装
 
@@ -196,7 +196,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 /ps check        定时检查：/ps check 10m（新进程和在跑的全部）、/ps check <id> 10m、/ps check off，不带参数显示当前设置
 ```
 
-面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。
+面板分两个视图：列表视图上半部分是进程表，下半部分实时显示选中进程的输出尾部（stderr 用警告色），按键：`↑↓`/`j k` 选择，`←→` 左右移动命令列看完整命令（所有行一起移动，id、名称、状态、时长列不动，移动后命令前显示 `←+N`），`enter` 进入日志，`x` 结束进程，`c` 清掉已结束的，`esc`/`q` 关闭。日志视图按键：`↑↓` 逐行滚动，`←→` 左右移动输出（标题栏显示 `col +N`，关键行的行号列不动），`pgup/pgdn` 翻页，`g` 回到开头，`G`/`f` 回到底部并跟随新输出，`e` 在“全部行”和“只看关键行”（错误、警告、汇总，带日志行号，按类型着色）之间切换，`x` 结束进程，`esc` 返回列表。`←→` 每次移动约三分之一的可见宽度，最多移到最长那行的结尾刚好露出；在列表和日志视图之间切换时回到最左边。
 
 ### 监视区
 
@@ -226,6 +226,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 
 ```sh
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、重定向检测、日志目录（.pi/log、保留、清理空目录、退回临时目录）等（不需要 pi）
+node --test test/hscroll.test.ts   # /ps 面板左右滚动的列计算（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
 node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向提示、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束时结束进程并保留日志
 ```
