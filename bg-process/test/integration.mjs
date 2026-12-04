@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
@@ -631,7 +631,7 @@ test("bash backgrounding is blocked with a pointer to the process tool", async (
 	}
 });
 
-test("/ps list works without a TUI, and ending the session kills running processes", async () => {
+test("/ps list works without a TUI, and ending the session kills running processes but keeps their logs", async () => {
 	requests = [];
 	const pi = startPi();
 	let pid;
@@ -653,7 +653,8 @@ test("/ps list works without a TUI, and ending the session kills running process
 	}
 	await eventually(() => !alive(pid), 5000, "sleeper to die with the session");
 	const logs = pi.toolResults()[0].details.processes[0].logPath;
-	assert.ok(!existsSync(dirname(logs)), "the log directory is removed even though pi exits right away");
+	assert.ok(existsSync(logs), "the log outlives the session");
+	assert.equal(dirname(dirname(realpathSync(logs))), join(realpathSync(workDir), ".pi", "log"));
 });
 
 test("children left behind by a finished command are reported and die with the session", async () => {

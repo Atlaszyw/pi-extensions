@@ -6,9 +6,22 @@
  * Node built-ins only, nothing from pi, so it can be unit-tested with plain node.
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdtempSync, renameSync, rmSync, statSync, type WriteStream } from "node:fs";
+import {
+	createWriteStream,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmdirSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+	type WriteStream,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 import { KeyIndex } from "./digest.ts";
@@ -138,6 +151,9 @@ export const LIMITS = {
 };
 
 /** Signals that mean "asked to stop"; any other signal is a crash (SIGKILL may be the OOM killer). */
+/** What .pi/log/.gitignore holds: keep every log out of git. */
+const GITIGNORE = "*\n";
+
 const STOP_SIGNALS = new Set(["SIGTERM", "SIGINT", "SIGHUP"]);
 
 // CSI / OSC / two-byte escapes, then any C0 control except tab.
@@ -684,7 +700,12 @@ export class Proc {
 }
 
 export interface ManagerOptions {
-	/** Where the private (0700) log directory is created; default the OS temp dir. */
+	/**
+	 * The session's folder: logs go to <projectDir>/.pi/log/pi-bg-process-XXXXXX/<id>.log, kept
+	 * after the session. Without it, or when .pi/log cannot be made, the OS temp dir is used.
+	 */
+	projectDir?: string;
+	/** Where the private (0700) log directory is created, before projectDir (tests). */
 	logParent?: string;
 	onEvent: (e: ProcEvent) => void;
 	/** Called after any change of the process table (start, exit, clear). */
@@ -735,10 +756,40 @@ export class ProcessManager {
 		return proc;
 	}
 
-	/** Private log directory (mkdtemp: mode 0700, unpredictable name), made on first use. */
+	/**
+	 * Private log directory of this session (mkdtemp: mode 0700, unpredictable name), made on first
+	 * use: under logParent, else <projectDir>/.pi/log, else the OS temp dir.
+	 */
 	get logDir(): string {
-		this.dir ??= mkdtempSync(join(this.opts.logParent ?? tmpdir(), "pi-bg-process-"));
+		if (this.dir) return this.dir;
+		const parent = this.opts.logParent ?? this.projectLogParent();
+		if (parent) {
+			try {
+				this.dir = mkdtempSync(join(parent, "pi-bg-process-"));
+				return this.dir;
+			} catch {
+				// fall back to the temp dir
+			}
+		}
+		this.dir = mkdtempSync(join(tmpdir(), "pi-bg-process-"));
 		return this.dir;
+	}
+
+	/** <projectDir>/.pi/log, made with a .gitignore that keeps the logs out of git; undefined if it cannot be. */
+	private projectLogParent(): string | undefined {
+		if (!this.opts.projectDir) return undefined;
+		const parent = join(this.opts.projectDir, ".pi", "log");
+		try {
+			mkdirSync(parent, { recursive: true });
+		} catch {
+			return undefined;
+		}
+		try {
+			writeFileSync(join(parent, ".gitignore"), GITIGNORE, { flag: "wx" });
+		} catch {
+			// already there (or not writable: mkdtemp will tell)
+		}
+		return parent;
 	}
 
 	/** Find by id, else by name (the newest one with that name). */
@@ -820,19 +871,18 @@ export class ProcessManager {
 		await gone(2000);
 	}
 
-	/** Forget finished processes and delete their logs; running ones stay. */
+	/** Forget finished processes (their log files stay); running ones stay. */
 	clear(ref?: string): Proc[] {
 		const gone = this.list().filter((p) => p.exited && !p.alive && (!ref || p === this.get(ref)));
 		for (const p of gone) {
 			p.dispose();
 			this.procs.delete(p.id);
-			rmSync(p.logPath, { force: true });
 		}
 		if (gone.length) this.opts.onChange?.();
 		return gone;
 	}
 
-	/** Kill everything (TERM, then KILL), stop notifying, remove the log directory. */
+	/** Kill everything (TERM, then KILL), stop notifying; the logs stay (see tidyLogs). */
 	async shutdown(graceMs = 1500): Promise<void> {
 		this.closed = true;
 		const live = this.all().filter((p) => p.alive);
@@ -846,19 +896,48 @@ export class ProcessManager {
 		}
 		for (const p of this.all()) p.dispose();
 		this.removeExitHook();
-		if (this.dir) rmSync(this.dir, { recursive: true, force: true });
+		this.tidyLogs();
+	}
+
+	/**
+	 * At the end of the session the logs stay, except those of foreground bash runs that never
+	 * went to the background (their output was in the bash result). What is left empty goes:
+	 * the session's directory, then .pi/log if only our .gitignore is in it, then an empty .pi.
+	 */
+	private tidyLogs(): void {
+		for (const p of this.all()) if (p.hidden) rmSync(p.logPath, { force: true });
+		if (!this.dir) return;
+		const quiet = (f: () => void) => {
+			try {
+				f();
+			} catch {
+				// not empty, or gone already
+			}
+		};
+		quiet(() => rmdirSync(this.dir as string));
+		if (!this.opts.projectDir || this.opts.logParent) return;
+		const parent = join(this.opts.projectDir, ".pi", "log");
+		if (dirname(this.dir) !== parent) return;
+		quiet(() => {
+			const ignore = join(parent, ".gitignore");
+			if (readdirSync(parent).join() === ".gitignore" && readFileSync(ignore, "utf8") === GITIGNORE) {
+				rmSync(ignore);
+				rmdirSync(parent);
+			}
+		});
+		quiet(() => rmdirSync(dirname(parent)));
 	}
 
 	/**
 	 * Last resort when pi exits before session_shutdown has finished (or without it):
-	 * SIGKILL every live group and delete the logs, synchronously.
+	 * SIGKILL every live group and tidy the logs, synchronously.
 	 */
 	private installExitHook(): void {
 		if (this.exitHook) return;
 		this.exitHook = () => {
 			for (const p of this.all()) p.sendSignal("SIGKILL"); // no-op for groups already gone
 			try {
-				if (this.dir) rmSync(this.dir, { recursive: true, force: true });
+				this.tidyLogs();
 			} catch {
 				// exiting anyway
 			}

@@ -12,7 +12,7 @@
  * and a log file. When it exits, or one of its watch patterns matches a line, the
  * agent gets a `bg-process` message (and a new turn when idle), so it never has to
  * poll. Processes belong to the session: session shutdown (quit, /new, /resume,
- * /fork, /reload) kills them and removes their logs.
+ * /fork, /reload) kills them; their logs stay in .pi/log of the session's folder.
  *
  * Long output reaches the model as a digest (digest.ts): error, warning and summary lines,
  * numbered as in the log file, then the last lines, within a character budget. People see
@@ -276,7 +276,7 @@ const parameters = Type.Object({
 		description:
 			"start: run command in the background. list: all processes. output: recent lines. " +
 			"wait: block until exit, an `until` match or timeout. write: send stdin. kill: stop the process tree. " +
-			"clear: forget finished processes. watch: change the watch patterns of a running process.",
+			"clear: forget finished processes (their log files stay). watch: change the watch patterns of a running process.",
 	}),
 	command: Type.Optional(Type.String({ description: "start: shell command (run with bash -c)" })),
 	name: Type.Optional(Type.String({ description: "start: short label, usable instead of the id" })),
@@ -703,7 +703,12 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	function getManager(): ProcessManager {
 		if (!manager) {
-			manager = new ProcessManager({ onEvent, onChange: updateStatus, onOutput: () => monitor?.poke() });
+			manager = new ProcessManager({
+				projectDir: sessionCtx?.cwd ?? process.cwd(),
+				onEvent,
+				onChange: updateStatus,
+				onOutput: () => monitor?.poke(),
+			});
 		}
 		return manager;
 	}
