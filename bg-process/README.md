@@ -51,6 +51,14 @@ pi install ~/Projects/pi-extensions/bg-process
 
 用 deepseek-v4-pro 实测（75 秒的仿真，提示“跑完告诉我结果”）：改之前，模型 `start` 后立刻 `wait 120`，沉默 73 秒；改之后，模型先说明在跑什么并结束这一轮，退出消息到来时自动汇报结果；必须等结果的任务按 60 秒分段等待，中间给一句进度。
 
+### 不要把输出重定向到文件
+
+模型常把命令写成 `./run_sim > sim.log 2>&1`：输出都进了 `sim.log`，bg-process 什么也捕获不到，日志、摘要、watch、退出消息全是空的。所以：
+
+- `process` 和 `bash` 的工具说明里写明：不要把输出重定向到文件，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `cmd 2>&1 | tee file`。
+- `process start` 和转到后台的 bash 命令，如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `tee`。这句只给模型，工具框里不显示；命令照常运行，不拦截。
+- 不算重定向的：只重定向 stderr 或其他 fd（`2> err.log`、`3> x`）、fd 复制（`>&2`、`2>&1`）、`/dev/null`、引号里的 `>`、`$( )` 里的重定向（输出被捕获了）、heredoc 正文、注释、`(( a > b ))`。`cat > run.sh <<EOF` 这种写文件的准备步骤会被提到，提示里写的是“如果这是要看的输出”，模型自己判断。
+
 ### 定时检查
 
 进程退出或 watch 命中才会叫醒模型；一个跑几十分钟的仿真既不退出、也没命中 watch 时，模型就不知道它的进展。定时检查让模型每隔一段时间收到一条检查消息：上次看过之后的新输出（短的原样给出，长的给摘要，见下文），没有新输出时写明“N 分钟没有新输出”，方便发现卡住的任务。消息要求模型给用户一句进度，发现错误或停滞就去查，不要 `wait`。
@@ -217,9 +225,9 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 ## 测试
 
 ```sh
-node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、日志目录（.pi/log、保留、清理空目录、退回临时目录）等（不需要 pi）
+node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、重定向检测、日志目录（.pi/log、保留、清理空目录、退回临时目录）等（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束时结束进程并保留日志
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、/ps bg、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向提示、长输出摘要、定时检查（checkEvery、/ps check、精简消息、退避、Esc 和轮次上限的暂停）、会话结束时结束进程并保留日志
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。

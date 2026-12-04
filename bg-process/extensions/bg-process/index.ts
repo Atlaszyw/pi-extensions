@@ -68,6 +68,7 @@ import {
 import {
 	compilePattern,
 	describeStatus,
+	detectOutputRedirect,
 	detectShellBackground,
 	formatDuration,
 	type KillSignal,
@@ -396,6 +397,18 @@ const oneLine = (text: string, max = 80) => {
 };
 
 const quote = (text: string) => JSON.stringify(text);
+
+/** For the model: the command sends its output to files by shell redirection, where bg-process cannot see it. */
+function redirectNote(command: string, logPath: string): string | undefined {
+	const targets = detectOutputRedirect(command);
+	if (!targets.length) return undefined;
+	return (
+		`It sends output to ${targets.join(", ")} by shell redirection, so bg-process does not see that output: ` +
+		`it is not in its log (${logPath}), digests, watch matches or exit message. If that is the output to follow, ` +
+		"read that file for now, and next time run the command without the redirection (bg-process keeps the log " +
+		"itself), or pipe it through tee (cmd 2>&1 | tee <file>) if you also want the file."
+	);
+}
 
 function header(s: Snapshot): string {
 	const pid = s.pid ? `pid ${s.pid}, ` : "";
@@ -967,6 +980,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
 			"Periodic checks (checkEvery, seconds): for a task likely to run long (over about 10 minutes: long simulations, regressions, big builds), set checkEvery on process start yourself, about a tenth of the expected run time and at least 120 (e.g. 180 for a 30-minute simulation, 600 for 2 hours; 300 if you cannot tell). Leave it out for short tasks: the exit message is enough. If the user asks for an interval, use theirs. Answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
+			"Do not redirect a command's output to a file (> file, >> file, &> file, > file 2>&1) in process start or in bash commands that may run long: bg-process captures stdout and stderr itself into a log you can read, grep and get digests of; redirected output never reaches the log, digests, watches or exit messages. If you also want the output in a file, pipe it through tee (cmd 2>&1 | tee file).",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],
 		parameters,
@@ -1029,9 +1043,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					const r = await proc.wait({ timeoutMs: START_GRACE_MS, signal });
 					const s = proc.snapshot();
 					const matches = heldText(r.events);
+					const redirected = redirectNote(s.command, s.logPath);
 					if (proc.exited) {
 						const text = `${header(s)}\n${outputOf(proc, VIEW.start).text}\nlog: ${s.logPath}${matches ? `\n${matches}` : ""}`;
-						return result(text, [proc], { isError: s.status !== "exited" });
+						return result(text, [proc], { isError: s.status !== "exited", hint: redirected });
 					}
 					const watching = s.watches.length
 						? `watching: ${s.watches.map((w) => quote(w.pattern)).join(", ")}`
@@ -1050,6 +1065,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 									? "No need to wait for it: its exit starts a turn of yours by itself. Tell the user what is running and what you will check, then do other work or end your turn."
 									: "",
 							checkNote ?? "",
+							redirected ?? "",
 						]
 							.filter(Boolean)
 							.join(" ") || undefined;
@@ -1308,7 +1324,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				"the background too.",
 			promptGuidelines: [
 				...(base.promptGuidelines ?? []),
-				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns.`,
+				`A bash command still running after ${AUTO_BG_S} s may move to the background by itself; start servers, watchers and other commands meant to keep running with process start instead, with a name and watch patterns. Do not redirect such a command's output to a file: bg-process captures it.`,
 			],
 			renderResult(result, options, theme, context) {
 				return base.renderResult
@@ -1380,6 +1396,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			by === "user"
 				? `The user moved it to the background after ${formatDuration(s.runtimeMs)} as ${s.id} (pid ${s.pid}).`
 				: `Still running after ${AUTO_BG_S} s, so it was moved to the background as ${s.id} (pid ${s.pid}) instead of blocking.`;
+		const redirected = redirectNote(s.command, s.logPath);
 		// Model only (withoutHint keeps it out of the bash box).
 		const hint =
 			(by === "user"
@@ -1390,7 +1407,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			(checkPolicy.mode === "auto"
 				? "If it will run long (over about 10 minutes), set periodic checks: process action watch with checkEvery. "
 				: "") +
-			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.`;
+			`Use the process tool with id ${s.id} to see output, wait, kill it, or watch for lines.` +
+			(redirected ? ` ${redirected}` : "");
 		const text = `${shown}\n\n[bg-process] ${why}${deadline} Full log: ${s.logPath}\n\n${hint}`;
 		return {
 			content: [{ type: "text" as const, text }],

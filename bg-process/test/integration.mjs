@@ -90,6 +90,8 @@ const SCRIPT = {
 		{ action: "start", name: "repeater", command: "while true; do echo tick; sleep 0.3; done", notify: "none", watch: [{ pattern: "tick", repeat: true }] },
 	],
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
+	REDIRECT_START: ["process", { action: "start", name: "quiet", command: "echo to-file > out.txt; sleep 5" }],
+	BASHREDIRECT: ["bash", { command: "echo begin > bash-out.txt; sleep 3" }],
 };
 
 /** The result text ends with details.hint, the part the TUI leaves out (model only). */
@@ -712,6 +714,21 @@ test("a long bash command moves to the background and its exit is reported", asy
 		await eventually(() => requests.some((x) => x.last.includes("[bg-process] p1") && x.last.includes("exited 0")), 15000, "exit notice");
 		const notice = requests.find((x) => x.last.includes("[bg-process] p1"));
 		assert.match(notice.last, /end/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("a redirect to a file is pointed out to the model, not in the tool box", async () => {
+	requests = [];
+	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "1" });
+	try {
+		await pi.prompt("REDIRECT_START");
+		let r = pi.toolResults().at(-1);
+		assertHint(r, /out\.txt by shell redirection/);
+		await pi.prompt("BASHREDIRECT");
+		r = pi.toolResults().at(-1);
+		assertHint(r, /bash-out\.txt by shell redirection/);
 	} finally {
 		await pi.stop();
 	}

@@ -10,6 +10,7 @@ import {
 	compilePattern,
 	describeStatus,
 	defaultName,
+	detectOutputRedirect,
 	detectShellBackground,
 	LIMITS,
 	parseInterval,
@@ -114,6 +115,43 @@ test("detectShellBackground flags real background jobs only", () => {
 		"echo `date &`",
 	];
 	for (const cmd of fine) assert.equal(detectShellBackground(cmd), undefined, `should allow: ${cmd}`);
+});
+
+test("detectOutputRedirect finds files that take a command's stdout", () => {
+	const cases: [string, string[]][] = [
+		["./sim > sim.log 2>&1", ["sim.log"]],
+		["make >> build.log", ["build.log"]],
+		["npm test &> out.txt", ["out.txt"]],
+		["npm test &>> out.txt", ["out.txt"]],
+		["cmd 1> o.txt 2> e.txt", ["o.txt"]],
+		["cd dir && ./run.sh >| run.log", ["run.log"]],
+		['python sim.py > "my log.txt"', ['"my log.txt"']],
+		["./sim>sim.log", ["sim.log"]],
+		["(./a > a.log; ./b)", ["a.log"]],
+		["a > x.log; b >> x.log", ["x.log"]],
+		["cat > run.sh <<'EOF'\necho hi > inner.txt\nEOF\n./run.sh", ["run.sh"]],
+	];
+	for (const [cmd, want] of cases) assert.deepEqual(detectOutputRedirect(cmd), want, cmd);
+
+	const fine = [
+		"cmd 2>&1 | tee log",
+		"cmd 2> err.log",
+		"cmd 2>>err.log",
+		"cmd >&2",
+		"cmd > /dev/null 2>&1",
+		"cmd &> /dev/null",
+		"exec 3> fd.log",
+		"echo 'a > b'",
+		'echo "x > y"',
+		"echo a \\> b",
+		"x=$(cmd > f.txt); echo $x",
+		"if (( a > b )); then echo y; fi",
+		"echo $(( a > b ))",
+		"cat <<EOF\na > b\nEOF",
+		"ls # > note",
+		"make && make test",
+	];
+	for (const cmd of fine) assert.deepEqual(detectOutputRedirect(cmd), [], cmd);
 });
 
 // ---------------------------------------------------------------- processes

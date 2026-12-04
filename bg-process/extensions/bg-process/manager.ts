@@ -1024,9 +1024,32 @@ const PREFIX_WORDS = new Set([
  * `(( ))` are skipped.
  */
 export function detectShellBackground(command: string): string | undefined {
+	const { found } = scanShell(command);
+	if (found.has("wait") || found.has("$!")) return undefined;
+	for (const w of ["nohup", "setsid", "disown"]) if (found.has(w)) return `\`${w}\``;
+	if (found.has("&")) return "a trailing `&`";
+	return undefined;
+}
+
+/**
+ * Files a bash command sends its stdout to by redirection, as written (quotes kept), each
+ * once, in order: `>`, `>>`, `>|`, `1>`, `1>>`, `&>`, `&>>` outside quotes, `$( )`, heredoc
+ * bodies, comments and arithmetic (a `( )` subshell counts). `/dev/null`, fd duplications
+ * (`>&2`, `2>&1`) and other fds (`2>`, `3>`) are left out.
+ */
+export function detectOutputRedirect(command: string): string[] {
+	return scanShell(command).redirects;
+}
+
+/**
+ * One pass over a bash command: `found` holds the background markers detectShellBackground
+ * judges (`&`, nohup, setsid, disown, wait, `$!`), `redirects` the stdout redirect targets.
+ */
+function scanShell(command: string): { found: Set<string>; redirects: string[] } {
 	const s = command;
 	const n = s.length;
 	const found = new Set<string>();
+	const redirects: string[] = [];
 
 	const skipSingle = (i: number) => {
 		const end = s.indexOf("'", i + 1);
@@ -1105,9 +1128,28 @@ export function detectShellBackground(command: string): string | undefined {
 		return { delim, strip, end: j };
 	};
 
+	/** The word a redirect writes to, from i (blanks first): where it ends and its text as written. */
+	const readTarget = (i: number) => {
+		let j = i;
+		while (s[j] === " " || s[j] === "\t") j++;
+		const from = j;
+		while (j < n && !/[\s;&|<>()]/.test(s[j])) {
+			const c = s[j];
+			if (c === "\\") j += 2;
+			else if (c === "'") j = skipSingle(j);
+			else if (c === '"') j = skipDouble(j);
+			else if (c === "`") j = skipBacktick(j);
+			else if (c === "$" && s[j + 1] === "(") j = scan(j + 2, true, false);
+			else if (c === "$" && s[j + 1] === "{") j = skipBrace(j + 1);
+			else j++;
+		}
+		return { end: Math.min(j, n), target: s.slice(from, Math.min(j, n)) };
+	};
+
 	/**
 	 * Shell words and operators from i; inside `$( )` (inParen) it returns after the
 	 * closing paren. With record false nothing found counts (quoted substitutions).
+	 * Redirects count only outside `$( )`, whose output is captured.
 	 */
 	function scan(start: number, inParen: boolean, record: boolean): number {
 		let i = start;
@@ -1124,6 +1166,20 @@ export function detectShellBackground(command: string): string | undefined {
 				commandPos = PREFIX_WORDS.has(word) || (commandPos && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
 			}
 			word = "";
+		};
+		/** An output redirect whose operator ends before i; stdout says whether it is stdout's. */
+		const redirect = (i: number, stdout: boolean): number => {
+			if (s[i] === "&") {
+				// fd duplication (>&2, 2>&1, >&-): no file
+				let j = i + 1;
+				while (j < n && /[0-9-]/.test(s[j])) j++;
+				return j;
+			}
+			const { end, target } = readTarget(i);
+			if (stdout && !inParen && target && target !== "/dev/null" && !redirects.includes(target)) {
+				redirects.push(target);
+			}
+			return end;
 		};
 		while (i < n) {
 			const c = s[i];
@@ -1177,6 +1233,20 @@ export function detectShellBackground(command: string): string | undefined {
 						if (line === h.delim) break;
 					}
 				}
+			} else if (c === ">" && s[i + 1] !== "(" && !word.endsWith("<")) {
+				// > >> >| with an optional fd before it (a word of digits only: 2>, 1>>)
+				const fd = /^\d+$/.test(word) ? word : undefined;
+				if (fd) word = "";
+				else pushWord();
+				let j = i + 1;
+				if (s[j] === ">" || s[j] === "|") j++;
+				i = redirect(j, fd === undefined || fd === "1");
+			} else if (c === "&" && s[i + 1] === ">") {
+				// &> &>>: stdout and stderr
+				pushWord();
+				let j = i + 2;
+				if (s[j] === ">") j++;
+				i = redirect(j, true);
 			} else if (c === "&") {
 				const prev = s[i - 1];
 				const next = s[i + 1];
@@ -1221,8 +1291,5 @@ export function detectShellBackground(command: string): string | undefined {
 	}
 
 	scan(0, false, true);
-	if (found.has("wait") || found.has("$!")) return undefined;
-	for (const w of ["nohup", "setsid", "disown"]) if (found.has(w)) return `\`${w}\``;
-	if (found.has("&")) return "a trailing `&`";
-	return undefined;
+	return { found, redirects };
 }
