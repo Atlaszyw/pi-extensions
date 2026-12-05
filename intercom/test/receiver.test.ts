@@ -367,3 +367,44 @@ test("a poll during a pending doorbell delivery delivers once", { timeout: 5000 
 	assert.equal(calls.length, 1);
 	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
 });
+
+test("a failed doorbell delivery gives the message back to the poll", { timeout: 5000 }, async () => {
+	const root = tmp();
+	const one = msg("m1", "2026-12-06T00:00:01.000Z");
+	await writeMessage(root, one);
+
+	let release: (() => void) | undefined;
+	let hang = true;
+	let fail = false;
+	const delivered: string[] = [];
+	const h = harness(root, {
+		deliver: async (m) => {
+			if (hang) {
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			}
+			if (fail) throw new Error("session is closing");
+			delivered.push(m.id);
+		},
+	});
+
+	const bell = h.receiver.handleDoorbell(one);
+	await new Promise((r) => setTimeout(r, 50));
+
+	// The poll finds the doorbell mid-delivery and must leave the message in the inbox.
+	await h.receiver.pollOnce();
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"]);
+
+	// The doorbell delivery now fails; the message is not lost.
+	hang = false;
+	fail = true;
+	release?.();
+	assert.deepEqual(await bell, { ok: false, error: "session is closing" });
+	assert.deepEqual(delivered, []);
+
+	fail = false;
+	await h.receiver.pollOnce();
+	assert.deepEqual(delivered, ["m1"]);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+});

@@ -172,10 +172,15 @@ export class Receiver {
 	}
 
 	private async process(msg: Message): Promise<void> {
-		if (this.o.seen.has(msg.id) || this.inflight.has(msg.id)) {
-			// Delivered already, or the doorbell is delivering it right now: either way this
-			// claim only has to be released, and the delivery that holds the message settles it.
+		if (this.o.seen.has(msg.id)) {
+			// Delivered already: this claim only has to be released.
 			await this.settle(msg.id);
+			return;
+		}
+		if (this.inflight.has(msg.id)) {
+			// The doorbell is delivering this message right now. Put the file back instead of
+			// dropping the claim: if that delivery fails, the next poll must still find it.
+			await unclaimMessage(this.o.root, this.o.selfId, msg.id, this.o.owner).catch((error: unknown) => this.report(error));
 			return;
 		}
 		this.inflight.add(msg.id);
