@@ -221,6 +221,11 @@ async function deliver(s: State, msg: Message): Promise<void> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
+	// A batch session that has gone idle is about to exit: waking it would keep the job alive,
+	// and nothing would answer. Throwing hands the file back to the inbox for its next run.
+	if (s.reg.mode === "print" && s.ctx.isIdle()) {
+		throw new Error("this batch session is not running; the message stays in its inbox");
+	}
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
 		refreshStatus(s);
