@@ -1,0 +1,556 @@
+/**
+ * End-to-end tests: two real pi processes (RPC mode) sharing one project folder, each with
+ * only this extension loaded, talking to a local mock OpenAI server. The mock answers a few
+ * keyword prompts with scripted `intercom` tool calls and acknowledges tool results.
+ *
+ * Run: node --test test/integration.mjs      (needs pi on PATH; no network)
+ */
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { after, before, test } from "node:test";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const EXTENSION = join(ROOT, "extensions", "intercom", "index.ts");
+
+const HEARTBEAT = "500";
+const FAST_POLL = "200";
+
+// ---------------------------------------------------------------- mock model
+
+const SCRIPT = {
+	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
+	LIST_PEERS: ["intercom", { action: "list" }],
+};
+
+/** "SEND_TO <target>" sends the fixed test message; the target is a name, id or prefix. */
+const SEND_TO = /SEND_TO ([^\s]+)/;
+
+const textOf = (content) =>
+	typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? "").join("") : "";
+
+/** Requests the mock model has served, for asserting what a session was told. */
+let requests = [];
+let callSeq = 0;
+
+function sse(res, chunks) {
+	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+	for (const c of chunks) res.write(`data: ${typeof c === "string" ? c : JSON.stringify(c)}\n\n`);
+	res.end();
+}
+
+const server = createServer((req, res) => {
+	let raw = "";
+	req.on("data", (c) => (raw += c));
+	req.on("end", () => {
+		const body = JSON.parse(raw || "{}");
+		const last = body.messages?.at(-1) ?? {};
+		const lastText = textOf(last.content);
+		requests.push({ role: last.role, last: lastText });
+		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
+		const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
+		const reply = (text) =>
+			sse(res, [
+				{ ...base, choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] },
+				{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage },
+				"[DONE]",
+			]);
+		const call = (fn) => ({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fn }] } }] });
+		const tool = (name, args) =>
+			sse(res, [
+				call({ id: `call_${++callSeq}`, type: "function", function: { name, arguments: "" } }),
+				call({ function: { arguments: JSON.stringify(args) } }),
+				{ ...base, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage },
+				"[DONE]",
+			]);
+
+		if (last.role === "tool") {
+			// The reply to an ask arrives as the ask tool's result.
+			return reply("ACK-TOOL");
+		}
+		// An injected message from the other session: answer its ask.
+		if (lastText.includes("PLEASE_REPLY") && lastText.includes("another pi agent session")) {
+			return tool("intercom", { action: "reply", message: "PONG" });
+		}
+		if (last.role === "user" && body.tools?.length) {
+			const sendMatch = SEND_TO.exec(lastText);
+			if (sendMatch) return tool("intercom", { action: "send", to: sendMatch[1], message: "hello-b" });
+			const keyword = Object.keys(SCRIPT)
+				.sort((a, b) => b.length - a.length)
+				.find((k) => lastText.includes(k));
+			if (keyword) {
+				const [name, args] = SCRIPT[keyword];
+				return tool(name, args);
+			}
+		}
+		return reply("ACK");
+	});
+});
+
+// ---------------------------------------------------------------- pi harness
+
+let agentDir;
+const extraTemps = [];
+const live = new Set();
+
+before(async () => {
+	await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+	const port = server.address().port;
+	agentDir = mkdtempSync(join(tmpdir(), "intercom-agent-"));
+	writeFileSync(
+		join(agentDir, "models.json"),
+		JSON.stringify({
+			providers: {
+				mock: {
+					baseUrl: `http://127.0.0.1:${port}/v1`,
+					api: "openai-completions",
+					apiKey: "test-key",
+					models: [
+						{
+							id: "main",
+							name: "main",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128000,
+							maxTokens: 4096,
+						},
+					],
+				},
+			},
+		}),
+	);
+});
+
+after(() => {
+	server.close();
+	for (const child of live) child.kill("SIGKILL");
+	rmSync(agentDir, { recursive: true, force: true });
+	for (const dir of extraTemps) rmSync(dir, { recursive: true, force: true });
+});
+
+function workdir() {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-work-"));
+	extraTemps.push(dir);
+	return dir;
+}
+
+const intercomRoot = (cwd) => join(cwd, ".pi", "intercom");
+
+function registrations(cwd) {
+	const dir = join(intercomRoot(cwd), "sessions");
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir)
+		.filter((n) => n.endsWith(".json") && !n.startsWith("."))
+		.flatMap((n) => {
+			try {
+				const reg = JSON.parse(readFileSync(join(dir, n), "utf8"));
+				return reg && reg.v === 1 ? [reg] : [];
+			} catch {
+				return [];
+			}
+		});
+}
+
+const registrationOf = (cwd, pid) => registrations(cwd).find((r) => r.pid === pid);
+
+/** A message file sitting in a session's inbox, by the message text it carries. */
+function inboxTexts(cwd, id) {
+	const dir = join(intercomRoot(cwd), "inbox", id);
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir)
+		.filter((n) => !n.startsWith(".") && n.endsWith(".json"))
+		.flatMap((n) => {
+			try {
+				return [JSON.parse(readFileSync(join(dir, n), "utf8")).text];
+			} catch {
+				return [];
+			}
+		});
+}
+
+function startPi(opts) {
+	const { cwd, sessionDir, env = {}, extraArgs = [], print = undefined } = opts;
+	const args = [
+		...(print === undefined ? ["--mode", "rpc"] : []),
+		...(print === undefined ? [] : ["-p", print]),
+		"--offline",
+		"--no-mcp",
+		"--agent-dir",
+		agentDir,
+		"--session-dir",
+		sessionDir,
+		"-e",
+		EXTENSION,
+		"--model",
+		"mock/main",
+		...extraArgs,
+	];
+	const child = spawn("pi", args, {
+		cwd,
+		env: { ...process.env, ...env },
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	live.add(child);
+	const events = [];
+	const waiters = [];
+	let stderr = "";
+	child.stderr.on("data", (d) => (stderr += d));
+	child.on("exit", () => live.delete(child));
+	createInterface({ input: child.stdout }).on("line", async (line) => {
+		let msg;
+		try {
+			msg = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if (msg.type === "extension_ui_request" && ["select", "confirm", "input", "editor"].includes(msg.method)) {
+			child.stdin.write(`${JSON.stringify({ type: "extension_ui_response", id: msg.id, cancelled: true })}\n`);
+		}
+		events.push(msg);
+		for (const w of [...waiters]) {
+			if (w.match(msg)) {
+				waiters.splice(waiters.indexOf(w), 1);
+				w.resolve(msg);
+			}
+		}
+	});
+	const waitFor = (match, ms = 20000) =>
+		new Promise((ok, fail) => {
+			const hit = events.find(match);
+			if (hit) return ok(hit);
+			const timer = setTimeout(() => fail(new Error(`timeout waiting for event\nstderr:\n${stderr}`)), ms);
+			waiters.push({ match, resolve: (m) => (clearTimeout(timer), ok(m)) });
+		});
+	let seq = 0;
+	const send = (cmd) => {
+		const id = `t${++seq}`;
+		child.stdin.write(`${JSON.stringify({ id, ...cmd })}\n`);
+		return waitFor((m) => m.type === "response" && m.id === id);
+	};
+	const settledCount = () => events.filter((m) => m.type === "agent_settled").length;
+	const prompt = async (message) => {
+		const before = settledCount();
+		const res = await send({ type: "prompt", message });
+		assert.equal(res.success, true, `prompt rejected: ${JSON.stringify(res)}`);
+		if (res.data?.disposition === "handled") return res;
+		await waitFor(() => settledCount() > before);
+		return res;
+	};
+	const toolResults = () =>
+		events
+			.filter((m) => m.type === "tool_execution_end")
+			.map((m) => ({ name: m.toolName, isError: m.isError, text: textOf(m.result?.content), details: m.result?.details }));
+	/** Injected messages this session was shown, as { customType, text }. */
+	const injected = () =>
+		events.flatMap((m) => {
+			const message = m.type === "message_end" ? m.message : undefined;
+			if (!message) return [];
+			const custom = message.role === "custom" || message.role === "user";
+			if (!custom) return [];
+			return [{ role: message.role, customType: message.customType, text: textOf(message.content) }];
+		});
+	const stop = () =>
+		new Promise((ok) => {
+			if (child.exitCode !== null) return ok();
+			child.on("exit", ok);
+			child.stdin.end();
+			setTimeout(() => child.kill("SIGKILL"), 5000).unref();
+		});
+	return {
+		child,
+		pid: child.pid,
+		cwd,
+		send,
+		prompt,
+		waitFor,
+		events,
+		injected,
+		toolResults,
+		settledCount,
+		stop,
+		stderr: () => stderr,
+	};
+}
+
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+async function eventually(cond, ms = 15000, what = "condition") {
+	const end = Date.now() + ms;
+	for (;;) {
+		if (await cond()) return;
+		if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+		await sleep(50);
+	}
+}
+
+/**
+ * Wait until `pi` itself lists `name` as online. A session resolves targets from its own
+ * scan, not from the files on disk, so a test that addresses a peer by name must wait for
+ * that view, not for the registration file.
+ */
+async function waitUntilListed(pi, name, ms = 20000) {
+	await eventually(
+		async () => {
+			await pi.prompt("LIST_PEERS now");
+			const text = pi.toolResults().at(-1)?.text ?? "";
+			return new RegExp(`\\b${name}\\b`).test(text) && text.includes("[online]");
+		},
+		ms,
+		`${name} to be listed online`,
+	);
+}
+
+/** Start an interactive session, name it, and wait until its registration is on disk. */
+async function session(cwd, name, env = {}) {
+	const pi = startPi({ cwd, sessionDir: join(cwd, `.sessions-${name}`), env });
+	await pi.prompt(`/intercom name ${name}`);
+	await eventually(() => registrationOf(cwd, pi.pid), 15000, `the registration of ${name}`);
+	return pi;
+}
+
+const baseEnv = () => ({
+	PI_INTERCOM_HEARTBEAT_MS: HEARTBEAT,
+	PI_INTERCOM_POLL_MS: FAST_POLL,
+});
+
+const sentToB = (pi) => pi.injected().find((m) => m.text.includes("hello-b"));
+
+// ---------------------------------------------------------------- tests
+
+test("mailbox only: send wakes the idle receiver", async () => {
+	requests = [];
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, a.pid) && registrationOf(cwd, b.pid), 15000, "both registrations");
+		await waitUntilListed(a, "b");
+
+		const settledBefore = b.settledCount();
+		await a.prompt("SEND_TO b now");
+		const result = a.toolResults().at(-1);
+		assert.equal(result.name, "intercom");
+		assert.equal(result.isError, false, result.text);
+		assert.match(result.text, /inbox/);
+
+		await eventually(() => sentToB(b), 8000, "b to receive hello-b");
+		const got = sentToB(b);
+		assert.match(got.text, /hello-b/);
+		await eventually(() => b.settledCount() > settledBefore, 8000, "b to start a turn");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("ask/reply round trip returns the reply as a's tool result", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_ASK_TIMEOUT_MS: "8000" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, a.pid) && registrationOf(cwd, b.pid), 15000, "both registrations");
+		await waitUntilListed(a, "b");
+
+		await a.prompt("ASK_B now");
+		const asks = a.toolResults().filter((r) => r.name === "intercom" && /PONG|timed out|not running/.test(r.text));
+		assert.equal(asks.length, 1, JSON.stringify(a.toolResults()));
+		assert.equal(asks[0].isError, false, asks[0].text);
+		assert.match(asks[0].text, /PONG/);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("doorbell delivers without polling", async () => {
+	const cwd = workdir();
+	const env = { PI_INTERCOM_HEARTBEAT_MS: "20000", PI_INTERCOM_POLL_MS: "60000" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.tcp, 15000, "b's doorbell port");
+		await waitUntilListed(a, "b");
+
+		await a.prompt("SEND_TO b now");
+		const result = a.toolResults().at(-1);
+		assert.equal(result.isError, false, result.text);
+		assert.match(result.text, /doorbell/);
+		await eventually(() => sentToB(b), 2000, "the doorbell delivery");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("a dead doorbell falls back to the mailbox", async () => {
+	const cwd = workdir();
+	// Long enough that a still believes b is alive while its port has already stopped answering.
+	const env = { PI_INTERCOM_HEARTBEAT_MS: "2000", PI_INTERCOM_POLL_MS: FAST_POLL };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const bId = registrationOf(cwd, b.pid).id;
+		assert.ok(registrationOf(cwd, b.pid).tcp, "b registered a doorbell port");
+
+		// SIGKILL takes the listener away but leaves the registration (and its port) behind.
+		b.child.kill("SIGKILL");
+		await new Promise((ok) => b.child.on("exit", ok));
+
+		await a.prompt("SEND_TO b now");
+		const result = a.toolResults().at(-1);
+		assert.equal(result.isError, false, result.text);
+		assert.match(result.text, /inbox/);
+		assert.doesNotMatch(result.text, /doorbell/);
+
+		await eventually(() => inboxTexts(cwd, bId).includes("hello-b"), 8000, "the message in b's inbox");
+	} finally {
+		await a.stop();
+	}
+});
+
+test("a message to a stopped session arrives after resume", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	let resumed;
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "b", 15000, "b's registration");
+		await waitUntilListed(a, "b");
+		const sessionId = registrationOf(cwd, b.pid).id;
+
+		await b.stop();
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "exited", 15000, "b to exit");
+
+		await a.prompt("SEND_TO b now");
+		assert.match(a.toolResults().at(-1).text, /not running|resume/);
+
+		resumed = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env, extraArgs: ["--session-id", sessionId] });
+		await eventually(() => registrationOf(cwd, resumed.pid)?.status !== "exited", 15000, "the resumed registration");
+		await eventually(() => sentToB(resumed), 8000, "the resumed session to receive hello-b");
+		await sleep(1000);
+		assert.equal(resumed.injected().filter((m) => m.text.includes("hello-b")).length, 1, "only once");
+	} finally {
+		await a.stop();
+		await b.stop();
+		if (resumed) await resumed.stop();
+	}
+});
+
+test("a SIGKILLed session turns silent for the others", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "b", 15000, "b's registration");
+
+		b.child.kill("SIGKILL");
+		await new Promise((ok) => b.child.on("exit", ok));
+
+		await eventually(
+			async () => {
+				if (a.toolResults().filter((r) => /silent/.test(r.text)).length > 0) return true;
+				const asked = a.events.filter((m) => m.type === "tool_execution_end").length;
+				await a.prompt("LIST_PEERS now");
+				return a.toolResults().length > asked && /silent/.test(a.toolResults().at(-1).text);
+			},
+			8000,
+			"b to show as silent",
+		);
+
+		await a.prompt("ASK_B now");
+		const failed = a.toolResults().at(-1);
+		assert.equal(failed.isError, true, failed.text);
+		assert.match(failed.text, /not running|silent/);
+	} finally {
+		await a.stop();
+	}
+});
+
+test("reload keeps the registration owner and does not mark it exited", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "b", 15000, "b's registration");
+		const before = registrationOf(cwd, b.pid);
+
+		await b.send({ type: "prompt", message: "/reload" });
+		await sleep(2500);
+		assert.ok(b.child.exitCode === null, "the process is still running");
+		const after = registrationOf(cwd, b.pid);
+		assert.ok(after, "the registration is still there");
+		assert.equal(after.owner, before.owner);
+		assert.notEqual(after.status, "exited");
+	} finally {
+		await b.stop();
+	}
+});
+
+test("an idle print-mode session leaves mail in its inbox", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_POLL_MS: "60000" };
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	const print = spawn(
+		"pi",
+		[
+			"-p",
+			"PRINT_ONLY",
+			"--offline",
+			"--no-mcp",
+			"--agent-dir",
+			agentDir,
+			"--session-dir",
+			join(cwd, ".sessions-print"),
+			"-e",
+			EXTENSION,
+			"--model",
+			"mock/main",
+		],
+		{ cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] },
+	);
+	live.add(print);
+	print.on("exit", () => live.delete(print));
+	const printExit = new Promise((ok) => print.on("exit", ok));
+
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await eventually(() => registrationOf(cwd, print.pid)?.mode === "print", 15000, "the print registration");
+		const printId = registrationOf(cwd, print.pid).id;
+		await sleep(1500);
+
+		await printExit;
+		await eventually(() => registrationOf(cwd, print.pid)?.status === "exited", 15000, "the print session to exit");
+
+		await a.prompt(`SEND_TO ${printId.slice(0, 8)} now`);
+		await eventually(() => inboxTexts(cwd, printId).includes("hello-b"), 8000, "the message to stay in the inbox");
+		assert.equal(registrationOf(cwd, print.pid).status, "exited");
+	} finally {
+		await a.stop();
+		if (print.exitCode === null) print.kill("SIGKILL");
+	}
+});
