@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import { Receiver, SeenSet, type ReceiverOptions } from "../extensions/intercom/receiver.ts";
+import { claimMessage } from "../extensions/intercom/store.ts";
 import { listInbox, newOwner, writeMessage, type Message } from "../extensions/intercom/store.ts";
 
 const temps: string[] = [];
@@ -196,19 +197,59 @@ test("another owner's claim is reclaimed only after reclaimMs of local observati
 	assert.deepEqual(h.delivered, ["m1"]);
 });
 
-test("this owner's claim is never reclaimed", async () => {
+test("our own leftover claim is taken back after reclaimMs unless it is in use", async () => {
 	const root = tmp();
 	let t = 0;
 	const owner = newOwner();
 	const h = harness(root, { now: () => t, owner });
 	const dir = join(root, "inbox", "target");
 	mkdirSync(dir, { recursive: true });
-	writeFileSync(join(dir, `.claimed-${owner}-m1`), JSON.stringify(msg("m1", "2026-12-06T00:00:01.000Z")));
-	t = 1_000_000;
+	const claim = join(dir, `.claimed-${owner}-m1`);
+	writeFileSync(claim, JSON.stringify(msg("m1", "2026-12-06T00:00:01.000Z")));
+
+	// Leftover of a poll that died between claim and finish.
 	await h.receiver.reclaimStale();
 	assert.deepEqual(readdirSync(dir), [`.claimed-${owner}-m1`]);
+	t = 119_999;
+	await h.receiver.reclaimStale();
+	assert.deepEqual(readdirSync(dir), [`.claimed-${owner}-m1`]);
+	t = 120_000;
+	await h.receiver.reclaimStale();
+	assert.deepEqual(readdirSync(dir), ["m1.json"], "a dead claim goes back to the inbox");
 });
 
+test("our own claim is kept while it is being delivered or is deferred", async () => {
+	const root = tmp();
+	let t = 0;
+	const dir = join(root, "inbox", "target");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, "m1.json"), JSON.stringify(msg("m1", "2026-12-06T00:00:01.000Z")));
+	writeFileSync(join(dir, "m2.json"), JSON.stringify(msg("m2", "2026-12-06T00:00:02.000Z")));
+
+	let release;
+	const h2 = harness(root, {
+		now: () => t,
+		deliver: async (m) => {
+			if (m.id === "m1") {
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				return "done";
+			}
+			return "deferred";
+		},
+	});
+	const polling = h2.receiver.pollOnce();
+	await new Promise((r) => setTimeout(r, 50));
+	// m1 is being delivered, m2 is deferred: both keep their claim past the reclaim window.
+	t = 500_000;
+	await h2.receiver.reclaimStale();
+	const claimedNow = readdirSync(dir).filter((n) => n.startsWith(".claimed-"));
+	assert.equal(claimedNow.length, 2, JSON.stringify(readdirSync(dir)));
+
+	release?.();
+	await polling;
+});
 test("a claim that disappeared stops being tracked", async () => {
 	const root = tmp();
 	let t = 0;

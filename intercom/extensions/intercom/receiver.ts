@@ -104,7 +104,7 @@ export class Receiver {
 	/** Ids claimed by this poll and not yet released: never reclaimed under us. */
 	private readonly processing = new Set<string>();
 	/** `${owner}/${msgId}` -> local time this process first saw the claim. */
-	private readonly foreignClaims = new Map<string, number>();
+	private readonly claimsSeen = new Map<string, number>();
 
 	constructor(options: ReceiverOptions) {
 		this.o = options;
@@ -246,9 +246,13 @@ export class Receiver {
 	}
 
 	/**
-	 * Take back claims of owners that are no longer around (a receiver killed between claim
-	 * and finish). Only after `reclaimMs` of watching the same claim from this process, so a
-	 * live owner that is merely slow keeps its message.
+	 * Take back claims whose owner stopped working on them: another process that died between
+	 * claim and finish, or this process's own claim left by a poll (or a doorbell) that never
+	 * reached settle. A claim this process is handling right now — being delivered, or
+	 * deferred until pi records it — is never taken back.
+	 *
+	 * Only after `reclaimMs` of watching the same claim locally, so a live owner that is
+	 * merely slow keeps its message.
 	 */
 	async reclaimStale(): Promise<void> {
 		let claimed: { owner: string; msgId: string }[];
@@ -262,12 +266,13 @@ export class Receiver {
 		const now = this.clock();
 		const live = new Set<string>();
 		for (const { owner, msgId } of claimed) {
-			if (owner === this.o.owner) continue;
+			const ours = owner === this.o.owner;
+			if (ours && (this.processing.has(msgId) || this.deferred.has(msgId))) continue;
 			const key = `${owner}/${msgId}`;
 			live.add(key);
-			const firstSeen = this.foreignClaims.get(key);
+			const firstSeen = this.claimsSeen.get(key);
 			if (firstSeen === undefined) {
-				this.foreignClaims.set(key, now);
+				this.claimsSeen.set(key, now);
 				continue;
 			}
 			if (now - firstSeen < this.o.reclaimMs) continue;
@@ -277,10 +282,10 @@ export class Receiver {
 				this.report(error);
 				continue;
 			}
-			this.foreignClaims.delete(key);
+			this.claimsSeen.delete(key);
 		}
-		for (const key of [...this.foreignClaims.keys()]) {
-			if (!live.has(key)) this.foreignClaims.delete(key);
+		for (const key of [...this.claimsSeen.keys()]) {
+			if (!live.has(key)) this.claimsSeen.delete(key);
 		}
 	}
 

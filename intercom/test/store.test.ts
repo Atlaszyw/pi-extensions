@@ -328,3 +328,13 @@ test("removeStaleSession clears .bad files so the inbox dir can go", async () =>
 	await removeStaleSession(root, "s1", Date.now());
 	assert.equal(existsSync(dir), false);
 });
+
+test("claimMessage puts the file back when reading the claim fails", async () => {
+	const root = tmp();
+	const dir = join(root, "inbox", "target");
+	// A directory where the message file should be: rename succeeds, readFile fails (EISDIR).
+	mkdirSync(join(dir, "m1.json"), { recursive: true });
+	await assert.rejects(() => claimMessage(root, "target", "m1", newOwner()));
+	assert.deepEqual(readdirSync(dir), ["m1.json"], "the message is back where it was");
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"]);
+});

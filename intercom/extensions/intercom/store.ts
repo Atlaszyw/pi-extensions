@@ -411,6 +411,9 @@ export async function claimMessage(root: string, id: string, msgId: string, owne
 		raw = await readFile(target, "utf8");
 	} catch (error) {
 		if (errno(error) === "ENOENT") return "gone";
+		// A transient read error (ESTALE, EIO) must not strand the message under a claim name:
+		// give it back its own name and let the caller retry on a later poll.
+		await rename(target, messagePath(root, id, msgId)).catch(() => {});
 		throw error;
 	}
 
