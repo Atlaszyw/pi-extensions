@@ -78,6 +78,8 @@ interface State {
 	heartbeat?: NodeJS.Timeout;
 	/** True while a heartbeat round is in flight: a stuck NFS read must not pile rounds up. */
 	ticking: boolean;
+	/** Set by agent_start and cleared by agent_settled: isIdle() is also false during compaction. */
+	running: boolean;
 	stopped: boolean;
 	lastErrorAt: number;
 }
@@ -206,6 +208,9 @@ function reportError(s: State, error: unknown): void {
 
 function acceptIncoming(s: State): boolean {
 	if (s.stopped) return false;
+	// isIdle() is also false while pi compacts: nothing is streaming then, so a steered message
+	// would only be appended to the transcript. Leave the mail for after the compaction.
+	if (!s.ctx.isIdle() && !s.running) return false;
 	// A print-mode session that is idle leaves its mail in the inbox: nothing would read it,
 	// and waking it would keep a batch job alive.
 	if (s.reg.mode === "print") return !s.ctx.isIdle();
@@ -475,6 +480,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		localFs: rootResult.localFs,
 		stopped: false,
 		ticking: false,
+		running: false,
 		lastErrorAt: 0,
 	};
 
@@ -809,12 +815,14 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 	pi.on("agent_start", () => {
 		const s = session.current;
 		if (!s || s.stopped) return;
+		s.running = true;
 		void writeReg(session, { status: "busy" });
 	});
 
 	pi.on("agent_settled", () => {
 		const s = session.current;
 		if (!s || s.stopped) return;
+		s.running = false;
 		s.currentAsk = undefined;
 		void writeReg(session, { status: "idle" });
 	});
