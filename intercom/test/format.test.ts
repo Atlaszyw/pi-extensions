@@ -57,15 +57,29 @@ test("inboundContent names the sender and how to reply", () => {
 	assert.match(ask, /1234/);
 	assert.match(ask, /waiting for your reply/);
 	assert.ok(ask.includes('intercom({ action: "reply"'));
+	assert.match(ask, /address: b/);
 	assert.match(ask, /not from your user/);
 	assert.ok(ask.trimEnd().endsWith("PLEASE_REPLY"));
 
 	const send = inboundContent(msg({ kind: "send", text: "hello-b" }), {});
 	assert.doesNotMatch(send, /action: "reply"/);
+	assert.ok(send.includes('intercom({ action: "send", to: "b", message: "..." })'));
+	assert.match(send, /address: b/);
 	assert.ok(send.trimEnd().endsWith("hello-b"));
 
 	const late = inboundContent(msg(), { late: true });
 	assert.match(late, /late reply/);
+});
+
+test("an unnamed sender is addressed by its id prefix", () => {
+	const bare = msg({
+		kind: "send",
+		from: { id: "bbbbbbbb-1111-1111-1111-111111111111", host: "node1" },
+		text: "hi",
+	});
+	const content = inboundContent(bare, {});
+	assert.match(content, /address: bbbbbbbb/);
+	assert.ok(content.includes('to: "bbbbbbbb"'));
 });
 
 test("listText marks states and the local-disk warning", () => {

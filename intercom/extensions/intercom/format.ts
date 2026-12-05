@@ -1,23 +1,27 @@
 import type { InboundAsk } from "./asks.ts";
+import { displayName } from "./peers.ts";
 import type { Peer } from "./peers.ts";
-import type { Message, Registration } from "./store.ts";
+import type { Message } from "./store.ts";
 
 /**
  * Text this file produces is read by the model (English) or pasted into a
  * list/status line for the human. Nothing here does I/O.
  */
 
-// peers.ts exports the same rule; a local copy keeps this module free of
-// runtime imports from the transport layer in either direction.
-function peerName(reg: Registration): string {
-	return reg.name ?? `${reg.host}-${reg.id.slice(0, 6)}`;
-}
-
 function senderLine(msg: Message): string {
 	const who = msg.from.name ?? msg.from.id.slice(0, 6);
 	const where = [msg.from.host];
 	if (msg.from.job) where.push(`job ${msg.from.job}`);
-	return `From ${who} (${where.join(", ")})`;
+	return `From ${who} (${where.join(", ")}) — address: ${addressOf(msg)}`;
+}
+
+/**
+ * The string a model can paste back into `to`. Unnamed sessions are displayed as
+ * host-xxxxxx in a list but cannot be addressed by that, so they fall back to the
+ * id prefix, written the same way a list row shows it.
+ */
+function addressOf(msg: Message): string {
+	return msg.from.name ?? msg.from.id.slice(0, 8);
 }
 
 /** The injected message body: who sent it, how to answer, then the text. */
@@ -30,6 +34,8 @@ export function inboundContent(msg: Message, opts: { late?: boolean } = {}): str
 	];
 	if (msg.kind === "ask") {
 		instructions.push('To answer, call intercom({ action: "reply", message: "..." }). Use to when several peers wait.');
+	} else {
+		instructions.push(`To answer, call intercom({ action: "send", to: "${addressOf(msg)}", message: "..." }).`);
 	}
 	return `${header.join("\n")}\n\n${instructions.join("\n")}\n\n${msg.text}`;
 }
@@ -57,7 +63,7 @@ export function peerLine(peer: Peer, _selfId: string, nowMs: number = Date.now()
 	if (reg.mode === "print") details.push("batch");
 	if (reg.model) details.push(reg.model);
 	const beat = peer.state === "silent" ? ` · no heartbeat for ${duration(nowMs - peer.lastChangeMs)}` : "";
-	return `• ${peerName(reg)} (${reg.id.slice(0, 8)}) — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
+	return `• ${displayName(reg)} (${reg.id.slice(0, 8)}) — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
 }
 
 export function listText(
