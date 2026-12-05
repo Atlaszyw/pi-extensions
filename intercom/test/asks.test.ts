@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { AskWaiter, PendingAsks } from "../extensions/intercom/asks.ts";
+import type { Message } from "../extensions/intercom/store.ts";
+
+function msg(patch: Partial<Message> = {}): Message {
+	return {
+		v: 1,
+		id: "m1",
+		kind: "reply",
+		from: { id: "peer-b", name: "b", host: "node1", job: "42" },
+		to: "self",
+		text: "PONG",
+		sentAt: "2026-12-06T00:00:00.000Z",
+		...patch,
+	};
+}
+
+test("offer resolves only the matching reply from the target", async () => {
+	const waiter = new AskWaiter();
+	const wait = waiter.start("ask-1", "peer-b", 10_000);
+	assert.deepEqual(waiter.waiting(), { askId: "ask-1", targetId: "peer-b" });
+
+	assert.equal(waiter.offer(msg({ replyTo: "other-ask" })), false);
+	assert.equal(waiter.offer(msg({ replyTo: "ask-1", from: { id: "peer-c", host: "node2" } })), false);
+	assert.equal(waiter.offer(msg({ replyTo: "ask-1", kind: "send" })), false);
+	assert.deepEqual(waiter.waiting(), { askId: "ask-1", targetId: "peer-b" });
+
+	const reply = msg({ id: "m2", replyTo: "ask-1", text: "PONG" });
+	assert.equal(waiter.offer(reply), true);
+	assert.equal(await wait.promise, reply);
+	assert.equal(waiter.waiting(), undefined);
+});
+
+test("a second start while waiting throws", () => {
+	const waiter = new AskWaiter();
+	const wait = waiter.start("ask-1", "peer-b", 10_000);
+	assert.throws(() => waiter.start("ask-2", "peer-c", 10_000), /already waiting/);
+	waiter.fail("test over");
+	void wait.promise.catch(() => undefined);
+});
+
+test("timeout rejects with the ask id in the message", async () => {
+	const waiter = new AskWaiter();
+	const wait = waiter.start("ask-42", "peer-b", 20);
+	await assert.rejects(wait.promise, (error: Error) => {
+		assert.match(error.message, /timed out/);
+		assert.match(error.message, /ask-42/);
+		return true;
+	});
+	assert.equal(waiter.waiting(), undefined);
+});
+
+test("abort rejects and frees the waiter", async () => {
+	const waiter = new AskWaiter();
+	const controller = new AbortController();
+	const wait = waiter.start("ask-1", "peer-b", 10_000, controller.signal);
+	controller.abort();
+	await assert.rejects(wait.promise, /cancel/);
+	assert.equal(waiter.waiting(), undefined);
+	assert.equal(waiter.offer(msg({ replyTo: "ask-1" })), false);
+});
+
+test("fail() rejects the current wait", async () => {
+	const waiter = new AskWaiter();
+	const wait = waiter.start("ask-1", "peer-b", 10_000);
+	waiter.fail("session b is not running");
+	await assert.rejects(wait.promise, /not running/);
+	assert.equal(waiter.waiting(), undefined);
+});
+
+test("pick: current, then the single pending one, else to disambiguates", () => {
+	const pending = new PendingAsks();
+	const none = pending.pick(undefined, undefined);
+	assert.equal(none.ok, false);
+	assert.match(none.ok ? "" : none.error, /no pending/);
+
+	const first = msg({ id: "ask-1", kind: "ask", text: "first question" });
+	pending.add(first, 1_000);
+	assert.equal(pending.list()[0].preview.length > 0, true);
+	assert.equal(pending.pick(undefined, undefined).ok, true);
+	assert.equal(pending.pick(undefined, "ask-1").ok, true);
+	assert.equal(pending.pick("b", undefined).ok, true);
+	assert.equal(pending.pick("peer-b", undefined).ok, true);
+
+	const second = msg({
+		id: "ask-2",
+		kind: "ask",
+		text: "second question",
+		from: { id: "peer-c", name: "c", host: "node2" },
+	});
+	pending.add(second, 2_000);
+	assert.equal(pending.list().length, 2);
+
+	const ambiguous = pending.pick(undefined, undefined);
+	assert.equal(ambiguous.ok, false);
+	assert.match(ambiguous.ok ? "" : ambiguous.error, /b/);
+	assert.match(ambiguous.ok ? "" : ambiguous.error, /c/);
+
+	const chosen = pending.pick("c", undefined);
+	assert.equal(chosen.ok, true);
+	assert.equal(chosen.ok ? chosen.ask.id : "", "ask-2");
+
+	const byCurrent = pending.pick(undefined, "ask-1");
+	assert.equal(byCurrent.ok, true);
+	assert.equal(byCurrent.ok ? byCurrent.ask.id : "", "ask-1");
+
+	const unknown = pending.pick("nobody", undefined);
+	assert.equal(unknown.ok, false);
+	assert.match(unknown.ok ? "" : unknown.error, /no pending/);
+
+	pending.answered("ask-1");
+	assert.equal(pending.list().length, 1);
+	assert.equal(pending.pick(undefined, undefined).ok, true);
+	pending.answered("ask-2");
+	assert.equal(pending.list().length, 0);
+});
+
+test("pending asks are listed oldest first", () => {
+	const pending = new PendingAsks();
+	pending.add(msg({ id: "late", kind: "ask", text: "later" }), 5_000);
+	pending.add(msg({ id: "early", kind: "ask", text: "earlier" }), 1_000);
+	assert.deepEqual(pending.list().map((ask) => ask.id), ["early", "late"]);
+});
