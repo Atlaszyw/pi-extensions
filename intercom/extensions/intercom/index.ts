@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { Type } from "typebox";
 
-import { AskWaiter, PendingAsks } from "./asks.ts";
+import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
@@ -71,6 +71,8 @@ interface State {
 	pending: PendingAsks;
 	/** Breaks reply loops: one peer may only wake this session a few times per window. */
 	limiter: WakeLimiter;
+	/** A reply may still be in flight while the target already looks gone. */
+	deadGrace: DeadPeerGrace;
 	currentAsk?: string;
 	localFs?: { fsType: string; mount: string };
 	heartbeat?: NodeJS.Timeout;
@@ -377,12 +379,18 @@ async function heartbeatRound(s: State): Promise<void> {
 	const waiting = s.waiter.waiting();
 	if (waiting) {
 		const peer = s.tracker.get(waiting.targetId);
-		if (!peer) {
-			s.waiter.fail(`session ${waiting.targetId} is not running and has left the folder, so the ask was abandoned`);
-		} else if (peer.state === "silent") {
-			s.waiter.fail(`${displayName(peer.reg)} is not running: no heartbeat for ${s.timing.aliveMs} ms, so the ask was abandoned`);
-		} else if (peer.state === "exited") {
-			s.waiter.fail(`${displayName(peer.reg)} has exited, so the ask was abandoned`);
+		if (peer && peer.state === "online") {
+			s.deadGrace.clear(waiting.targetId);
+		} else if (s.deadGrace.expired(waiting.targetId)) {
+			// A peer that answered and then died still gets its answer read: a heartbeat is read
+			// by name, an inbox by listing the directory, which can lag on a shared filesystem.
+			if (!peer) {
+				s.waiter.fail(`session ${waiting.targetId} is not running and has left the folder, so the ask was abandoned`);
+			} else if (peer.state === "silent") {
+				s.waiter.fail(`${displayName(peer.reg)} is not running: no heartbeat for ${s.timing.aliveMs} ms, so the ask was abandoned`);
+			} else {
+				s.waiter.fail(`${displayName(peer.reg)} has exited, so the ask was abandoned`);
+			}
 		}
 	}
 	refreshStatus(s);
@@ -463,6 +471,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		waiter,
 		pending,
 		limiter: new WakeLimiter(),
+		deadGrace: new DeadPeerGrace(t.heartbeatMs * 3),
 		localFs: rootResult.localFs,
 		stopped: false,
 		ticking: false,

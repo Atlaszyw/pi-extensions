@@ -166,3 +166,36 @@ export class PendingAsks {
 		return { ok: false, error: `several asks are waiting (${describeAsks(pending)}); pass to set the peer to reply to` };
 	}
 }
+
+/**
+ * Heartbeats are read by exact file name, so "the target is gone" is immediate, while its
+ * inbox is found by listing a directory, which a shared filesystem may lag on by tens of
+ * seconds. Give a reply that lag before failing the ask: a peer that answered just before it
+ * died must still be able to answer.
+ */
+export class DeadPeerGrace {
+	private readonly firstSeen = new Map<string, number>();
+	private readonly graceMs: number;
+	private readonly clock: () => number;
+
+	constructor(graceMs: number, now: () => number = Date.now) {
+		this.graceMs = graceMs;
+		this.clock = now;
+	}
+
+	/** True once the peer has been seen not running for the whole grace period. */
+	expired(peerId: string): boolean {
+		const now = this.clock();
+		const first = this.firstSeen.get(peerId);
+		if (first === undefined) {
+			this.firstSeen.set(peerId, now);
+			return false;
+		}
+		return now - first >= this.graceMs;
+	}
+
+	/** The peer is running again: the next sighting restarts the clock. */
+	clear(peerId: string): void {
+		this.firstSeen.delete(peerId);
+	}
+}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { test } from "node:test";
 
-import { AskWaiter, PendingAsks } from "../extensions/intercom/asks.ts";
+import { AskWaiter, DeadPeerGrace, PendingAsks } from "../extensions/intercom/asks.ts";
 import type { Message } from "../extensions/intercom/store.ts";
 
 function msg(patch: Partial<Message> = {}): Message {
@@ -148,4 +148,22 @@ test("waiting for a timeout keeps the process alive", async () => {
 	assert.ok(match, `the wait produced a rejection before exit, got: ${JSON.stringify(stdout)}`);
 	assert.ok(Number(match[1]) >= 280, `it waited about 300 ms, not ${match[1]} ms`);
 	assert.equal(match[2], "true", "the rejection is the timeout");
+});
+
+test("a dead target only fails the ask after the grace period", () => {
+	let t = 0;
+	const grace = new DeadPeerGrace(1500, () => t);
+	assert.equal(grace.expired("peer-b"), false, "first sighting only starts the clock");
+	t = 1499;
+	assert.equal(grace.expired("peer-b"), false);
+	t = 1500;
+	assert.equal(grace.expired("peer-b"), true, "the whole grace period passed");
+
+	// Seeing it alive again re-arms the grace period.
+	assert.equal(grace.expired("peer-c"), false);
+	grace.clear("peer-c");
+	t = 2900;
+	assert.equal(grace.expired("peer-c"), false, "cleared means the clock restarted");
+	t = 4400;
+	assert.equal(grace.expired("peer-c"), true);
 });
