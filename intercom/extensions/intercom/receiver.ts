@@ -64,7 +64,12 @@ export interface ReceiverOptions {
 	seen: SeenSet;
 	/** false while a print-mode session is idle: leave the mail in the inbox. */
 	accept: () => boolean;
-	deliver: (msg: Message) => Promise<void>;
+	/**
+	 * "done": the message is in the session record. "deferred": pi took it but has not
+	 * written it yet (a steering message still in pi's in-memory queue, which Esc or
+	 * clear_queue can drop); the extension must call settle() or release() later.
+	 */
+	deliver: (msg: Message) => Promise<"done" | "deferred">;
 	onBad?: (msgId: string) => void;
 	/** A transient filesystem error (ESTALE, EIO) skipped this round; the poll keeps running. */
 	onError?: (error: unknown) => void;
@@ -90,7 +95,15 @@ export class Receiver {
 	 * claimed by the poll while the doorbell is still delivering, and both paths would inject.
 	 */
 	private readonly inflight = new Set<string>();
-	/** `${owner}/${msgId}` -> local time this process first saw the foreign claim. */
+	/**
+	 * Messages pi accepted but has not written to the session record yet. Their claim (poll
+	 * path) or file (doorbell path) is kept until the extension settles or releases them, so
+	 * a dropped steering message is not lost.
+	 */
+	private readonly deferred = new Set<string>();
+	/** Ids claimed by this poll and not yet released: never reclaimed under us. */
+	private readonly processing = new Set<string>();
+	/** `${owner}/${msgId}` -> local time this process first saw the claim. */
 	private readonly foreignClaims = new Map<string, number>();
 
 	constructor(options: ReceiverOptions) {
@@ -158,11 +171,18 @@ export class Receiver {
 				this.o.onBad?.(msgId);
 				continue;
 			}
+			this.processing.add(claimed.id);
 			batch.push(claimed);
 		}
 
 		batch.sort(closer);
-		for (const msg of batch) await this.process(msg);
+		for (const msg of batch) {
+			try {
+				await this.process(msg);
+			} finally {
+				this.processing.delete(msg.id);
+			}
+		}
 
 		try {
 			await cleanupInbox(this.o.root, this.o.selfId, this.clock());
@@ -174,18 +194,19 @@ export class Receiver {
 	private async process(msg: Message): Promise<void> {
 		if (this.o.seen.has(msg.id)) {
 			// Delivered already: this claim only has to be released.
-			await this.settle(msg.id);
+			await this.finishClaim(msg.id);
 			return;
 		}
-		if (this.inflight.has(msg.id)) {
-			// The doorbell is delivering this message right now. Put the file back instead of
-			// dropping the claim: if that delivery fails, the next poll must still find it.
+		if (this.inflight.has(msg.id) || this.deferred.has(msg.id)) {
+			// Another path holds this message: put the file back rather than dropping it, so a
+			// failed or released delivery can still be retried.
 			await unclaimMessage(this.o.root, this.o.selfId, msg.id, this.o.owner).catch((error: unknown) => this.report(error));
 			return;
 		}
 		this.inflight.add(msg.id);
+		let outcome: "done" | "deferred";
 		try {
-			await this.o.deliver(msg);
+			outcome = await this.o.deliver(msg);
 		} catch {
 			// Not delivered: put it back so the next poll retries it.
 			this.inflight.delete(msg.id);
@@ -193,12 +214,35 @@ export class Receiver {
 			return;
 		}
 		this.inflight.delete(msg.id);
+		if (outcome === "deferred") {
+			// pi has it but has not recorded it: keep the claim until settle() or release().
+			this.deferred.add(msg.id);
+			return;
+		}
 		this.o.seen.add(msg.id);
-		await this.settle(msg.id);
+		await this.finishClaim(msg.id);
 	}
 
-	private async settle(msgId: string): Promise<void> {
+	private async finishClaim(msgId: string): Promise<void> {
 		await finishMessage(this.o.root, this.o.selfId, msgId, this.o.owner).catch((error: unknown) => this.report(error));
+	}
+
+	/** The message reached the session record: stop keeping its claim or file. */
+	async settle(msgId: string): Promise<void> {
+		this.o.seen.add(msgId);
+		this.deferred.delete(msgId);
+		await this.finishClaim(msgId);
+		await deleteMessage(this.o.root, this.o.selfId, msgId).catch((error: unknown) => this.report(error));
+	}
+
+	/** pi dropped the message before recording it: let the next poll deliver it again. */
+	async release(msgId: string): Promise<void> {
+		this.deferred.delete(msgId);
+		await unclaimMessage(this.o.root, this.o.selfId, msgId, this.o.owner).catch((error: unknown) => this.report(error));
+	}
+
+	deferredIds(): string[] {
+		return [...this.deferred];
 	}
 
 	/**
@@ -250,20 +294,26 @@ export class Receiver {
 		if (msg.to !== this.o.selfId) return { ok: false, error: "wrong recipient" };
 		if (!this.o.accept()) return { ok: false, error: "idle-print" };
 
-		if (this.inflight.has(msg.id)) {
-			// The poll is delivering this message right now. Answer the doorbell, but leave the
-			// file alone: the poll owns the claim and releases it when it is done.
+		if (this.inflight.has(msg.id) || this.deferred.has(msg.id)) {
+			// The poll is delivering this message, or pi still holds it unrecorded. Answer the
+			// doorbell, but leave the file alone: its owner settles or releases it.
 			return { ok: true, id: msg.id };
 		}
 		if (!this.o.seen.has(msg.id)) {
 			this.inflight.add(msg.id);
+			let outcome: "done" | "deferred";
 			try {
-				await this.o.deliver(msg);
+				outcome = await this.o.deliver(msg);
 			} catch (error) {
 				this.inflight.delete(msg.id);
 				return { ok: false, error: describe(error) };
 			}
 			this.inflight.delete(msg.id);
+			if (outcome === "deferred") {
+				// Keep the file: it is the only copy if pi drops the unrecorded message.
+				this.deferred.add(msg.id);
+				return { ok: true, id: msg.id };
+			}
 			this.o.seen.add(msg.id);
 		}
 		try {

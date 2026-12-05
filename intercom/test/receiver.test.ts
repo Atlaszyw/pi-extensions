@@ -69,6 +69,7 @@ function harness(root: string, patch: Partial<ReceiverOptions> = {}): Harness {
 				throw new Error("deliver failed");
 			}
 			delivered.push(m.id);
+			return "done";
 		},
 		onBad: (id) => bad.push(id),
 		onError: (e) => errors.push(e),
@@ -406,5 +407,106 @@ test("a failed doorbell delivery gives the message back to the poll", { timeout:
 	fail = false;
 	await h.receiver.pollOnce();
 	assert.deepEqual(delivered, ["m1"]);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+});
+
+test("poll path: a deferred message is held until settle", async () => {
+	const root = tmp();
+	await writeMessage(root, msg("m1", "2026-12-06T00:00:01.000Z"));
+	const calls: string[] = [];
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			return "deferred";
+		},
+	});
+
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1"]);
+	assert.deepEqual(h.receiver.deferredIds(), ["m1"]);
+	// The claim is kept, so the next poll does not find it again.
+	assert.equal((await listInbox(root, "target")).claimed.length, 1);
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1"]);
+
+	await h.receiver.settle("m1");
+	assert.deepEqual(h.receiver.deferredIds(), []);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1"], "a settled message never comes back");
+});
+
+test("poll path: a released message is delivered again by the next poll", async () => {
+	const root = tmp();
+	await writeMessage(root, msg("m1", "2026-12-06T00:00:01.000Z"));
+	const calls: string[] = [];
+	let outcome = "deferred";
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			return outcome;
+		},
+	});
+
+	await h.receiver.pollOnce();
+	assert.deepEqual(h.receiver.deferredIds(), ["m1"]);
+	await h.receiver.release("m1");
+	assert.deepEqual(h.receiver.deferredIds(), []);
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"], "back in the inbox");
+
+	outcome = "done";
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1", "m1"]);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+});
+
+test("doorbell path: a deferred message keeps its file until settle", async () => {
+	const root = tmp();
+	const one = msg("m1", "2026-12-06T00:00:01.000Z");
+	await writeMessage(root, one);
+	const calls: string[] = [];
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			return "deferred";
+		},
+	});
+
+	assert.deepEqual(await h.receiver.handleDoorbell(one), { ok: true, id: "m1" });
+	assert.deepEqual(h.receiver.deferredIds(), ["m1"]);
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"], "the file is kept");
+
+	// Neither path delivers it a second time while it is deferred.
+	assert.deepEqual(await h.receiver.handleDoorbell(one), { ok: true, id: "m1" });
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1"]);
+
+	await h.receiver.settle("m1");
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1"]);
+});
+
+test("doorbell path: a released message is delivered again by the next poll", async () => {
+	const root = tmp();
+	const one = msg("m1", "2026-12-06T00:00:01.000Z");
+	await writeMessage(root, one);
+	const calls: string[] = [];
+	let outcome = "deferred";
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			return outcome;
+		},
+	});
+
+	assert.deepEqual(await h.receiver.handleDoorbell(one), { ok: true, id: "m1" });
+	await h.receiver.release("m1");
+	assert.deepEqual(h.receiver.deferredIds(), []);
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"]);
+
+	outcome = "done";
+	await h.receiver.pollOnce();
+	assert.deepEqual(calls, ["m1", "m1"]);
 	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
 });
