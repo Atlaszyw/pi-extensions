@@ -27,9 +27,13 @@ const FAST_POLL = "200";
 // ---------------------------------------------------------------- mock model
 
 const SCRIPT = {
+	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
 };
+
+/** The `address: <x>` in an injected message head is the way back to its sender. */
+const ADDRESS = /address: ([^\s]+)/;
 
 /** "SEND_TO <target>" sends the fixed test message; the target is a name, id or prefix. */
 const SEND_TO = /SEND_TO ([^\s]+)/;
@@ -79,6 +83,11 @@ const server = createServer((req, res) => {
 		// An injected message from the other session: answer its ask.
 		if (lastText.includes("PLEASE_REPLY") && lastText.includes("another pi agent session")) {
 			return tool("intercom", { action: "reply", message: "PONG" });
+		}
+		// A model that answers every message with a message: the wake loop the breaker is for.
+		const address = ADDRESS.exec(lastText);
+		if (lastText.includes("another pi agent session") && lastText.includes("PING") && address) {
+			return tool("intercom", { action: "send", to: address[1], message: "PING again" });
 		}
 		if (last.role === "user" && body.tools?.length) {
 			const sendMatch = SEND_TO.exec(lastText);
@@ -635,12 +644,90 @@ test("a reply reaches an asker that has no registration", async () => {
 		assert.equal(replies[0].to, GHOST);
 		assert.equal(replies[0].text, "PONG");
 
+		// The mailbox file is written before the tool returns; wait for the tool to finish so
+		// the result below is never read while it is still in flight.
+		await eventually(
+			() => b.toolResults().some((r) => r.name === "intercom" && /is not running/.test(r.text)),
+			15000,
+			"b's reply tool result",
+		);
+
 		// The asker is not online, and the answer is still a success: it waits in the mailbox.
 		const replyResult = b.toolResults().filter((r) => r.name === "intercom").at(-1);
 		assert.equal(replyResult.isError, false, replyResult.text);
 		assert.match(replyResult.text, /is not running/);
 		assert.doesNotMatch(replyResult.text, /Still waiting/);
 	} finally {
+		await b.stop();
+	}
+});
+
+/** All JSONL session records of one session dir, as one string (held messages are in there). */
+function sessionRecordText(sessionDir) {
+	if (!existsSync(sessionDir)) return "";
+	return readdirSync(sessionDir)
+		.filter((n) => n.endsWith(".jsonl"))
+		.map((n) => readFileSync(join(sessionDir, n), "utf8"))
+		.join("\n");
+}
+
+/** Resolve once neither session has settled a turn for `quietMs`, or throw at `totalMs`. */
+async function loopStops(pis, quietMs = 3000, totalMs = 20000) {
+	const started = Date.now();
+	let last = pis.map((pi) => pi.settledCount());
+	let stableSince = Date.now();
+	while (Date.now() - started < totalMs) {
+		await sleep(200);
+		const now = pis.map((pi) => pi.settledCount());
+		if (now.some((n, i) => n !== last[i])) {
+			last = now;
+			stableSince = Date.now();
+		} else if (Date.now() - stableSince >= quietMs) {
+			return;
+		}
+	}
+	throw new Error("the two sessions kept waking each other for 20 s");
+}
+
+test("two peers that always answer stop waking each other after the limit", async (t) => {
+	const cwd = workdir();
+	const env = { PI_INTERCOM_HEARTBEAT_MS: "5000", PI_INTERCOM_POLL_MS: FAST_POLL, PI_INTERCOM_TCP: "0" };
+	const dirA = join(cwd, ".sessions-a");
+	const dirB = join(cwd, ".sessions-b");
+	const a = startPi({ cwd, sessionDir: dirA, env });
+	const b = startPi({ cwd, sessionDir: dirB, env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+
+		// Baselines after all the setup turns: every later settle is a wake from the peer.
+		const bBase = b.settledCount();
+		const aBase = a.settledCount();
+
+		// One message starts it: both models answer every message with another message.
+		await a.prompt("PING_B now");
+		await loopStops([a, b]);
+
+		const aWakes = a.settledCount() - aBase - 1; // minus the prompt turn itself
+		const bWakes = b.settledCount() - bBase;
+		t.diagnostic(`woken turns: a ${aWakes}, b ${bWakes} (limit 5 per sender per 2 min)`);
+		assert.ok(aWakes >= 1 && aWakes <= 5, `a was woken ${aWakes} times (limit 5)`);
+		assert.ok(bWakes >= 1 && bWakes <= 5, `b was woken ${bWakes} times (limit 5)`);
+
+		const notes = [a, b].flatMap((pi) =>
+			pi.events.filter(
+				(m) => m.type === "extension_ui_request" && m.method === "notify" && /woke this session/.test(m.message ?? ""),
+			),
+		);
+		assert.ok(notes.length >= 1, "the user was told the loop was cut");
+
+		// The message that was not allowed to wake the session is still in it, marked as such.
+		const held = [a, b].flatMap((pi) => pi.injected()).filter((m) => m.text.includes("waits for your next turn"));
+		const heldInRecord = held.length > 0 || [dirA, dirB].some((dir) => sessionRecordText(dir).includes("waits for your next turn"));
+		assert.ok(heldInRecord, "the held message reached the conversation");
+	} finally {
+		await a.stop();
 		await b.stop();
 	}
 });
