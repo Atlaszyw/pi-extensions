@@ -242,12 +242,9 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
-	// "In a turn" comes from agent_start/agent_settled rather than isIdle(). In pi 1.8 isIdle()
-	// is `!_isAgentRunActive && !isCompacting` (agent-session.js:1148), and isAgentRunActive is
-	// meant to cover tool execution; but during a long tool call it was measured as true in this
-	// scenario, and the cause is not understood. The lifecycle events are unambiguous, so they
-	// decide whether a message is steered (and can still be dropped with the queue) or is safe
-	// to settle.
+	// "In a turn" comes from agent_start/agent_settled, because those events line up with steer
+	// semantics: a message steered before the turn ends can still be dropped with the queue.
+	// isIdle() additionally counts compaction as busy, so compaction is judged separately above.
 	const busy = s.running;
 	// Released after a dropped steer: deliver it without starting a turn, because the user may
 	// have just pressed Esc and must not be woken by it.
