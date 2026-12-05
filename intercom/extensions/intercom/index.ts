@@ -213,11 +213,11 @@ function reportError(s: State, error: unknown): void {
 function acceptIncoming(s: State): boolean {
 	if (s.stopped) return false;
 	// isIdle() is also false while pi compacts: nothing is streaming then, so a steered message
-	// would only be appended to the transcript. Leave the mail for after the compaction.
+	// would be dropped with the queue. Leave the mail for after the compaction.
 	if (!s.ctx.isIdle() && !s.running) return false;
-	// A print-mode session that is idle leaves its mail in the inbox: nothing would read it,
-	// and waking it would keep a batch job alive.
-	if (s.reg.mode === "print") return !s.ctx.isIdle();
+	// A print-mode session takes mail only while it runs a turn; otherwise the job is about to
+	// exit and nothing would read the message.
+	if (s.reg.mode === "print") return s.running;
 	return true;
 }
 
@@ -225,10 +225,14 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
-	// A batch session that has gone idle is about to exit: waking it would keep the job alive,
-	// and nothing would answer. Throwing hands the file back to the inbox for its next run.
-	if (s.reg.mode === "print" && s.ctx.isIdle()) {
+	// A batch session that is not running a turn is about to exit: waking it would keep the job
+	// alive, and nothing would answer. Throwing hands the file back for its next run.
+	if (s.reg.mode === "print" && !s.running) {
 		throw new Error("this batch session is not running; the message stays in its inbox");
+	}
+	// Compaction: nothing is streaming, but nothing will read a message either yet.
+	if (!s.running && !s.ctx.isIdle()) {
+		throw new Error("pi is busy compacting; the message stays in the inbox");
 	}
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
@@ -238,15 +242,21 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
-	const idle = s.ctx.isIdle();
+	// "In a turn" comes from agent_start/agent_settled rather than isIdle(). In pi 1.8 isIdle()
+	// is `!_isAgentRunActive && !isCompacting` (agent-session.js:1148), and isAgentRunActive is
+	// meant to cover tool execution; but during a long tool call it was measured as true in this
+	// scenario, and the cause is not understood. The lifecycle events are unambiguous, so they
+	// decide whether a message is steered (and can still be dropped with the queue) or is safe
+	// to settle.
+	const busy = s.running;
 	// Released after a dropped steer: deliver it without starting a turn, because the user may
 	// have just pressed Esc and must not be woken by it.
 	const quiet = s.quiet.has(msg.id);
-	let wake = idle && !quiet;
+	let wake = !busy && !quiet;
 	let held: number | undefined;
 	// A peer that keeps waking this session stops starting turns and waits for the next one.
 	// An ask is exempt: its reply goes straight to the blocked tool call and wakes nobody.
-	if (idle && msg.kind !== "ask") {
+	if (wake && msg.kind !== "ask") {
 		const check = s.limiter.check(msg.from.id);
 		if (!check.wake) {
 			wake = false;
@@ -265,7 +275,7 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	if (wake && msg.kind === "ask") s.currentAsk = msg.id;
 	// Registered before the send: a steer can be recorded (message_end) before sendMessage
 	// returns, and that handler must find the id here.
-	if (!idle) s.steered.add(msg.id);
+	if (busy) s.steered.add(msg.id);
 	s.pi.sendMessage(
 		{
 			customType: MESSAGE_TYPE,
@@ -273,11 +283,11 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 			display: true,
 			details: msg,
 		},
-		wake ? { triggerTurn: true } : idle ? {} : { deliverAs: "steer" },
+		busy ? { deliverAs: "steer" } : wake ? { triggerTurn: true } : {},
 	);
 	refreshStatus(s);
 
-	if (!idle) {
+	if (busy) {
 		// The inbox file stays claimed until pi records the message (settle) or the turn ends
 		// without it (release, see agent_settled).
 		return "deferred";
@@ -525,7 +535,8 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		deliver: async (msg) => {
 			const now = live();
 			if (!now) throw new Error("intercom stopped in this session");
-			await deliver(now, msg);
+			// The outcome decides whether the inbox file is kept ("deferred") or settled.
+			return await deliver(now, msg);
 		},
 		onBad: (msgId) => notify(ctx, `intercom dropped an unreadable message file (${msgId})`, "warning"),
 		onError: (error) => reportError(s, error),
