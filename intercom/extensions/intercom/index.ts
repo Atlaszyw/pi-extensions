@@ -80,6 +80,10 @@ interface State {
 	ticking: boolean;
 	/** Set by agent_start and cleared by agent_settled: isIdle() is also false during compaction. */
 	running: boolean;
+	/** Steered messages pi has to record before their inbox file may be settled. */
+	steered: Set<string>;
+	/** Messages released after a dropped steer: deliver them later without waking the session. */
+	quiet: Set<string>;
 	stopped: boolean;
 	lastErrorAt: number;
 }
@@ -217,7 +221,7 @@ function acceptIncoming(s: State): boolean {
 	return true;
 }
 
-async function deliver(s: State, msg: Message): Promise<void> {
+async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
@@ -229,13 +233,16 @@ async function deliver(s: State, msg: Message): Promise<void> {
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
 		refreshStatus(s);
-		return;
+		return "done";
 	}
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
 	const idle = s.ctx.isIdle();
-	let wake = idle;
+	// Released after a dropped steer: deliver it without starting a turn, because the user may
+	// have just pressed Esc and must not be woken by it.
+	const quiet = s.quiet.has(msg.id);
+	let wake = idle && !quiet;
 	let held: number | undefined;
 	// A peer that keeps waking this session stops starting turns and waits for the next one.
 	// An ask is exempt: its reply goes straight to the blocked tool call and wakes nobody.
@@ -256,6 +263,9 @@ async function deliver(s: State, msg: Message): Promise<void> {
 		}
 	}
 	if (wake && msg.kind === "ask") s.currentAsk = msg.id;
+	// Registered before the send: a steer can be recorded (message_end) before sendMessage
+	// returns, and that handler must find the id here.
+	if (!idle) s.steered.add(msg.id);
 	s.pi.sendMessage(
 		{
 			customType: MESSAGE_TYPE,
@@ -266,6 +276,14 @@ async function deliver(s: State, msg: Message): Promise<void> {
 		wake ? { triggerTurn: true } : idle ? {} : { deliverAs: "steer" },
 	);
 	refreshStatus(s);
+
+	if (!idle) {
+		// The inbox file stays claimed until pi records the message (settle) or the turn ends
+		// without it (release, see agent_settled).
+		return "deferred";
+	}
+	if (quiet) s.quiet.delete(msg.id);
+	return "done";
 }
 
 /**
@@ -486,6 +504,8 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		stopped: false,
 		ticking: false,
 		running: false,
+		steered: new Set(),
+		quiet: new Set(),
 		lastErrorAt: 0,
 	};
 
@@ -829,7 +849,29 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		if (!s || s.stopped) return;
 		s.running = false;
 		s.currentAsk = undefined;
+		// Anything still steered was dropped with the turn (Esc, clear_queue, exit): hand its
+		// file back, and deliver it later without waking this session again.
+		for (const msgId of [...s.steered]) {
+			s.steered.delete(msgId);
+			s.quiet.add(msgId);
+			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
+		}
 		void writeReg(session, { status: "idle" });
+	});
+
+	// A steered message that pi really recorded is settled; one it dropped never gets here.
+	pi.on("message_end", (event) => {
+		const s = session.current;
+		if (!s || s.stopped) return;
+		const message = event.message as { role?: unknown; customType?: unknown; details?: unknown };
+		if (message.role !== "custom" || message.customType !== MESSAGE_TYPE) return;
+		const details = message.details as Message | undefined;
+		const msgId = details?.id;
+		if (!msgId || !s.steered.has(msgId)) return;
+		s.steered.delete(msgId);
+		// Delivered: the next delivery of this id, if any, must not wait on an old release.
+		s.quiet.delete(msgId);
+		void s.receiver.settle(msgId).catch((error: unknown) => reportError(s, error));
 	});
 
 	pi.on("model_select", (event) => {
@@ -851,6 +893,12 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// write would hang the exit. A late failure is swallowed by withTimeout.
 		await withTimeout(
 			(async () => {
+				// A steer whose turn is cut by the exit would otherwise stay claimed until another
+				// session reclaims it.
+				for (const msgId of [...s.steered]) {
+					s.steered.delete(msgId);
+					await s.receiver.release(msgId).catch(() => undefined);
+				}
 				const current = await readRegistration(s.root, s.selfId);
 				if (!current || current === "missing" || current === "invalid") return;
 				if (current.reg.owner !== s.owner) return;
