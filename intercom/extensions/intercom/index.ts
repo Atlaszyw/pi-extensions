@@ -42,7 +42,18 @@ const ASK_RESTORE_MS = 24 * 3600_000;
 const ERROR_NOTIFY_MS = 60_000;
 const OWNER_KEY = Symbol.for("pi-intercom-lite.process");
 
+/**
+ * Per-factory-instance handle. Pi caches an extension factory per working directory and
+ * calls the SAME module again for a new session there (/new, /resume, /fork), with a new
+ * `pi` object. Module state would survive that; this does not.
+ */
+interface Session {
+	current?: State;
+	registered?: boolean;
+}
+
 interface State {
+	session: Session;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	root: string;
@@ -68,8 +79,6 @@ interface State {
 	stopped: boolean;
 	lastErrorAt: number;
 }
-
-let state: State | undefined;
 
 function numberEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
 	const value = Number(env[name]);
@@ -154,9 +163,29 @@ function clearStatus(ctx: ExtensionContext): void {
 	}
 }
 
-async function writeReg(patch: Partial<Registration> = {}): Promise<void> {
-	const s = state;
-	if (!s) return;
+/**
+ * Write this session's registration. `takeover` is only for the first write of a session
+ * start; every later write refuses when another process owns the registration, so a
+ * session opened elsewhere is not overwritten by the one that was left behind.
+ */
+async function writeReg(session: Session, patch: Partial<Registration> = {}, takeover = false): Promise<void> {
+	const s = session.current;
+	if (!s || s.stopped) return;
+
+	if (!takeover) {
+		let current: Awaited<ReturnType<typeof readRegistration>> | undefined;
+		try {
+			current = await readRegistration(s.root, s.selfId);
+		} catch (error) {
+			reportError(s, error);
+		}
+		if (current && current !== "missing" && current !== "invalid" && current.reg.owner !== s.owner) {
+			await stopRuntime(s);
+			notify(s.ctx, `this session is now open on ${current.reg.host}; it stopped receiving intercom messages here`, "warning");
+			return;
+		}
+	}
+
 	s.reg = { ...s.reg, ...patch, beat: s.reg.beat + 1 };
 	try {
 		await writeRegistration(s.root, s.reg);
@@ -174,6 +203,7 @@ function reportError(s: State, error: unknown): void {
 }
 
 function acceptIncoming(s: State): boolean {
+	if (s.stopped) return false;
 	// A print-mode session that is idle leaves its mail in the inbox: nothing would read it,
 	// and waking it would keep a batch job alive.
 	if (s.reg.mode === "print") return !s.ctx.isIdle();
@@ -181,6 +211,9 @@ function acceptIncoming(s: State): boolean {
 }
 
 async function deliver(s: State, msg: Message): Promise<void> {
+	// A replaced or shut-down session must not inject into the session that took its place;
+	// throwing makes the receiver put the file back for the new one.
+	if (s.stopped) throw new Error("intercom is not running in this session any more");
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
 		refreshStatus(s);
@@ -228,13 +261,14 @@ async function deliver(s: State, msg: Message): Promise<void> {
  * is the record: the doorbell only saves the receiver a poll.
  */
 async function sendMessage(
+	session: Session,
 	kind: Message["kind"],
 	to: string,
 	text: string,
 	opts: { replyTo?: string; id?: string; toId?: string } = {},
 ): Promise<{ msg: Message; path: "doorbell" | "mailbox" | "offline"; target: { id: string; label: string } }> {
-	const s = state;
-	if (!s) throw new Error("intercom is not running in this session");
+	const s = session.current;
+	if (!s || s.stopped) throw new Error("intercom is not running in this session");
 
 	// A reply already holds the peer's full id. The peer may have started after this
 	// session's last scan, or its registration may already be gone; neither may stop the
@@ -323,21 +357,9 @@ async function heartbeatRound(s: State): Promise<void> {
 	if (s.stopped) return;
 
 	// Another process may have taken this session over (the same session file opened on a
-	// second node). Only the owner may keep receiving and beating.
-	let current: Awaited<ReturnType<typeof readRegistration>> | undefined;
-	try {
-		current = await readRegistration(s.root, s.selfId);
-	} catch (error) {
-		reportError(s, error);
-	}
-	if (current && current !== "missing" && current !== "invalid" && current.reg.owner !== s.owner) {
-		const where = current.reg.host;
-		await stopRuntime(s);
-		notify(s.ctx, `this session is now open on ${where}; it stopped receiving intercom messages here`, "warning");
-		return;
-	}
-
-	await writeReg({ name: currentName(s.pi) });
+	// second node). writeReg sees it, stops this runtime, and writes nothing.
+	await writeReg(s.session, { name: currentName(s.pi) });
+	if (s.stopped) return;
 	try {
 		await scanPeers(s.root, s.tracker);
 	} catch (error) {
@@ -379,10 +401,10 @@ async function stopRuntime(s: State): Promise<void> {
 		await bell.close().catch(() => undefined);
 	}
 	s.client = undefined;
-	if (state === s) state = undefined;
+	if (s.session.current === s) s.session.current = undefined;
 }
 
-async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Session): Promise<void> {
 	const env = process.env;
 	const rootResult = await openRoot(ctx.cwd, env);
 	if (!rootResult.ok) {
@@ -424,8 +446,9 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 	const tracker = new PeerTracker(t);
 	const waiter = new AskWaiter();
 	const pending = new PendingAsks();
-	const live = (): State | undefined => state;
+	const live = (): State | undefined => session.current;
 	const s: State = {
+		session,
 		pi,
 		ctx,
 		root: rootResult.root,
@@ -446,8 +469,8 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		lastErrorAt: 0,
 	};
 
-	// The receiver is built before its own state exists; the callbacks read the module
-	// state so a replaced session never delivers into the old one.
+	// The receiver is built before its own state exists; the callbacks read the session's
+	// current state so a replaced session never delivers into the old one.
 	s.receiver = new Receiver({
 		root: s.root,
 		selfId,
@@ -483,8 +506,9 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 		s.client = new DoorbellClient({ secret });
 	}
 
-	state = s;
-	await writeReg();
+	session.current = s;
+	// The first write of a session start is the one that takes the registration over.
+	await writeReg(session, {}, true);
 	// Fill the roster before the first tool call can ask for it; the first heartbeat is one
 	// full period away otherwise.
 	await refreshPeers(s);
@@ -506,8 +530,6 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext): Promise<vo
 }
 
 // ------------------------------------------------------------------ tool
-
-let installed = false;
 
 interface ToolParams {
 	action: "list" | "send" | "ask" | "reply" | "pending" | "status";
@@ -575,7 +597,7 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 	if (action === "send") {
 		if (!to) return result("send needs to: a peer name or id (see list).", { action, error: true }, true);
 		await refreshPeers(s);
-		const sent = await sendMessage("send", to, message);
+		const sent = await sendMessage(s.session, "send", to, message);
 		refreshStatus(s);
 		return result(sendResult(sent.path, sent.target.label), {
 			action,
@@ -590,7 +612,7 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 		const picked = s.pending.pick(to, s.currentAsk);
 		if (!picked.ok) return result(picked.error, { action, error: true }, true);
 		const ask = picked.ask;
-		const sent = await sendMessage("reply", ask.from.id, message, { replyTo: ask.id, toId: ask.from.id });
+		const sent = await sendMessage(s.session, "reply", ask.from.id, message, { replyTo: ask.id, toId: ask.from.id });
 		s.pending.answered(ask.id);
 		s.pi.appendEntry(REPLIED_ENTRY, { replyTo: ask.id });
 		refreshStatus(s);
@@ -622,7 +644,7 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 	const wait = s.waiter.start(askId, resolved.peer.reg.id, askTimeoutMs(), signal);
 	refreshStatus(s);
 	try {
-		await sendMessage("ask", resolved.peer.reg.id, message, { id: askId });
+		await sendMessage(s.session, "ask", resolved.peer.reg.id, message, { id: askId });
 	} catch (error) {
 		s.waiter.fail(error instanceof Error ? error.message : String(error));
 		throw error;
@@ -639,9 +661,14 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 	}
 }
 
-function install(pi: ExtensionAPI): void {
-	if (installed) return;
-	installed = true;
+/**
+ * Register the tool, the command and the renderer for THIS pi object. Pi keeps one extension
+ * factory per working directory, so a new session in the same folder calls this again with a
+ * fresh `pi`; registering once per module would leave the new session without the tool.
+ */
+function install(pi: ExtensionAPI, session: Session): void {
+	if (session.registered) return;
+	session.registered = true;
 
 	pi.registerTool({
 		name: TOOL_NAME,
@@ -677,8 +704,8 @@ function install(pi: ExtensionAPI): void {
 			message: Type.Optional(Type.String({ description: "Message body for send, ask or reply." })),
 		}),
 		async execute(_toolCallId, raw, signal) {
-			const s = state;
-			if (!s) return result("intercom is not running in this session.", { error: true }, true);
+			const s = session.current;
+			if (!s || s.stopped) return result("intercom is not running in this session.", { error: true }, true);
 			try {
 				return await runTool(s, raw as ToolParams, signal);
 			} catch (error) {
@@ -690,9 +717,9 @@ function install(pi: ExtensionAPI): void {
 	pi.registerCommand("intercom", {
 		description: "Intercom: list peers, name this session, or send a message",
 		handler: async (args, ctx) => {
-			const s = state;
+			const s = session.current;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => notify(ctx, text, level);
-			if (!s) {
+			if (!s || s.stopped) {
 				say("intercom is not running in this session.", "warning");
 				return;
 			}
@@ -715,7 +742,7 @@ function install(pi: ExtensionAPI): void {
 					return;
 				}
 				pi.setSessionName(name);
-				await writeReg({ name });
+				await writeReg(session, { name });
 				say(`session name set to ${name}`);
 				return;
 			}
@@ -730,7 +757,7 @@ function install(pi: ExtensionAPI): void {
 				}
 				try {
 					await refreshPeers(s);
-					const sent = await sendMessage("send", to, text);
+					const sent = await sendMessage(s.session, "send", to, text);
 					refreshStatus(s);
 					say(sendResult(sent.path, sent.target.label));
 				} catch (error) {
@@ -761,33 +788,40 @@ function install(pi: ExtensionAPI): void {
 }
 
 export default function intercomExtension(pi: ExtensionAPI): void {
+	const session: Session = {};
+
 	pi.on("session_start", async (_event, ctx) => {
-		if (state) await stopRuntime(state);
+		if (session.current) await stopRuntime(session.current);
 		if (!isEnabled()) return;
-		install(pi);
-		await startRuntime(pi, ctx);
+		install(pi, session);
+		await startRuntime(pi, ctx, session);
 	});
 
 	pi.on("agent_start", () => {
-		void writeReg({ status: "busy" });
+		const s = session.current;
+		if (!s || s.stopped) return;
+		void writeReg(session, { status: "busy" });
 	});
 
 	pi.on("agent_settled", () => {
-		if (!state) return;
-		state.currentAsk = undefined;
-		void writeReg({ status: "idle" });
+		const s = session.current;
+		if (!s || s.stopped) return;
+		s.currentAsk = undefined;
+		void writeReg(session, { status: "idle" });
 	});
 
 	pi.on("model_select", (event) => {
-		void writeReg({ model: event.model.id });
+		if (!session.current || session.current.stopped) return;
+		void writeReg(session, { model: event.model.id });
 	});
 
 	pi.on("session_info_changed", (event) => {
-		void writeReg({ name: event.name ?? undefined });
+		if (!session.current || session.current.stopped) return;
+		void writeReg(session, { name: event.name ?? undefined });
 	});
 
 	pi.on("session_shutdown", async (event) => {
-		const s = state;
+		const s = session.current;
 		if (!s) return;
 		await stopRuntime(s);
 		if (event.reason === "reload") return;
