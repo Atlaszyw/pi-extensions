@@ -17,7 +17,9 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const EXTENSION = join(ROOT, "extensions", "intercom", "index.ts");
+// INTERCOM_TEST_EXTENSION runs the suite against a copy of the extension (a committed
+// revision, for checking that a test really fails without a fix).
+const EXTENSION = process.env.INTERCOM_TEST_EXTENSION ?? join(ROOT, "extensions", "intercom", "index.ts");
 
 const HEARTBEAT = "500";
 const FAST_POLL = "200";
@@ -552,5 +554,36 @@ test("an idle print-mode session leaves mail in its inbox", async () => {
 	} finally {
 		await a.stop();
 		if (print.exitCode === null) print.kill("SIGKILL");
+	}
+});
+
+test("a late-starting asker still gets its reply", async () => {
+	const cwd = workdir();
+	// b rescans only every 60 s, so its roster never contains a: a starts after b's only scan.
+	const bEnv = { PI_INTERCOM_HEARTBEAT_MS: "60000", PI_INTERCOM_POLL_MS: FAST_POLL, PI_INTERCOM_TCP: "0" };
+	// a scans often enough to find b, and keeps b online long enough to send the ask.
+	const aEnv = {
+		PI_INTERCOM_HEARTBEAT_MS: "5000",
+		PI_INTERCOM_POLL_MS: FAST_POLL,
+		PI_INTERCOM_TCP: "0",
+		PI_INTERCOM_ASK_TIMEOUT_MS: "8000",
+	};
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env: bEnv });
+	let a;
+	try {
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "b", 15000, "b's registration");
+
+		a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env: aEnv });
+		await a.prompt("/intercom name a");
+		await waitUntilListed(a, "b");
+
+		await a.prompt("ASK_B now");
+		const result = a.toolResults().filter((r) => r.name === "intercom").at(-1);
+		assert.equal(result.isError, false, result.text);
+		assert.match(result.text, /PONG/);
+	} finally {
+		if (a) await a.stop();
+		await b.stop();
 	}
 });
