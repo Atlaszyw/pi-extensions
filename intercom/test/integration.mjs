@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -171,6 +171,21 @@ function inboxTexts(cwd, id) {
 		.flatMap((n) => {
 			try {
 				return [JSON.parse(readFileSync(join(dir, n), "utf8")).text];
+			} catch {
+				return [];
+			}
+		});
+}
+
+/** Parsed mailbox files of one session, by message kind. */
+function inboxMessages(cwd, id) {
+	const dir = join(intercomRoot(cwd), "inbox", id);
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir)
+		.filter((n) => !n.startsWith(".") && n.endsWith(".json"))
+		.flatMap((n) => {
+			try {
+				return [JSON.parse(readFileSync(join(dir, n), "utf8"))];
 			} catch {
 				return [];
 			}
@@ -584,6 +599,48 @@ test("a late-starting asker still gets its reply", async () => {
 		assert.match(result.text, /PONG/);
 	} finally {
 		if (a) await a.stop();
+		await b.stop();
+	}
+});
+
+test("a reply reaches an asker that has no registration", async () => {
+	const cwd = workdir();
+	// No GHOST registration is ever written: its id exists only in the ask it sends, so no
+	// scan can ever put it in b's roster. Answering must not depend on that.
+	const GHOST = "99999999-9999-4999-8999-999999999999";
+	const ASK_ID = "ask-ghost-1";
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env: { PI_INTERCOM_POLL_MS: FAST_POLL } });
+	try {
+		await eventually(() => registrationOf(cwd, b.pid), 15000, "b's registration");
+		const bId = registrationOf(cwd, b.pid).id;
+
+		const inbox = join(intercomRoot(cwd), "inbox", bId);
+		mkdirSync(inbox, { recursive: true });
+		const ask = {
+			v: 1,
+			id: ASK_ID,
+			kind: "ask",
+			from: { id: GHOST, name: "ghost", host: "elsewhere", job: "77" },
+			to: bId,
+			text: "PLEASE_REPLY with PONG",
+			sentAt: new Date().toISOString(),
+		};
+		writeFileSync(join(inbox, `.tmp-${ASK_ID}`), JSON.stringify(ask));
+		renameSync(join(inbox, `.tmp-${ASK_ID}`), join(inbox, `${ASK_ID}.json`));
+
+		await eventually(() => inboxMessages(cwd, GHOST).length > 0, 15000, "the reply in the ghost inbox");
+		const replies = inboxMessages(cwd, GHOST).filter((m) => m.kind === "reply");
+		assert.equal(replies.length, 1);
+		assert.equal(replies[0].replyTo, ASK_ID);
+		assert.equal(replies[0].to, GHOST);
+		assert.equal(replies[0].text, "PONG");
+
+		// The asker is not online, and the answer is still a success: it waits in the mailbox.
+		const replyResult = b.toolResults().filter((r) => r.name === "intercom").at(-1);
+		assert.equal(replyResult.isError, false, replyResult.text);
+		assert.match(replyResult.text, /is not running/);
+		assert.doesNotMatch(replyResult.text, /Still waiting/);
+	} finally {
 		await b.stop();
 	}
 });
