@@ -65,10 +65,22 @@ test("inboundContent names the sender and how to reply", () => {
 	assert.doesNotMatch(send, /action: "reply"/);
 	assert.ok(send.includes('intercom({ action: "send", to: "b", message: "..." })'));
 	assert.match(send, /address: b/);
+	assert.match(send, /Reply only if this needs a response/);
+	assert.match(send, /do not send a message just to acknowledge, thank, or say no action is needed/);
 	assert.ok(send.trimEnd().endsWith("hello-b"));
+	// An ask is answered, never acknowledged away: its hint keeps the plain reply line.
+	assert.doesNotMatch(ask, /Reply only if this needs a response/);
 
 	const late = inboundContent(msg(), { late: true });
 	assert.match(late, /late reply/);
+});
+
+test("a held message says it waits for the next turn", () => {
+	const held = inboundContent(msg({ kind: "send", text: "again" }), { held: 5 });
+	assert.match(held, /woken you 5 times in 2 minutes/);
+	assert.match(held, /waits for your next turn/);
+	assert.match(held, /Answer only if it is really needed/);
+	assert.doesNotMatch(inboundContent(msg({ kind: "send", text: "again" }), {}), /woken you/);
 });
 
 test("an unnamed sender is addressed by its id prefix", () => {
