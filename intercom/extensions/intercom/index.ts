@@ -8,7 +8,7 @@ import { Type } from "typebox";
 import { AskWaiter, PendingAsks } from "./asks.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
-import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Timing } from "./peers.ts";
+import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import {
 	loadSecret,
@@ -208,33 +208,51 @@ async function sendMessage(
 	kind: Message["kind"],
 	to: string,
 	text: string,
-	opts: { replyTo?: string; id?: string } = {},
+	opts: { replyTo?: string; id?: string; toId?: string } = {},
 ): Promise<{ msg: Message; path: "doorbell" | "mailbox" | "offline"; target: { id: string; label: string } }> {
 	const s = state;
 	if (!s) throw new Error("intercom is not running in this session");
 
-	const resolved = resolveTarget(s.tracker.peers(), to, s.selfId);
-	if (!resolved.ok) throw new Error(resolved.error);
-	const target = resolved.peer;
+	// A reply already holds the peer's full id. The peer may have started after this
+	// session's last scan, or its registration may already be gone; neither may stop the
+	// mailbox from taking the answer.
+	let targetId: string;
+	let label: string;
+	let peerState: Peer["state"] | undefined;
+	let tcp: Registration["tcp"] = null;
+	if (opts.toId) {
+		targetId = opts.toId;
+		const peer = s.tracker.get(targetId);
+		label = peer ? displayName(peer.reg) : targetId.slice(0, 8);
+		peerState = peer?.state;
+		tcp = peer?.reg.tcp ?? null;
+	} else {
+		const resolved = resolveTarget(s.tracker.peers(), to, s.selfId);
+		if (!resolved.ok) throw new Error(resolved.error);
+		targetId = resolved.peer.reg.id;
+		label = displayName(resolved.peer.reg);
+		peerState = resolved.peer.state;
+		tcp = resolved.peer.reg.tcp;
+	}
 
 	const msg: Message = {
 		v: 1,
 		id: opts.id ?? randomUUID(),
 		kind,
 		from: selfFrom(s),
-		to: target.reg.id,
+		to: targetId,
 		text,
 		...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
 		sentAt: new Date().toISOString(),
 	};
 	await writeMessage(s.root, msg);
 
-	let path: "doorbell" | "mailbox" | "offline" = target.state === "online" ? "mailbox" : "offline";
-	if (path !== "offline" && s.client && target.reg.tcp) {
-		const reply = await s.client.ring(target.reg.id, target.reg.tcp, msg);
+	let path: "doorbell" | "mailbox" | "offline" = peerState === "online" ? "mailbox" : "offline";
+	if (path !== "offline" && s.client && tcp) {
+		const reply = await s.client.ring(targetId, tcp, msg);
 		if (reply.ok) path = "doorbell";
 	}
-	return { msg, path, target: { id: target.reg.id, label: displayName(target.reg) } };
+	return { msg, path, target: { id: targetId, label } };
 }
 
 /** Rebuild the dedupe set and the unanswered asks from the session record. */
@@ -494,6 +512,7 @@ async function refreshPeers(s: State): Promise<void> {
 function describeStatus(s: State): string {
 	const peers = s.tracker.peers().filter((peer) => peer.reg.id !== s.selfId);
 	const waiting = s.waiter.waiting();
+	const target = waiting ? s.tracker.get(waiting.targetId) : undefined;
 	return statusText({
 		selfId: s.selfId,
 		name: currentName(s.pi) ?? `${s.reg.host}-${s.selfId.slice(0, 6)}`,
@@ -501,7 +520,7 @@ function describeStatus(s: State): string {
 		port: s.bell?.port ?? null,
 		online: peers.filter((peer) => peer.state === "online").length,
 		total: s.tracker.peers().length,
-		...(waiting ? { waiting: waiting.targetId.slice(0, 8) } : {}),
+		...(waiting ? { waiting: target ? displayName(target.reg) : waiting.targetId.slice(0, 8) } : {}),
 	});
 }
 
@@ -543,10 +562,11 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 	}
 
 	if (action === "reply") {
+		await refreshPeers(s);
 		const picked = s.pending.pick(to, s.currentAsk);
 		if (!picked.ok) return result(picked.error, { action, error: true }, true);
 		const ask = picked.ask;
-		const sent = await sendMessage("reply", ask.from.id, message, { replyTo: ask.id });
+		const sent = await sendMessage("reply", ask.from.id, message, { replyTo: ask.id, toId: ask.from.id });
 		s.pending.answered(ask.id);
 		s.pi.appendEntry(REPLIED_ENTRY, { replyTo: ask.id });
 		refreshStatus(s);
@@ -651,7 +671,11 @@ function install(pi: ExtensionAPI): void {
 				say("intercom is not running in this session.", "warning");
 				return;
 			}
-			const [sub = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+			// Cut off only the subcommand word: a message keeps its own spacing and newlines.
+			const trimmed = args.trim();
+			const edgeOfSub = trimmed.search(/\s/);
+			const sub = edgeOfSub === -1 ? trimmed : trimmed.slice(0, edgeOfSub);
+			const rest = edgeOfSub === -1 ? "" : trimmed.slice(edgeOfSub + 1);
 
 			if (!sub) {
 				await refreshPeers(s);
@@ -660,7 +684,7 @@ function install(pi: ExtensionAPI): void {
 			}
 
 			if (sub === "name") {
-				const name = rest.join(" ").trim();
+				const name = rest.trim();
 				if (!name) {
 					say("usage: /intercom name <name>", "warning");
 					return;
@@ -672,9 +696,10 @@ function install(pi: ExtensionAPI): void {
 			}
 
 			if (sub === "send") {
-				const [to, ...words] = rest;
-				const text = words.join(" ");
-				if (!to || !text) {
+				const edge = rest.search(/\s/);
+				const to = edge === -1 ? "" : rest.slice(0, edge);
+				const text = edge === -1 ? "" : rest.slice(edge + 1);
+				if (!to || !text.trim()) {
 					say("usage: /intercom send <peer> <message>", "warning");
 					return;
 				}
