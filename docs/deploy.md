@@ -2,7 +2,7 @@
 
 这个仓库就是一个可以整体拷走的文件夹：
 
-- 所有扩展（compaction-model、subagents、bg-process、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
+- 所有扩展（compaction-model、subagents、bg-process、dv-memory、intercom、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
 - 仓库不再下载第三方扩展（原来的 `sync.sh` / `third-party.conf` 已删除）。需要第三方扩展时自己装，见下面的“注意”。
 - 整个文件夹拷到服务器后，`./install.sh` 对每个包执行一次 `pi install <目录>`。pi 直接从这个文件夹加载，以后只需要更新文件夹的内容。
 
