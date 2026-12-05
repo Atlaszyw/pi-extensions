@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { test } from "node:test";
 
 import { AskWaiter, PendingAsks } from "../extensions/intercom/asks.ts";
@@ -122,4 +123,29 @@ test("pending asks are listed oldest first", () => {
 	pending.add(msg({ id: "late", kind: "ask", text: "later" }), 5_000);
 	pending.add(msg({ id: "early", kind: "ask", text: "earlier" }), 1_000);
 	assert.deepEqual(pending.list().map((ask) => ask.id), ["early", "late"]);
+});
+
+test("waiting for a timeout keeps the process alive", async () => {
+	// A batch run that ends while an ask still waits must not exit: an unref'd timer would
+	// drop the wait and the run would finish with exit code 0 and no answer.
+	const asks = new URL("../extensions/intercom/asks.ts", import.meta.url).href;
+	const script = [
+		`import { AskWaiter } from ${JSON.stringify(asks)};`,
+		"const w = new AskWaiter();",
+		"const t0 = Date.now();",
+		'w.start("ask-1", "peer-b", 300).promise.catch((error) => {',
+		'  console.log("rejected", Date.now() - t0, /timed out/.test(error.message));',
+		"});",
+	].join("\n");
+	const child = execFile(process.execPath, ["--input-type=module", "-e", script], { timeout: 10_000 });
+	const stdout = await new Promise<string>((resolve, reject) => {
+		let text = "";
+		child.stdout?.on("data", (chunk) => (text += chunk));
+		child.on("error", reject);
+		child.on("exit", () => resolve(text));
+	});
+	const match = /rejected (\d+) (true|false)/.exec(stdout);
+	assert.ok(match, `the wait produced a rejection before exit, got: ${JSON.stringify(stdout)}`);
+	assert.ok(Number(match[1]) >= 280, `it waited about 300 ms, not ${match[1]} ms`);
+	assert.equal(match[2], "true", "the rejection is the timeout");
 });

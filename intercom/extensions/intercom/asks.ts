@@ -58,6 +58,8 @@ export class AskWaiter {
 		// after the tool call was already torn down from becoming an unhandled rejection.
 		void promise.catch(() => undefined);
 
+		// Deliberately not unref'd: an ask that still waits must keep the process alive, or a
+		// batch run would exit with code 0 while the other side is still thinking.
 		const timer = setTimeout(() => {
 			entry.reject(
 				new Error(
@@ -66,7 +68,6 @@ export class AskWaiter {
 				),
 			);
 		}, timeoutMs);
-		timer.unref?.();
 
 		const onAbort = () => entry.reject(new Error(`ask ${askId} was cancelled while waiting for a reply from ${targetId}`));
 		signal?.addEventListener("abort", onAbort, { once: true });
