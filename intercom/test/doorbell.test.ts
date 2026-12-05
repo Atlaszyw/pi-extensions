@@ -250,3 +250,64 @@ test("a connection that sends nothing is closed after the idle timeout", async (
 	const out = await new DoorbellClient({ secret }).ring("p", { port: server.port, addrs: ["127.0.0.1"] }, msg());
 	assert.deepEqual(out, { ok: true, id: "m1" });
 });
+
+test("a connection is closed at the hard lifetime even while it is active", async () => {
+	const secret = Buffer.from("6".repeat(64), "hex");
+	const server = track(
+		await startDoorbell({ secret, lifetimeMs: 150, idleMs: 10_000, onMessage: async (m) => ({ ok: true, id: m.id }) }),
+	);
+	assert.ok(server);
+	if (!server) return;
+
+	const socket = connect({ host: "127.0.0.1", port: server.port });
+	cleanups.push(() => socket.destroy());
+	await new Promise<void>((resolve, reject) => {
+		socket.once("connect", () => resolve());
+		socket.once("error", reject);
+	});
+	// A frame header promising 1000 bytes that never arrive: the decoder waits instead of
+	// failing, and traffic every 40 ms keeps the idle timer from firing, so only the hard
+	// lifetime can close this connection.
+	const header = Buffer.alloc(4);
+	header.writeUInt32BE(1000, 0);
+	socket.write(header);
+	const ticker = setInterval(() => socket.write(Buffer.from([0x20])), 40);
+	const started = Date.now();
+	await new Promise<void>((resolve) => socket.once("close", () => resolve()));
+	clearInterval(ticker);
+	const lived = Date.now() - started;
+	assert.ok(lived >= 100 && lived < 2000, `closed after ${lived} ms`);
+
+	const out = await new DoorbellClient({ secret }).ring("p", { port: server.port, addrs: ["127.0.0.1"] }, msg());
+	assert.deepEqual(out, { ok: true, id: "m1" });
+});
+
+test("connections beyond the maximum are dropped", async () => {
+	const secret = Buffer.from("5".repeat(64), "hex");
+	const server = track(
+		await startDoorbell({ secret, maxConnections: 2, idleMs: 10_000, onMessage: async () => ({ ok: true, id: "x" }) }),
+	);
+	assert.ok(server);
+	if (!server) return;
+
+	const outcome = (socket: Socket) =>
+		new Promise<string>((resolve) => {
+			socket.once("close", () => resolve("closed"));
+			socket.once("error", () => resolve("closed"));
+			setTimeout(() => resolve("open"), 400);
+		});
+	const open = async () => {
+		const socket = connect({ host: "127.0.0.1", port: server.port });
+		cleanups.push(() => socket.destroy());
+		return { socket, race: outcome(socket) };
+	};
+
+	const first = await open();
+	const second = await open();
+	assert.equal(await first.race, "open");
+	assert.equal(await second.race, "open");
+
+	// The kernel accepts the third connection; the server drops it straight away.
+	const third = await open();
+	assert.equal(await third.race, "closed");
+});

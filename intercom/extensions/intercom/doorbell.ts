@@ -23,6 +23,10 @@ export const DOORBELL = {
 	unreachableMs: 300000,
 	/** A doorbell connection that sends nothing is dropped after this long. */
 	idleMs: 10000,
+	/** No connection lives longer than this, however busy it is. */
+	lifetimeMs: 15000,
+	/** Connections accepted at once; the port is reachable by anything on the cluster. */
+	maxConnections: 64,
 } as const;
 
 export type RingReply = { ok: true; id: string } | { ok: false; error: string };
@@ -152,18 +156,29 @@ export async function startDoorbell(opts: {
 	onMessage: (msg: Message) => Promise<RingReply>;
 	/** A connection that says nothing is dropped after this long (default DOORBELL.idleMs). */
 	idleMs?: number;
+	/** Hard cap on how long one connection may live (default DOORBELL.lifetimeMs). */
+	lifetimeMs?: number;
+	/** Cap on simultaneous connections (default DOORBELL.maxConnections). */
+	maxConnections?: number;
 }): Promise<DoorbellServer | undefined> {
 	const idleMs = opts.idleMs ?? DOORBELL.idleMs;
+	const lifetimeMs = opts.lifetimeMs ?? DOORBELL.lifetimeMs;
 	const sockets = new Set<Socket>();
 	const server = createServer((socket) => {
 		sockets.add(socket);
 		const decoder = new FrameDecoder();
 		socket.setNoDelay(true);
 		// Anything on the cluster can open this port; a connection that never completes a frame
-		// must not sit in the set for the life of the session.
+		// must not sit in the set for the life of the session, and no connection may outlive
+		// the hard lifetime even if it keeps trickling bytes.
 		socket.setTimeout(idleMs, () => socket.destroy());
+		const lifetime = setTimeout(() => socket.destroy(), lifetimeMs);
+		lifetime.unref?.();
 		socket.on("error", () => socket.destroy());
-		socket.on("close", () => sockets.delete(socket));
+		socket.on("close", () => {
+			clearTimeout(lifetime);
+			sockets.delete(socket);
+		});
 		socket.on("data", (chunk) => {
 			let frames: unknown[];
 			try {
@@ -204,6 +219,8 @@ export async function startDoorbell(opts: {
 		if (socket.destroyed) return;
 		socket.end(encodeFrame(reply));
 	}
+
+	server.maxConnections = opts.maxConnections ?? DOORBELL.maxConnections;
 
 	let port: number | undefined;
 	if (opts.ports) {
