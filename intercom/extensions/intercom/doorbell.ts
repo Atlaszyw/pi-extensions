@@ -21,6 +21,8 @@ export const DOORBELL = {
 	replyTimeoutMs: 5000,
 	/** A peer that did not answer is not rung again for this long. */
 	unreachableMs: 300000,
+	/** A doorbell connection that sends nothing is dropped after this long. */
+	idleMs: 10000,
 } as const;
 
 export type RingReply = { ok: true; id: string } | { ok: false; error: string };
@@ -148,12 +150,18 @@ export async function startDoorbell(opts: {
 	secret: Buffer;
 	ports?: [number, number];
 	onMessage: (msg: Message) => Promise<RingReply>;
+	/** A connection that says nothing is dropped after this long (default DOORBELL.idleMs). */
+	idleMs?: number;
 }): Promise<DoorbellServer | undefined> {
+	const idleMs = opts.idleMs ?? DOORBELL.idleMs;
 	const sockets = new Set<Socket>();
 	const server = createServer((socket) => {
 		sockets.add(socket);
 		const decoder = new FrameDecoder();
 		socket.setNoDelay(true);
+		// Anything on the cluster can open this port; a connection that never completes a frame
+		// must not sit in the set for the life of the session.
+		socket.setTimeout(idleMs, () => socket.destroy());
 		socket.on("error", () => socket.destroy());
 		socket.on("close", () => sockets.delete(socket));
 		socket.on("data", (chunk) => {

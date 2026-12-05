@@ -305,3 +305,26 @@ test("removeRegistration is idempotent", async () => {
 	await removeRegistration(root, "s1");
 	assert.equal(await readRegistration(root, "s1"), "missing");
 });
+
+test("cleanupInbox drops old .bad files too", async () => {
+	const root = tmp();
+	const dir = join(root, "inbox", "target");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, ".bad-old"), "{}");
+	writeFileSync(join(dir, ".bad-young"), "{}");
+	const now = Date.now();
+	const old = new Date(now - 8 * 24 * 3600_000);
+	utimesSync(join(dir, ".bad-old"), old, old);
+	await cleanupInbox(root, "target", now);
+	assert.deepEqual(readdirSync(dir).sort(), [".bad-young"]);
+});
+
+test("removeStaleSession clears .bad files so the inbox dir can go", async () => {
+	const root = tmp();
+	await writeRegistration(root, reg("s1"));
+	const dir = join(root, "inbox", "s1");
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(join(dir, ".bad-x"), "{}");
+	await removeStaleSession(root, "s1", Date.now());
+	assert.equal(existsSync(dir), false);
+});

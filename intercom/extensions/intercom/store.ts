@@ -458,10 +458,17 @@ export async function cleanupInbox(root: string, id: string, nowMs: number): Pro
 		throw error;
 	});
 	for (const name of names) {
-		if (!name.startsWith(TMP_PREFIX)) continue;
+		// Half-written files are a killed sender's leftovers; undeliverable files are kept for
+		// a while so a person can still read what arrived, then dropped with the session's mail.
+		const maxAge = name.startsWith(TMP_PREFIX)
+			? LIMITS.tmpMaxAgeMs
+			: name.startsWith(BAD_PREFIX)
+				? LIMITS.inboxKeepMs
+				: undefined;
+		if (maxAge === undefined) continue;
 		const st = await stat(join(dir, name)).catch(() => undefined);
 		if (!st) continue;
-		if (nowMs - st.mtimeMs <= LIMITS.tmpMaxAgeMs) continue;
+		if (nowMs - st.mtimeMs <= maxAge) continue;
 		await unlink(join(dir, name)).catch(() => {});
 	}
 }
@@ -475,6 +482,11 @@ export async function removeStaleSession(root: string, id: string, nowMs: number
 		throw error;
 	});
 	if (!names) return;
+
+	// Undeliverable files would keep the directory from ever being removed.
+	for (const name of names) {
+		if (name.startsWith(BAD_PREFIX)) await unlink(join(dir, name)).catch(() => {});
+	}
 
 	const live = async () =>
 		(await readdir(dir).catch(() => [] as string[])).filter((n) => !n.startsWith(".") && n.endsWith(MSG_SUFFIX));

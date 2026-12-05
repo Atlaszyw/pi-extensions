@@ -1,6 +1,6 @@
 /** Unit tests of the TCP doorbell (plain node, no pi): node --test test/doorbell.test.ts */
 import assert from "node:assert/strict";
-import { createServer, type Server, type Socket } from "node:net";
+import { connect, createServer, type Server, type Socket } from "node:net";
 import { after, test } from "node:test";
 
 import {
@@ -229,4 +229,24 @@ test("sign is stable for the same input and changes with the secret", () => {
 	assert.notEqual(sign(one, "n", msg()), sign(two, "n", msg()));
 	assert.notEqual(sign(one, "n", msg()), sign(one, "n2", msg()));
 	assert.match(sign(one, "n", msg()), /^[0-9a-f]{64}$/);
+});
+
+test("a connection that sends nothing is closed after the idle timeout", async () => {
+	const secret = Buffer.from("7".repeat(64), "hex");
+	const server = track(await startDoorbell({ secret, idleMs: 100, onMessage: async (m) => ({ ok: true, id: m.id }) }));
+	assert.ok(server);
+	if (!server) return;
+
+	const socket = connect({ host: "127.0.0.1", port: server.port });
+	cleanups.push(() => socket.destroy());
+	await new Promise<void>((resolve, reject) => {
+		socket.once("connect", () => resolve());
+		socket.once("error", reject);
+	});
+	const started = Date.now();
+	await new Promise<void>((resolve) => socket.once("close", () => resolve()));
+	assert.ok(Date.now() - started < 2000);
+	// The doorbell still serves real requests afterwards.
+	const out = await new DoorbellClient({ secret }).ring("p", { port: server.port, addrs: ["127.0.0.1"] }, msg());
+	assert.deepEqual(out, { ok: true, id: "m1" });
 });
