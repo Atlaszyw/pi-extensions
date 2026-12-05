@@ -1,0 +1,15 @@
+{
+  "name": "pi-intercom-lite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: messages between pi sessions in one project folder, over a shared-mailbox directory with an optional TCP doorbell. No npm dependencies.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/intercom/index.ts"]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:integration": "node --test test/integration.mjs"
+  }
+}
