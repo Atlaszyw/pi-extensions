@@ -67,13 +67,15 @@ export class PeerTracker {
 		const prev = this.observed.get(reg.id);
 		if (!prev) {
 			// First sight has no local observation yet: trust a recent mtime, with a wide
-			// margin because that mtime came from the file server's clock. Anything older
-			// starts out silent rather than pretending to be online.
+			// margin because that mtime came from the file server's clock. A registration that
+			// already looks stale must be immediately eligible for cleanup, or a session that
+			// died before this process started would keep its file until we have watched it
+			// for 24 h ourselves.
 			const fresh = now - mtimeMs < this.t.firstSeenMs;
 			this.observed.set(reg.id, {
 				reg,
 				beat: reg.beat,
-				lastChangeMs: fresh ? now : now - this.t.aliveMs - 1,
+				lastChangeMs: fresh ? now : Math.min(mtimeMs, now - this.t.aliveMs - 1),
 			});
 			return;
 		}
@@ -120,14 +122,27 @@ export class PeerTracker {
 /**
  * Re-read every registration by exact name: the listing only finds ids that are new, and
  * a stale directory cache can hide a fresh one but never corrupts a file opened by name.
+ *
+ * A read that fails for a reason other than "missing" (ESTALE, EIO, a transient NFS
+ * error) skips that id for this round: its tracked state stays as it was, and one bad
+ * registration never stops the others from updating.
  */
-export async function scanPeers(root: string, tracker: PeerTracker): Promise<void> {
+export async function scanPeers(
+	root: string,
+	tracker: PeerTracker,
+	reader: (root: string, id: string) => Promise<{ reg: Registration; mtimeMs: number } | "missing" | "invalid"> = readRegistration,
+): Promise<void> {
 	const listed = await listRegistrationIds(root);
 	const known = tracker.ids();
 	const all = [...new Set([...listed, ...known])];
 	await Promise.all(
 		all.map(async (id) => {
-			const read = await readRegistration(root, id);
+			let read: Awaited<ReturnType<typeof reader>>;
+			try {
+				read = await reader(root, id);
+			} catch {
+				return;
+			}
 			if (read === "missing") {
 				// Gone: either removed by another session's cleanup or the session vanished.
 				tracker.forget(id);
@@ -151,33 +166,51 @@ export type Resolved = { ok: true; peer: Peer } | { ok: false; error: string };
 
 const MIN_PREFIX = 4;
 
+function nameMatches(peer: Peer, needle: string): boolean {
+	return peer.reg.name !== undefined && peer.reg.name.toLowerCase() === needle.toLowerCase();
+}
+
+function prefixMatches(peer: Peer, needle: string): boolean {
+	return needle.length >= MIN_PREFIX && peer.reg.id.startsWith(needle);
+}
+
 /**
  * Resolve a target name, full id, or id prefix (design §6). Named matches are tried
  * before prefixes, and online sessions before the rest, so a leftover registration of an
- * exited session never shadows the live one with the same name.
+ * exited session never shadows the live one with the same name. This session is removed
+ * from the candidates first: it is in the roster too, and addressing yourself is an error
+ * rather than a self-delivery.
  */
 export function resolveTarget(peers: Peer[], to: string, selfId: string): Resolved {
 	const needle = to.trim();
 	if (needle.length === 0) return { ok: false, error: "no target given" };
-	if (needle === selfId) return { ok: false, error: "you cannot send a message to yourself" };
+	if (needle === selfId) return yourself();
 
-	const byId = peers.find((p) => p.reg.id === needle);
+	const others = peers.filter((p) => p.reg.id !== selfId);
+	const self = peers.find((p) => p.reg.id === selfId);
+
+	const byId = others.find((p) => p.reg.id === needle);
 	if (byId) return { ok: true, peer: byId };
 
-	const byName = peers.filter((p) => p.reg.name !== undefined && p.reg.name.toLowerCase() === needle.toLowerCase());
-	const named = pick(byName);
+	const named = pick(others.filter((p) => nameMatches(p, needle)));
 	if (named.kind === "one") return { ok: true, peer: named.peer };
 	if (named.kind === "many") return { ok: false, error: ambiguous(needle, named.peers) };
+	if (self && nameMatches(self, needle)) return yourself();
+
+	const prefixed = pick(others.filter((p) => prefixMatches(p, needle)));
+	if (prefixed.kind === "one") return { ok: true, peer: prefixed.peer };
+	if (prefixed.kind === "many") return { ok: false, error: ambiguous(needle, prefixed.peers) };
 
 	if (needle.length < MIN_PREFIX) {
 		return { ok: false, error: `"${needle}" is too short: an id prefix needs at least ${MIN_PREFIX} characters` };
 	}
-	const byPrefix = peers.filter((p) => p.reg.id.startsWith(needle));
-	const prefixed = pick(byPrefix);
-	if (prefixed.kind === "one") return { ok: true, peer: prefixed.peer };
-	if (prefixed.kind === "many") return { ok: false, error: ambiguous(needle, prefixed.peers) };
+	if (self && prefixMatches(self, needle)) return yourself();
 
 	return { ok: false, error: `no session matches "${needle}"; use intercom list to see ids` };
+}
+
+function yourself(): Resolved {
+	return { ok: false, error: "you cannot send a message to yourself" };
 }
 
 type Pick = { kind: "one"; peer: Peer } | { kind: "many"; peers: Peer[] } | { kind: "none" };

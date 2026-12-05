@@ -15,6 +15,7 @@ import {
 	timing,
 } from "../extensions/intercom/peers.ts";
 import {
+	readRegistration,
 	removeRegistration,
 	writeRegistration,
 	type Registration,
@@ -205,4 +206,70 @@ test("an unnamed session is displayed but not addressable by that name", () => {
 
 	const named = peer("11112222-0000-4000-8000-00000000000a", { name: "worker" });
 	assert.equal(displayName(named.reg), "worker");
+});
+
+test("a registration that was already old when first seen is immediately stale", () => {
+	const hour = 3600_000;
+	let t = 1_000_000_000;
+	const tracker = new PeerTracker(timing({}), () => t);
+	tracker.observe(reg("old"), t - 25 * hour);
+	assert.deepEqual(tracker.staleIds(), ["old"]);
+	assert.equal(tracker.get("old")?.state, "silent");
+
+	tracker.observe(reg("recent"), t - 2 * hour);
+	assert.equal(tracker.get("recent")?.state, "silent");
+	assert.deepEqual(tracker.staleIds(), ["old"]);
+
+	t += 60_000;
+	tracker.observe(reg("fresh"), t - 1000);
+	assert.equal(tracker.get("fresh")?.state, "online");
+});
+
+test("scanPeers keeps a peer whose registration read fails this round", async () => {
+	const root = tmp();
+	let t = 0;
+	const tracker = new PeerTracker(timing({}), () => t);
+	await writeRegistration(root, reg("a", { beat: 1 }));
+	await writeRegistration(root, reg("b", { beat: 1 }));
+	await scanPeers(root, tracker);
+	assert.deepEqual(tracker.ids(), ["a", "b"]);
+
+	t = 100_000;
+	await writeRegistration(root, reg("a", { beat: 2 }));
+	await writeRegistration(root, reg("b", { beat: 2 }));
+
+	const flaky = async (r: string, id: string) => {
+		if (id === "b") {
+			const error = new Error("stale file handle") as NodeJS.ErrnoException;
+			error.code = "ESTALE";
+			throw error;
+		}
+		return readRegistration(r, id);
+	};
+	await scanPeers(root, tracker, flaky);
+	assert.deepEqual(tracker.ids(), ["a", "b"]);
+	assert.equal(tracker.get("a")?.state, "online");
+	// b's read failed: its last observed beat is still the one from t = 0, so it is silent,
+	// and it was neither forgotten nor updated from the failed read.
+	assert.equal(tracker.get("b")?.state, "silent");
+	assert.equal(tracker.get("b")?.reg.beat, 1);
+});
+
+test("resolveTarget never resolves to this session", () => {
+	const self = peer("aaaa1111-0000-4000-8000-000000000001", { name: "me" });
+	const other = peer("bbbb2222-0000-4000-8000-000000000002", { name: "other" });
+
+	const byName = resolveTarget([self, other], "me", self.reg.id);
+	assert.equal(byName.ok, false);
+	if (!byName.ok) assert.match(byName.error, /yourself/);
+
+	const byPrefix = resolveTarget([self, other], "aaaa", self.reg.id);
+	assert.equal(byPrefix.ok, false);
+	if (!byPrefix.ok) assert.match(byPrefix.error, /yourself/);
+
+	// A peer that shares this session's name is still reachable.
+	const twin = peer("cccc3333-0000-4000-8000-000000000003", { name: "me" });
+	const twinResult = resolveTarget([self, twin], "me", self.reg.id);
+	assert.equal(twinResult.ok, true);
+	if (twinResult.ok) assert.equal(twinResult.peer.reg.id, twin.reg.id);
 });
