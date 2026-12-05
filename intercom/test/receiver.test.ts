@@ -304,3 +304,66 @@ test("a doorbell for another session is refused", async () => {
 	// The file belongs to the other session's inbox; this receiver leaves it alone.
 	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"]);
 });
+
+test("a doorbell during a pending poll delivery delivers once", { timeout: 5000 }, async () => {
+	const root = tmp();
+	const one = msg("m1", "2026-12-06T00:00:01.000Z");
+	await writeMessage(root, one);
+
+	let release: (() => void) | undefined;
+	const calls: string[] = [];
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			// A second, wrongly started delivery returns at once: the assertion below catches
+			// it instead of the test hanging on a promise nobody will release.
+			if (calls.length > 1) return;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		},
+	});
+
+	const polling = h.receiver.pollOnce();
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(calls.length, 1, "the poll is inside deliver");
+
+	const bell = h.receiver.handleDoorbell(one);
+	assert.deepEqual(await bell, { ok: true, id: "m1" });
+	assert.equal(calls.length, 1, "the doorbell did not start a second delivery");
+
+	release?.();
+	await polling;
+	assert.equal(calls.length, 1);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+});
+
+test("a poll during a pending doorbell delivery delivers once", { timeout: 5000 }, async () => {
+	const root = tmp();
+	const one = msg("m1", "2026-12-06T00:00:01.000Z");
+	await writeMessage(root, one);
+
+	let release: (() => void) | undefined;
+	const calls: string[] = [];
+	const h = harness(root, {
+		deliver: async (m) => {
+			calls.push(m.id);
+			if (calls.length > 1) return;
+			await new Promise<void>((resolve) => {
+				release = resolve;
+			});
+		},
+	});
+
+	const bell = h.receiver.handleDoorbell(one);
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(calls.length, 1, "the doorbell is inside deliver");
+
+	await h.receiver.pollOnce();
+	assert.equal(calls.length, 1, "the poll did not start a second delivery");
+
+	release?.();
+	assert.deepEqual(await bell, { ok: true, id: "m1" });
+	assert.equal(calls.length, 1);
+	assert.deepEqual(await listInbox(root, "target"), { ready: [], claimed: [] });
+});

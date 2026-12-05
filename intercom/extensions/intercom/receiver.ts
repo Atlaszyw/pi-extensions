@@ -36,6 +36,11 @@ export class SeenSet {
 		return this.ids.has(id);
 	}
 
+	/** Drop an id again, for a caller that reserved it before delivery and then failed. */
+	delete(id: string): void {
+		this.ids.delete(id);
+	}
+
 	add(id: string): void {
 		if (this.ids.has(id)) {
 			this.ids.delete(id);
@@ -79,6 +84,12 @@ export class Receiver {
 	private readonly clock: () => number;
 	private timer: NodeJS.Timeout | undefined;
 	private polling = false;
+	/**
+	 * Message ids a delivery is in progress for. The poll and the doorbell can both see the
+	 * same message (the sender writes the file, then rings): without this, the file would be
+	 * claimed by the poll while the doorbell is still delivering, and both paths would inject.
+	 */
+	private readonly inflight = new Set<string>();
 	/** `${owner}/${msgId}` -> local time this process first saw the foreign claim. */
 	private readonly foreignClaims = new Map<string, number>();
 
@@ -161,17 +172,22 @@ export class Receiver {
 	}
 
 	private async process(msg: Message): Promise<void> {
-		if (this.o.seen.has(msg.id)) {
+		if (this.o.seen.has(msg.id) || this.inflight.has(msg.id)) {
+			// Delivered already, or the doorbell is delivering it right now: either way this
+			// claim only has to be released, and the delivery that holds the message settles it.
 			await this.settle(msg.id);
 			return;
 		}
+		this.inflight.add(msg.id);
 		try {
 			await this.o.deliver(msg);
 		} catch {
 			// Not delivered: put it back so the next poll retries it.
+			this.inflight.delete(msg.id);
 			await unclaimMessage(this.o.root, this.o.selfId, msg.id, this.o.owner).catch((error: unknown) => this.report(error));
 			return;
 		}
+		this.inflight.delete(msg.id);
 		this.o.seen.add(msg.id);
 		await this.settle(msg.id);
 	}
@@ -229,12 +245,20 @@ export class Receiver {
 		if (msg.to !== this.o.selfId) return { ok: false, error: "wrong recipient" };
 		if (!this.o.accept()) return { ok: false, error: "idle-print" };
 
+		if (this.inflight.has(msg.id)) {
+			// The poll is delivering this message right now. Answer the doorbell, but leave the
+			// file alone: the poll owns the claim and releases it when it is done.
+			return { ok: true, id: msg.id };
+		}
 		if (!this.o.seen.has(msg.id)) {
+			this.inflight.add(msg.id);
 			try {
 				await this.o.deliver(msg);
 			} catch (error) {
+				this.inflight.delete(msg.id);
 				return { ok: false, error: describe(error) };
 			}
+			this.inflight.delete(msg.id);
 			this.o.seen.add(msg.id);
 		}
 		try {
