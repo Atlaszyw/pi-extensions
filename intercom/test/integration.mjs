@@ -201,6 +201,19 @@ function workdir() {
 
 const intercomRoot = (cwd) => join(cwd, ".pi", "intercom");
 
+/**
+ * A private agent dir per scenario: the shared one carries settings and session lookups that
+ * have nothing to do with the scenario under test and could leak state between them.
+ */
+function agentDirFor(cwd) {
+	const dir = join(cwd, "agent");
+	if (!existsSync(join(dir, "models.json"))) {
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "models.json"), readFileSync(join(agentDir, "models.json"), "utf8"));
+	}
+	return dir;
+}
+
 function registrations(cwd) {
 	const dir = join(intercomRoot(cwd), "sessions");
 	if (!existsSync(dir)) return [];
@@ -250,6 +263,7 @@ function inboxMessages(cwd, id) {
 
 function startPi(opts) {
 	const { cwd, sessionDir, env = {}, extraArgs = [], preArgs = [], print = undefined } = opts;
+	const agent = agentDirFor(cwd);
 	const args = [
 		...(print === undefined ? ["--mode", "rpc"] : []),
 		...(print === undefined ? [] : ["-p", print]),
@@ -257,7 +271,7 @@ function startPi(opts) {
 		"--offline",
 		"--no-mcp",
 		"--agent-dir",
-		agentDir,
+		agent,
 		"--session-dir",
 		sessionDir,
 		"-e",
@@ -624,7 +638,7 @@ test("an idle print-mode session leaves mail in its inbox", async () => {
 			"--offline",
 			"--no-mcp",
 			"--agent-dir",
-			agentDir,
+			agentDirFor(cwd),
 			"--session-dir",
 			join(cwd, ".sessions-print"),
 			"-e",
@@ -672,7 +686,7 @@ test("a print session that exits deliberately still records exited", async () =>
 				"--offline",
 				"--no-mcp",
 				"--agent-dir",
-				agentDir,
+				agentDirFor(cwd),
 				"--session-dir",
 				join(cwd, ".sessions-print"),
 				"-e",
@@ -925,7 +939,7 @@ test("a print-mode ask waits for the reply", async () => {
 			"--offline",
 			"--no-mcp",
 			"--agent-dir",
-			agentDir,
+			agentDirFor(cwd),
 			"--session-dir",
 			join(cwd, ".sessions-a"),
 			"-e",
