@@ -90,8 +90,8 @@ interface State {
 	regQueue: Promise<void>;
 	/** Set by agent_start and cleared by agent_settled: isIdle() is also false during compaction. */
 	running: boolean;
-	/** Steered messages pi has to record before their inbox file may be settled. */
-	steered: Set<string>;
+	/** Messages pi has to record before their inbox file may be settled. */
+	deferred: Set<string>;
 	/** Messages released after a dropped steer: deliver them later without waking the session. */
 	quiet: Set<string>;
 	stopped: boolean;
@@ -260,8 +260,8 @@ function reportError(s: State, error: unknown): void {
 
 function acceptIncoming(s: State): boolean {
 	if (s.stopped) return false;
-	// isIdle() is also false while pi compacts: nothing is streaming then, so a steered message
-	// would be dropped with the queue. Leave the mail for after the compaction.
+	// isIdle() is also false while pi compacts: nothing is streaming then, and a message queued
+	// for the turn's end would sit until the compaction ends anyway. Leave the mail in the inbox.
 	if (!s.ctx.isIdle() && !s.running) return false;
 	// A print-mode session takes mail only while it is really mid-turn; otherwise the job is
 	// about to exit and nothing would read the message.
@@ -322,18 +322,13 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
 	// pi's own notion of "a turn is running" is the pair of flags below. agent_settled sets
 	// _isAgentRunActive=false before it awaits the handlers, so during that window isIdle() is
-	// already true while our agent_start/agent_settled flag is still set. Three cases follow:
-	// - running and not idle: pi is mid-turn. The message is steered into pi's queue, where an
-	//   abort or a clear_queue can still drop it, so keep the file claimed (deferred) until pi
-	//   records the message (message_end) or a later settle releases it.
-	// - running but idle: the agent_settled dispatch window. pi appends the message and starts
-	//   the turn that carries it once the settled handlers return, so deliver it normally.
-	// - neither: pi compacts. Nothing streams and nothing reads a message yet, so the message
-	//   waits in its inbox (throwing hands the file back to the receiver).
+	// already true while our agent_start/agent_settled flag is still set. Two cases follow:
+	// - running and not idle: pi is mid-turn. The message is queued for the turn's end instead
+	//   of being steered (see the sendMessage call below), so it can neither be dropped with the
+	//   steering queue nor recorded twice.
+	// - otherwise: deliver it normally; a compaction has isIdle() false, and the receiver's
+	//   accept() keeps the mail in the inbox until the compaction is over.
 	const idle = s.ctx.isIdle();
-	if (!s.running && !idle) {
-		throw new Error("pi is busy compacting; the message stays in the inbox");
-	}
 	const busy = s.running && !idle;
 	// A batch session that is not mid-turn is about to exit: waking it would keep the job
 	// alive, and nothing would answer. Throwing hands the file back for its next run.
@@ -384,9 +379,9 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 		}
 	}
 	if (wake && msg.kind === "ask") s.currentAsk = msg.id;
-	// Registered before the send: a steer can be recorded (message_end) before sendMessage
-	// returns, and that handler must find the id here.
-	if (busy) s.steered.add(msg.id);
+	// Registered before the send: pi may record the message before sendMessage returns, and the
+	// settle path must find the id here.
+	if (busy) s.deferred.add(msg.id);
 	s.pi.sendMessage(
 		{
 			customType: MESSAGE_TYPE,
@@ -394,13 +389,18 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 			display: true,
 			details: msg,
 		},
-		busy ? { deliverAs: "steer" } : wake ? { triggerTurn: true } : {},
+		// Explicitly false, never undefined: with triggerTurn undefined and a stream running, pi
+		// steers the message into the agent's queue, which an abort or clear_queue can empty and
+		// which pi can also record twice. With false the message waits in
+		// _pendingCustomMessages and is appended at turn_end, or in the run's finally before
+		// agent_settled, even when the run is aborted.
+		busy ? { triggerTurn: false } : wake ? { triggerTurn: true } : { triggerTurn: false },
 	);
 	refreshStatus(s);
 
 	if (busy) {
-		// The inbox file stays claimed until pi records the message (settle) or the turn ends
-		// without it (release, see agent_settled).
+		// The inbox file stays claimed until the message is seen in the session record, or
+		// released as a safety net at settle.
 		return "deferred";
 	}
 	if (quiet) s.quiet.delete(msg.id);
@@ -461,6 +461,25 @@ async function sendMessage(
 		if (reply.ok) path = "doorbell";
 	}
 	return { msg, path, target: { id: targetId, label } };
+}
+
+/** Ids of intercom messages already written into this session's record. */
+function recordedMessageIds(ctx: ExtensionContext): Set<string> {
+	const ids = new Set<string>();
+	let entries: unknown[];
+	try {
+		entries = ctx.sessionManager.getEntries();
+	} catch {
+		return ids;
+	}
+	for (const raw of entries) {
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as { type?: unknown; customType?: unknown; details?: unknown };
+		if (entry.type !== "custom_message" || entry.customType !== MESSAGE_TYPE) continue;
+		const details = entry.details as Message | undefined;
+		if (typeof details?.id === "string") ids.add(details.id);
+	}
+	return ids;
 }
 
 /** Rebuild the dedupe set and the unanswered asks from the session record. */
@@ -638,7 +657,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		ticking: false,
 		regQueue: Promise.resolve(),
 		running: false,
-		steered: new Set(),
+		deferred: new Set(),
 		quiet: new Set(),
 		lastErrorAt: 0,
 	};
@@ -990,35 +1009,33 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		if (!s || s.stopped) return;
 		s.running = false;
 		s.currentAsk = undefined;
-		// An abort or a /compact only stops the turn: pi keeps a steer it has not taken yet in
-		// its own queue and injects it when the next turn starts, so releasing it here — and
-		// delivering it again quietly — would inject it twice. Only a steer pi no longer holds
-		// is ours to recover. A clear_queue run while this session sits idle removes the queue
-		// without a turn, and nothing here sees it: that message waits for the next
-		// agent_settled or for the exit write. It arrives late, but it is not lost.
-		if (!s.ctx.hasPendingMessages()) {
-			for (const msgId of [...s.steered]) {
-				s.steered.delete(msgId);
-				s.quiet.add(msgId);
-				void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
+		// A message queued for the turn's end is written into the record even when the run is
+		// aborted, so look for it there. One that never arrived would be lost otherwise; that is
+		// the safety net, not the normal path.
+		const recorded = recordedMessageIds(s.ctx);
+		for (const msgId of [...s.deferred]) {
+			s.deferred.delete(msgId);
+			if (recorded.has(msgId)) {
+				s.quiet.delete(msgId);
+				void s.receiver.settle(msgId).catch((error: unknown) => reportError(s, error));
+				continue;
 			}
+			s.quiet.add(msgId);
+			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
 		}
 		void writeReg(session, { status: "idle" });
 	});
 
-	// A steered message that pi really recorded is settled; one it dropped never gets here.
-	pi.on("message_end", (event) => {
+	// A message that only reached the record at the very end of the run was never seen by the
+	// model. Ask pi for one more round when the run would otherwise settle on one of ours; a
+	// model reply then makes the last entry an assistant message, so this cannot loop.
+	pi.on("agent_before_settle", (_event, ctx) => {
 		const s = session.current;
 		if (!s || s.stopped) return;
-		const message = event.message as { role?: unknown; customType?: unknown; details?: unknown };
-		if (message.role !== "custom" || message.customType !== MESSAGE_TYPE) return;
-		const details = message.details as Message | undefined;
-		const msgId = details?.id;
-		if (!msgId || !s.steered.has(msgId)) return;
-		s.steered.delete(msgId);
-		// Delivered: the next delivery of this id, if any, must not wait on an old release.
-		s.quiet.delete(msgId);
-		void s.receiver.settle(msgId).catch((error: unknown) => reportError(s, error));
+		const branch = ctx.sessionManager.getBranch();
+		const last = branch[branch.length - 1] as { type?: unknown; customType?: unknown } | undefined;
+		if (last?.type !== "custom_message" || last.customType !== MESSAGE_TYPE) return;
+		return { continue: true };
 	});
 
 	// Only a run the user started counts as "you typed something": pi reports it as
@@ -1052,8 +1069,8 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			enqueueRegistration(s, async () => {
 				// A steer whose turn is cut by the exit would otherwise stay claimed until another
 				// session reclaims it.
-				for (const msgId of [...s.steered]) {
-					s.steered.delete(msgId);
+				for (const msgId of [...s.deferred]) {
+					s.deferred.delete(msgId);
 					await s.receiver.release(msgId).catch(() => undefined);
 				}
 				const current = await readRegistration(s.root, s.selfId);
