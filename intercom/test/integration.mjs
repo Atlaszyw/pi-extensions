@@ -440,19 +440,33 @@ const groupEnv = (patch = {}) => ({
 const sentToB = (pi) => pi.injected().find((m) => m.text.includes("hello-b"));
 
 /**
- * Messages the user sent from the chat window that this session was shown. The extension
- * injects them as `intercom` custom messages whose `details` is the message itself.
+ * Messages from another session or from the user that this session was shown, with the
+ * message itself in `details` (the extension injects every one as an `intercom` custom message).
  */
-const userMessages = (pi) =>
+const intercomMessages = (pi) =>
 	pi.events.flatMap((m) => {
 		const message = m.type === "message_end" ? m.message : undefined;
 		if (!message || message.customType !== "intercom") return [];
-		const details = message.details;
-		if (details?.origin !== "user") return [];
-		return [{ text: textOf(message.content), details }];
+		return [{ text: textOf(message.content), details: message.details }];
 	});
 
+/** The ones the user sent from the chat window. */
+const userMessages = (pi) => intercomMessages(pi).filter((m) => m.details?.origin === "user");
+
 const userMessageWith = (pi, needle) => userMessages(pi).find((m) => m.text.includes(needle));
+
+/** Copies under `log/<day>/<key>.json` whose body text is exactly `text`. */
+async function logCopiesWithText(cwd, text) {
+	const root = rootDir(cwd, {});
+	const found = [];
+	for (const day of await listLogDays(root)) {
+		for (const key of await listLogKeys(root, day)) {
+			const msg = await readLogMessage(root, day, key);
+			if (msg !== "missing" && msg !== "bad" && msg.text === text) found.push(msg);
+		}
+	}
+	return found;
+}
 
 /** Index in the event stream of the `n`th (1-based) event of a type, or -1. */
 function nthEventAt(pi, type, n) {
@@ -1627,7 +1641,7 @@ test("chat: a direct message reaches only its target", async () => {
 	}
 });
 
-test("chat: a send leaves a copy under log/ equal to the inbox message", async () => {
+test("chat: a direct user message leaves one copy under log/ equal to the inbox message", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const b = await session(cwd, "b", env);
@@ -1638,18 +1652,58 @@ test("chat: a send leaves a copy under log/ equal to the inbox message", async (
 		const inbox = inboxMessages(cwd, bId).find((m) => m.text === "USER-COPY-6 with a log copy");
 		assert.ok(inbox, `the message is in b's inbox: ${JSON.stringify(inboxTexts(cwd, bId))}`);
 
-		const root = rootDir(cwd, {});
-		const copies = [];
-		for (const day of await listLogDays(root)) {
-			for (const key of await listLogKeys(root, day)) {
-				const msg = await readLogMessage(root, day, key);
-				if (msg !== "missing" && msg !== "bad" && msg.text === "USER-COPY-6 with a log copy") copies.push(msg);
-			}
-		}
+		await eventually(
+			async () => (await logCopiesWithText(cwd, "USER-COPY-6 with a log copy")).length === 1,
+			5000,
+			"the copy under log/",
+		);
+		const copies = await logCopiesWithText(cwd, "USER-COPY-6 with a log copy");
 		assert.equal(copies.length, 1, `exactly one copy under log/ (found ${copies.length})`);
 		assert.deepEqual(copies[0], inbox, "the copy is the same message");
 		assert.equal(copies[0].origin, "user");
 	} finally {
+		await b.stop();
+	}
+});
+
+test("chat: an agent send leaves a copy under log/ equal to the delivered message", async () => {
+	// The window reads agent-to-agent traffic from `log/` too, and the copy is written by the
+	// sender's own send path (index.ts), not by the user's: nothing else covers that wiring.
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, a.pid) && registrationOf(cwd, b.pid), 15000, "both registrations");
+		await waitUntilListed(a, "b");
+
+		await a.prompt("SEND_TO b now");
+		const sent = a.toolResults().at(-1);
+		assert.equal(sent.isError, false, sent.text);
+		await eventually(() => sentToB(b), 8000, "b to receive hello-b");
+
+		await eventually(
+			async () => (await logCopiesWithText(cwd, "hello-b")).length === 1,
+			5000,
+			"the copy of a's send under log/",
+		);
+		const copies = await logCopiesWithText(cwd, "hello-b");
+		assert.equal(copies.length, 1, `exactly one copy under log/ (found ${copies.length})`);
+		const copy = copies[0];
+		assert.equal(copy.kind, "send");
+		assert.equal(copy.from.id, registrationOf(cwd, a.pid).id, "the copy is from a");
+		assert.equal(copy.to, registrationOf(cwd, b.pid).id, "the copy is addressed to b");
+		assert.equal("origin" in copy, false, "a message between agents carries no origin field");
+
+		// b's inbox file is gone once the message is in its record, so compare the copy with
+		// what b was actually shown: they are the same message.
+		const shown = intercomMessages(b).find((m) => m.text.includes("hello-b"));
+		assert.ok(shown, "b was shown the message");
+		assert.deepEqual(copy, shown.details, "the copy is the delivered message");
+	} finally {
+		await a.stop();
 		await b.stop();
 	}
 });
