@@ -919,6 +919,47 @@ test("a print-mode ask waits for the reply", async () => {
 	}
 });
 
+test("an abort that keeps the queue does not inject a steer twice", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const bDir = join(cwd, ".sessions-b");
+		const inboxB = inboxOf(cwd, b);
+
+		// b is mid-turn with a slow model, so a message for it can only be queued as a steer.
+		const n0 = requests.length;
+		const busy = b.prompt("SLOWLLM now").catch(() => {});
+		await eventually(() => requests.slice(n0).some((r) => r.last.includes("SLOWLLM")), 15000, "b's slow request");
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(
+			() => !existsSync(inboxB) || !readdirSync(inboxB).some((n) => n.endsWith(".json")),
+			10000,
+			"b to take the message",
+		);
+
+		// abort keeps the queue (unlike clear_queue + abort): the message is still pi's.
+		const aborted = await b.send({ type: "abort" });
+		assert.equal(aborted.success, true, JSON.stringify(aborted));
+		await busy;
+
+		await eventually(() => recordedIntercom(bDir, "hello-b").length >= 1, 15000, "the message to reach the record");
+		await b.prompt("another turn please");
+		await sleep(1000);
+		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "recorded exactly once");
+		assert.equal(injectedHello(b), 1, "injected exactly once");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+
 test("clear_queue does not drop a message delivered during a busy turn", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
