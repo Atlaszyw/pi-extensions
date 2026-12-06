@@ -34,6 +34,7 @@ import {
 	rootDir,
 	safeId,
 	unclaimMessage,
+	validateRegistration,
 	withTimeout,
 	writeMessage,
 	writeRegistration,
@@ -337,4 +338,12 @@ test("claimMessage puts the file back when reading the claim fails", async () =>
 	await assert.rejects(() => claimMessage(root, "target", "m1", newOwner()));
 	assert.deepEqual(readdirSync(dir), ["m1.json"], "the message is back where it was");
 	assert.deepEqual((await listInbox(root, "target")).ready, ["m1"]);
+});
+
+test("validateRegistration keeps a string-array groups field and drops a malformed one", () => {
+	assert.deepEqual(validateRegistration(reg("a", { groups: ["design"] }))?.groups, ["design"]);
+	const bad = validateRegistration({ ...reg("b"), groups: "design" });
+	assert.ok(bad, "the registration itself is still valid");
+	assert.equal(bad.groups, undefined);
+	assert.equal(validateRegistration({ ...reg("c"), groups: ["ok", 3] })?.groups, undefined);
 });

@@ -43,6 +43,8 @@ export interface Registration {
 	owner: string;
 	/** Takeover generation: a session start that takes the registration over bumps it. */
 	gen?: number;
+	/** Groups this session has joined (normalized names). */
+	groups?: string[];
 	tcp: { port: number; addrs: string[] } | null;
 }
 
@@ -196,7 +198,7 @@ export async function openRoot(cwd: string, env: NodeJS.ProcessEnv): Promise<Roo
 
 // ------------------------------------------------------------------ writes
 
-async function writeFileAtomic(dir: string, tmpName: string, finalName: string, data: string): Promise<void> {
+export async function writeFileAtomic(dir: string, tmpName: string, finalName: string, data: string): Promise<void> {
 	const tmp = join(dir, tmpName);
 	const fh = await open(tmp, "w", FILE_MODE);
 	try {
@@ -290,6 +292,10 @@ export function validateRegistration(x: unknown): Registration | undefined {
 		if (!isRecord(x.tcp)) return undefined;
 		if (typeof x.tcp.port !== "number") return undefined;
 		if (!Array.isArray(x.tcp.addrs) || !x.tcp.addrs.every((a) => typeof a === "string")) return undefined;
+	}
+	if (x.groups !== undefined && !(Array.isArray(x.groups) && x.groups.every((g) => typeof g === "string"))) {
+		const { groups: _dropped, ...rest } = x;
+		return rest as unknown as Registration;
 	}
 	return x as unknown as Registration;
 }
