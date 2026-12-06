@@ -23,7 +23,7 @@ import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
-import { isStale } from "./usermsg.ts";
+import { USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
 import { WAKE } from "./wake.ts";
 import {
@@ -394,17 +394,26 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// here: wake counts and pauses start over, it is never held, its group post is not shown
 	// again in a digest, and it brings unread group posts along. One sent over an hour ago
 	// (a session resumed late) goes into the conversation without starting a turn.
-	const user = msg.origin === "user";
+	// Both fields come from the window; a file with only one of them is not the user's and is
+	// handled as an ordinary message.
+	const user = msg.origin === "user" && msg.from.id === USER_ID;
 	let staleFor: number | undefined;
 	let unread: string | undefined;
 	if (user) {
-		s.limiter.resetForUser();
-		s.pausedPeers.clear();
-		s.groups?.userTyped();
-		if (msg.group !== undefined && msg.groupKey !== undefined) s.groups?.markSeen(msg.group, msg.groupKey);
+		// Whether the user is here *now* is decided before anything else runs: an instruction
+		// typed hours ago must not lift a pause the user set while present, and must not take
+		// the unread posts this session is still owed (they would then never be digested).
 		const now = Date.now();
-		if (isStale(msg.sentAt, now)) staleFor = now - Date.parse(msg.sentAt);
-		unread = s.groups?.takeUnread();
+		if (isStale(msg.sentAt, now)) {
+			staleFor = now - Date.parse(msg.sentAt);
+		} else {
+			s.limiter.resetForUser();
+			s.pausedPeers.clear();
+			s.groups?.userTyped();
+			unread = s.groups?.takeUnread();
+		}
+		// The user's own group post is never shown again as a digest, stale or not.
+		if (msg.group !== undefined && msg.groupKey !== undefined) s.groups?.markSeen(msg.group, msg.groupKey);
 	}
 	let wake = !busy && !quiet && staleFor === undefined;
 	let held: number | undefined;
@@ -1219,10 +1228,11 @@ function install(pi: ExtensionAPI, session: Session): void {
 				? theme.fg("warning", "ask")
 				: theme.fg("dim", details?.kind === "reply" ? "reply" : "message");
 		// A message from the user says whom it went to, worded as userInboundContent words it.
-		const head =
-			details?.origin === "user"
-				? `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", "user")} ${theme.fg("dim", "→")} ${theme.fg("toolTitle", userAudience(details))}`
-				: `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", who)} ${kind}`;
+		// Both fields come from the window: one alone is somebody else's file.
+		const fromUser = details?.origin === "user" && details.from.id === USER_ID;
+		const head = fromUser
+			? `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", "user")} ${theme.fg("dim", "→")} ${theme.fg("toolTitle", userAudience(details))}`
+			: `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", who)} ${kind}`;
 		if (options.expanded) return new Text(`${head}\n${theme.fg("dim", body)}`, options.outputPad, 0);
 		// Collapsed: one line, so the transcript stays scannable; Ctrl+O shows the whole message.
 		const first = (details?.text ?? "").split("\n")[0]?.trim() ?? "";

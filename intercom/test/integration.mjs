@@ -1710,12 +1710,20 @@ test("chat: an agent send leaves a copy under log/ equal to the delivered messag
 
 test("chat: a stale user message does not wake the session", async () => {
 	const cwd = workdir();
-	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
-	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	// A quiet time long enough that the group post below is still unread when the stale message
+	// arrives, short enough that its digest still comes inside this test.
+	const env = groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
 	try {
-		await b.prompt("first turn, so the session is saved");
-		const settled = b.settledCount();
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await a.prompt("POST_ONE");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		// b has read the post but not been shown it: it is waiting for its quiet time.
+		await sleep(800);
+		assert.deepEqual(digests(b), [], "the post is unread, not digested yet");
 
+		const settled = b.settledCount();
 		// Two hours old: a session that was down while the user typed, resumed later.
 		await sendAsChat(cwd, { kind: "all" }, "USER-STALE-7 old instruction", {
 			now: () => new Date(Date.now() - 2 * 60 * 60 * 1000),
@@ -1724,10 +1732,17 @@ test("chat: a stale user message does not wake the session", async () => {
 
 		const shown = userMessageWith(b, "USER-STALE-7");
 		assert.match(shown.text, /sent 2 hours ago and may be out of date/);
+		// An old message is not the user being present: it carries no unread post along, so the
+		// session cannot lose a group conversation to an instruction that starts no turn.
+		assert.doesNotMatch(shown.text, /Unread group posts you had not seen yet/);
+		assert.doesNotMatch(shown.text, /GROUP-ONE/);
 		// Shown, but no turn: several polls' worth of time, and b still has not run one.
 		await sleep(2000);
 		assert.equal(b.settledCount(), settled, "no turn was started");
+		// And the post it did not take is delivered the normal way, after the quiet time.
+		await eventually(() => digests(b).some((m) => m.text.includes("GROUP-ONE")), 15000, "the post as an ordinary digest");
 	} finally {
+		await a.stop();
 		await b.stop();
 	}
 });
