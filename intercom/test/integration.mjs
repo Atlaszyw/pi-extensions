@@ -1226,18 +1226,35 @@ test("a peer that wakes an idle session too often is caught up, not stalled", as
 		const bDir = join(cwd, ".sessions-b");
 		const id = registrationOf(cwd, b.pid).id;
 		const n0 = requests.length;
-		// One task every 600 ms: b answers each in well under that, so every one finds b idle and
+		// One task every 400 ms: b answers each in well under that, so every one finds b idle and
 		// would wake it. The fourth to sixth exceed the budget of three per window and are held.
+		// The burst (6 × 400 ms) has to stay clearly shorter than the 3000 ms window: the catch-up
+		// is scheduled one window after the first wake, so a burst as long as the window would put
+		// its last task a few milliseconds after the catch-up wake — inside the catch-up turn, where
+		// the message correctly takes the busy path and is appended for the next round instead of
+		// being shown to the model by the catch-up itself (found by the diagnosis in
+		// diagnose-c-report.md: 6 × 600 ms = the window, and 600 ms is a multiple of the poll).
 		for (const task of TASKS) {
 			await eventually(() => registrationOf(cwd, b.pid)?.status === "idle", 5000, `b to be idle before ${task}`);
 			dropInto(cwd, id, task);
-			await sleep(600);
+			await sleep(400);
 		}
 		await eventually(() => TASKS.every((t) => recordedIntercom(bDir, t).length >= 1), 15000, "every task in b's record");
 		await eventually(
 			() => requests.slice(n0).some((r) => r.last.includes("are waiting above") && r.all.includes("TASK 6")),
 			15000,
 			"a catch-up round that shows the model the last task",
+		);
+		// The outcome that matters, independent of which round carries it: after the catch-up wake,
+		// the model has been given every task.
+		await eventually(
+			() => {
+				const after = requests.slice(n0);
+				const wakeAt = after.findIndex((r) => r.last.includes("are waiting above"));
+				return wakeAt >= 0 && after.slice(wakeAt).some((r) => TASKS.every((t) => r.all.includes(t)));
+			},
+			15000,
+			"a round after the catch-up that shows the model every task",
 		);
 		await sleep(500);
 		for (const t of TASKS) assert.equal(recordedIntercom(bDir, t).length, 1, `${t} recorded exactly once`);
