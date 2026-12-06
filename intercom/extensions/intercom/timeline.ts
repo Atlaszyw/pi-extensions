@@ -1,6 +1,6 @@
 /** The chat window's data model: one timeline, the target list and @ completion. Plain node, no pi. */
 import type { GroupMessage } from "./groups.ts";
-import { displayName } from "./peers.ts";
+import { displayName, shortId } from "./peers.ts";
 import type { Peer } from "./peers.ts";
 import type { Message } from "./store.ts";
 import type { Target } from "./usermsg.ts";
@@ -22,7 +22,7 @@ const USER = "user";
 
 function senderName(from: Message["from"], names: Map<string, string>): string {
 	if (from.id === USER) return "你";
-	return from.name ?? names.get(from.id) ?? from.id.slice(0, 8);
+	return from.name ?? names.get(from.id) ?? shortId(from.id);
 }
 
 export function entryFromPost(group: string, key: string, msg: GroupMessage, names: Map<string, string>): Entry {
@@ -41,7 +41,7 @@ export function entryFromLog(key: string, msg: Message, names: Map<string, strin
 		key: `l:${key}`,
 		sentAt: msg.sentAt,
 		from: senderName(msg.from, names),
-		to: msg.to === "*" ? "全体" : (names.get(msg.to) ?? msg.to.slice(0, 8)),
+		to: msg.to === "*" ? "全体" : (names.get(msg.to) ?? shortId(msg.to)),
 		text: msg.text,
 		fromUser: msg.from.id === USER,
 	};

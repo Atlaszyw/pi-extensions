@@ -38,13 +38,13 @@ test("entries from posts and log copies show who to whom, the user as 你", () =
 	assert.equal(toAll.fromUser, true);
 
 	const ask = entryFromLog("k3", logMsg({ kind: "ask", from: { id: "zzzzzzzz-9999", host: "h" }, to: "aaaaaaaa-1111" }), names);
-	assert.equal(ask.from, "zzzzzzzz");
+	assert.equal(ask.from, "zzzz9999");
 	assert.equal(ask.to, "alice");
 	assert.equal(ask.kind, "ask");
 
 	const reply = entryFromLog("k4", logMsg({ kind: "reply", from: { id: "x", name: "bob", host: "h" }, to: "yyyyyyyy-2222" }), names);
 	assert.equal(reply.from, "bob");
-	assert.equal(reply.to, "yyyyyyyy");
+	assert.equal(reply.to, "yyyy2222");
 	assert.equal(reply.kind, "reply");
 	assert.ok(!("kind" in entryFromLog("k5", logMsg({ from: { id: "x", host: "h" }, to: "*" }), names)));
 });
@@ -105,7 +105,7 @@ test("targetsFor lists 全体, groups, then sessions, each sorted", () => {
 		{ label: "#design", target: { kind: "group", group: "design" } },
 		{ label: "#zeta", target: { kind: "group", group: "zeta" } },
 		{ label: "alice", target: { kind: "direct", id: "id-a" } },
-		{ label: "bbbbbbbb", target: { kind: "direct", id: "bbbbbbbb-1" } },
+		{ label: "bbbbbbb1", target: { kind: "direct", id: "bbbbbbbb-1" } },
 		{ label: "carol", target: { kind: "direct", id: "id-c" } },
 	]);
 });

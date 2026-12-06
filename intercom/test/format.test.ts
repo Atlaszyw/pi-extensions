@@ -94,33 +94,31 @@ test("a held message says it waits for the next turn", () => {
 	assert.doesNotMatch(inboundContent(msg({ kind: "send", text: "again" }), {}), /woken you/);
 });
 
-test("an unnamed session is shown and addressed by the same id prefix", () => {
-	const UNNAMED = "bbbbbbbb-1111-1111-1111-111111111111";
+test("an unnamed session is shown and addressed by the same short id", () => {
+	// A UUIDv7 whose first 8 digits are a timestamp: the list shows the random end, and that is
+	// exactly what `resolveTarget` takes back as an address.
+	const UNNAMED = "01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c";
 	const peer: Peer = { reg: reg({ id: UNNAMED, name: undefined, host: "migrated-host" }), state: "online", lastChangeMs: 0 };
 	const text = listText([peer], "self");
 	const row = text.split("\n").find((line) => line.startsWith("•")) ?? "";
 	const sent = inboundContent(msg({ kind: "send", from: { id: UNNAMED, host: "migrated-host" }, text: "hi" }), {});
 
-	// The row shows the id prefix, not the host name (which may change when a session resumes
-	// on another node), and that prefix is exactly the address the injected message offers.
-	assert.ok(row.startsWith("• bbbbbbbb — "), row);
-	// The shown name already is the id prefix: no "(bbbbbbbb)" repeating it.
-	assert.ok(!row.includes("(bbbbbbbb)"), row);
-	// Not the old host-prefixed fallback, which changes when a session resumes on another node.
-	assert.doesNotMatch(row, /migrated-host-bbbbbb/);
-	assert.ok(sent.includes('address: bbbbbbbb'));
-	assert.ok(sent.includes('to: "bbbbbbbb"'));
+	// The label is the random end of the id — not the host, which may change when a session
+	// resumes on another node — and that is exactly the address the injected message offers.
+	assert.equal(row.replace(/^• /, "").split(" — ")[0], "2f3a4b5c", row);
+	assert.ok(sent.includes("address: 2f3a4b5c"));
+	assert.ok(sent.includes('to: "2f3a4b5c"'));
 });
 
-test("an unnamed sender is addressed by its id prefix", () => {
+test("an unnamed sender is addressed by its short id", () => {
 	const bare = msg({
 		kind: "send",
-		from: { id: "bbbbbbbb-1111-1111-1111-111111111111", host: "node1" },
+		from: { id: "01a24b88-51aa-7e3f-8a4b-9c7d6e5f4a3b", host: "node1" },
 		text: "hi",
 	});
 	const content = inboundContent(bare, {});
-	assert.match(content, /address: bbbbbbbb/);
-	assert.ok(content.includes('to: "bbbbbbbb"'));
+	assert.match(content, /address: 6e5f4a3b/);
+	assert.ok(content.includes('to: "6e5f4a3b"'));
 });
 
 test("listText marks states and the local-disk warning", () => {
@@ -146,10 +144,10 @@ test("listText marks states and the local-disk warning", () => {
 	assert.match(listText([peers[0]], "self0000-0000-0000-0000-000000000000"), /no other sessions/i);
 });
 
-test("peerLine shows the id prefix, host, job, model and state", () => {
+test("peerLine shows the short id, host, job, model and state", () => {
 	const line = peerLine(peer("silent"), "self", 90_000);
 	assert.match(line, /b/);
-	assert.match(line, /aaaaaaaa/);
+	assert.match(line, /11111111/);
 	assert.match(line, /node1/);
 	assert.match(line, /1234/);
 	assert.match(line, /claude-sonnet-4-5/);
@@ -172,11 +170,11 @@ test("sendResult wording per path", () => {
 test("pendingText and statusText", () => {
 	assert.match(pendingText([], 0), /no unanswered asks/i);
 	const text = pendingText(
-		[{ id: "ask-1", from: { id: "peer-b", name: "b", host: "node1" }, receivedAt: 1_000, preview: "are you there" }],
+		[{ id: "ask-1", from: { id: "01a24b88-51aa-7e3f-8a4b-9c7d6e5f4a3b", name: "b", host: "node1" }, receivedAt: 1_000, preview: "are you there" }],
 		61_000,
 	);
 	assert.match(text, /b/);
-	assert.match(text, /peer-b/);
+	assert.match(text, /6e5f4a3b/);
 	assert.match(text, /are you there/);
 	assert.match(text, /1m/);
 
@@ -229,13 +227,13 @@ test("digestText heads with per-group counts and the broadcast rules", () => {
 	assert.match(text, /confirm with its sender through intercom send/);
 });
 
-test("digestText groups posts and shows [HH:MM name], unnamed senders by id prefix", () => {
+test("digestText groups posts and shows [HH:MM name], unnamed senders by short id", () => {
 	const { text, summary } = digestText([
 		gmsg("design", "1", "hello\nsecond line"),
 		gmsg("design", "2", "anon", { from: { id: "abcdef1234567890", host: "n" } }),
 	]);
 	assert.ok(text.includes("\n#design\n[10:15 planner] hello\nsecond line"));
-	assert.ok(text.includes("[10:15 abcdef12] anon"));
+	assert.ok(text.includes("[10:15 34567890] anon"));
 	assert.equal(summary, "#design 2 new — planner: hello");
 });
 

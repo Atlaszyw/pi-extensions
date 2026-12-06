@@ -1,7 +1,7 @@
 import type { InboundAsk } from "./asks.ts";
 import type { Unread } from "./digest.ts";
 import type { GroupMessage } from "./groups.ts";
-import { displayName } from "./peers.ts";
+import { displayName, shortId } from "./peers.ts";
 import type { Peer, PeerState } from "./peers.ts";
 import type { Message } from "./store.ts";
 
@@ -11,19 +11,18 @@ import type { Message } from "./store.ts";
  */
 
 function senderLine(msg: Message): string {
-	const who = msg.from.name ?? msg.from.id.slice(0, 8);
+	const who = msg.from.name ?? shortId(msg.from.id);
 	const where = [msg.from.host];
 	if (msg.from.job) where.push(`job ${msg.from.job}`);
 	return `From ${who} (${where.join(", ")}) — address: ${addressOf(msg)}`;
 }
 
 /**
- * The string a model can paste back into `to`. Unnamed sessions are displayed as
- * host-xxxxxx in a list but cannot be addressed by that, so they fall back to the
- * id prefix, written the same way a list row shows it.
+ * The string a model can paste back into `to`: the sender's name, or — for an unnamed session —
+ * the random end of its id, exactly as a list row shows it. `resolveTarget` accepts it.
  */
 function addressOf(msg: Message): string {
-	return msg.from.name ?? msg.from.id.slice(0, 8);
+	return msg.from.name ?? shortId(msg.from.id);
 }
 
 /**
@@ -140,9 +139,9 @@ export function peerLine(peer: Peer, _selfId: string, nowMs: number = Date.now()
 	if (reg.model) details.push(reg.model);
 	const beat = peer.state === "silent" ? ` · no heartbeat for ${duration(nowMs - peer.lastChangeMs)}` : "";
 	const shown = displayName(reg);
-	// An unnamed session is shown by its id prefix already; repeating it in parentheses is noise.
-	const prefix = reg.id.slice(0, 8);
-	const label = shown === prefix ? shown : `${shown} (${prefix})`;
+	// An unnamed session is shown by the short id already; repeating it in parentheses is noise.
+	const short = shortId(reg.id);
+	const label = shown === short ? shown : `${shown} (${short})`;
 	const groups = reg.groups && reg.groups.length > 0 ? ` · groups: ${reg.groups.map((g) => `#${g}`).join(" ")}` : "";
 	return `• ${label} — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}${groups}`;
 }
@@ -183,7 +182,7 @@ export function pendingText(asks: InboundAsk[], nowMs: number): string {
 	return asks
 		.map(
 			(ask) =>
-				`• ${ask.from.name ?? ask.from.id.slice(0, 8)} (${ask.from.id.slice(0, 8)}) — waiting ${duration(nowMs - ask.receivedAt)}: ${ask.preview}`,
+				`• ${ask.from.name ?? shortId(ask.from.id)} (${shortId(ask.from.id)}) — waiting ${duration(nowMs - ask.receivedAt)}: ${ask.preview}`,
 		)
 		.join("\n");
 }
@@ -214,7 +213,7 @@ export const DIGEST_LIMITS = { itemChars: 4096, totalChars: 32768 } as const;
 export const READ_MAX_HISTORY = 50;
 
 function postWho(msg: GroupMessage): string {
-	return `${msg.sentAt.slice(11, 16)} ${msg.from.name ?? msg.from.id.slice(0, 8)}`;
+	return `${msg.sentAt.slice(11, 16)} ${msg.from.name ?? shortId(msg.from.id)}`;
 }
 
 function clip(text: string, group: string): string {
@@ -329,7 +328,7 @@ export function digestText(unread: Unread[]): { text: string; seen: Record<strin
 
 	const first = unread[0];
 	const firstLine = first ? first.msg.text.split("\n")[0].slice(0, 100) : "";
-	const summary = `${names.map((g) => `#${g} ${counts.get(g)} new`).join(", ")}${first ? ` — ${first.msg.from.name ?? first.msg.from.id.slice(0, 8)}: ${firstLine}` : ""}`;
+	const summary = `${names.map((g) => `#${g} ${counts.get(g)} new`).join(", ")}${first ? ` — ${first.msg.from.name ?? shortId(first.msg.from.id)}: ${firstLine}` : ""}`;
 	return { text, seen, summary };
 }
 

@@ -12,6 +12,7 @@ import {
 	type PeerState,
 	resolveTarget,
 	scanPeers,
+	shortId,
 	timing,
 } from "../extensions/intercom/peers.ts";
 import {
@@ -152,6 +153,73 @@ test("scanPeers picks up a beat change", async () => {
 	assert.equal(tracker.get("a")?.state, "online");
 });
 
+test("shortId is the random end of the id, which sessions started together do not share", () => {
+	// UUIDv7: the first 8 hex digits are a millisecond timestamp, so sessions started in the same
+	// minute look identical there. The tail is what tells them apart.
+	const early = "01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c";
+	const late = "01a24b88-51aa-7e3f-8a4b-9c7d6e5f4a3b";
+	assert.equal(early.slice(0, 8), late.slice(0, 8), "same timestamp prefix, as pi gives them");
+	assert.equal(shortId(early), "2f3a4b5c");
+	assert.equal(shortId(late), "6e5f4a3b");
+	assert.notEqual(shortId(early), shortId(late));
+
+	const earlyPeer = peer(early, { name: undefined });
+	const latePeer = peer(late, { name: undefined });
+	assert.equal(displayName(earlyPeer.reg), "2f3a4b5c");
+	assert.equal(displayName(latePeer.reg), "6e5f4a3b");
+	// Both stay reachable by the name a list shows them under, and by id.
+	for (const p of [earlyPeer, latePeer]) {
+		const byShown = resolveTarget([earlyPeer, latePeer], displayName(p.reg), "self");
+		assert.equal(byShown.ok, true, `resolve ${displayName(p.reg)}`);
+		if (byShown.ok) assert.equal(byShown.peer.reg.id, p.reg.id);
+	}
+});
+
+test("resolveTarget takes the end of an id as well as its start", () => {
+	const alpha = peer("01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c", { name: undefined });
+	const beta = peer("01a24b88-51aa-7e3f-8a4b-9c7d6e5f4a3b", { name: undefined });
+
+	const bySuffix = resolveTarget([alpha, beta], "6e5f4a3b", "self");
+	assert.equal(bySuffix.ok, true);
+	if (bySuffix.ok) assert.equal(bySuffix.peer.reg.id, beta.reg.id);
+
+	// Four characters are enough, from either end (`a3b` is too short: the usual rule).
+	const byShortSuffix = resolveTarget([alpha, beta], "4a3b", "self");
+	assert.equal(byShortSuffix.ok, true);
+	if (byShortSuffix.ok) assert.equal(byShortSuffix.peer.reg.id, beta.reg.id);
+
+	const byPrefix = resolveTarget([alpha, beta], "01a2", "self");
+	assert.equal(byPrefix.ok, false, "both ids start the same way, so that prefix is ambiguous");
+	if (!byPrefix.ok) assert.match(byPrefix.error, /matches 2 sessions/);
+
+	const tooShort = resolveTarget([alpha, beta], "a3b", "self");
+	assert.equal(tooShort.ok, false);
+	if (!tooShort.ok) assert.match(tooShort.error, /prefix or suffix/);
+
+	// Addressing yourself by either end is still refused.
+	const self = resolveTarget([alpha, beta], "4b5c", alpha.reg.id);
+	assert.equal(self.ok, false);
+	if (!self.ok) assert.match(self.error, /yourself/);
+});
+
+test("resolveTarget: a needle matching one session's start and another's end is ambiguous", () => {
+	const starts = peer("7e3f1111-0000-4000-8000-000000000001", { name: undefined }, "exited");
+	const ends = peer("01a24b88-1111-4000-8000-000000007e3f", { name: undefined }, "exited");
+	const both = resolveTarget([starts, ends], "7e3f", "self");
+	assert.equal(both.ok, false);
+	if (!both.ok) {
+		assert.match(both.error, /matches 2 sessions/);
+		assert.match(both.error, /00000001/);
+		assert.match(both.error, /00007e3f/);
+	}
+
+	// The same two, with the online one taking the needle: online first, as for names.
+	const onlineEnds = { ...ends, state: "online" as PeerState };
+	const picked = resolveTarget([starts, onlineEnds], "7e3f", "self");
+	assert.equal(picked.ok, true);
+	if (picked.ok) assert.equal(picked.peer.reg.id, ends.reg.id);
+});
+
 test("resolveTarget: name, id, prefix, ambiguity, self", () => {
 	const alpha = peer("aaaa1111-0000-4000-8000-000000000001", { name: "Alpha" });
 	const beta = peer("bbbb2222-0000-4000-8000-000000000002", { name: "beta" });
@@ -191,18 +259,18 @@ test("resolveTarget: duplicated names prefer the online session, otherwise it is
 	const ambiguous = resolveTarget([online, second, exited], "dup", "self");
 	assert.equal(ambiguous.ok, false);
 	if (!ambiguous.ok) {
-		assert.match(ambiguous.error, /aaaa1111/);
-		assert.match(ambiguous.error, /cccc3333/);
+			assert.match(ambiguous.error, /00000001/);
+		assert.match(ambiguous.error, /00000003/);
 	}
 });
 
-test("an unnamed session shows its id prefix, which survives a resume on another node", () => {
+test("an unnamed session shows the random end of its id, which survives a resume on another node", () => {
 	// The same session resumed on another node has a different host, but the same id: the
 	// display name must not change with it, and must stay usable as an address.
 	const first = peer("abcdef12-0000-4000-8000-000000000009", { name: undefined, host: "n1" });
 	const moved = peer("abcdef12-0000-4000-8000-000000000009", { name: undefined, host: "n7" });
-	assert.equal(displayName(first.reg), "abcdef12");
-	assert.equal(displayName(moved.reg), "abcdef12");
+	assert.equal(displayName(first.reg), "00000009");
+	assert.equal(displayName(moved.reg), "00000009");
 	assert.equal(displayName(first.reg), displayName(moved.reg));
 
 	const res = resolveTarget([moved], displayName(first.reg), "self");

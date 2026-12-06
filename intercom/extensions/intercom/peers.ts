@@ -160,9 +160,17 @@ export async function scanPeers(
 
 export function displayName(reg: Registration): string {
 	// No host in the fallback: a session resumed on another node keeps its id but changes
-	// host, and a name that moves is useless for addressing. The 8-character id prefix is
-	// also what an injected message shows as its `address:`.
-	return reg.name ?? reg.id.slice(0, 8);
+	// host, and a name that moves is useless for addressing.
+	return reg.name ?? shortId(reg.id);
+}
+
+/**
+ * The random end of a session id, without dashes. pi's session ids are UUIDv7, whose first 8 hex
+ * digits are a millisecond timestamp: two sessions started within the same minute share them,
+ * so the beginning of an id is the worst part to show or address. The last 8 digits are random.
+ */
+export function shortId(id: string): string {
+	return id.replace(/-/g, "").slice(-8);
 }
 
 export type Resolved = { ok: true; peer: Peer } | { ok: false; error: string };
@@ -177,12 +185,17 @@ function prefixMatches(peer: Peer, needle: string): boolean {
 	return needle.length >= MIN_PREFIX && peer.reg.id.startsWith(needle);
 }
 
+/** Like a prefix, from the other end: the tail of the id, compared without its dashes. */
+function suffixMatches(peer: Peer, needle: string): boolean {
+	return needle.length >= MIN_PREFIX && peer.reg.id.replace(/-/g, "").endsWith(needle);
+}
+
 /**
- * Resolve a target name, full id, or id prefix (design §6). Named matches are tried
- * before prefixes, and online sessions before the rest, so a leftover registration of an
- * exited session never shadows the live one with the same name. This session is removed
- * from the candidates first: it is in the roster too, and addressing yourself is an error
- * rather than a self-delivery.
+ * Resolve a target name, full id, or part of an id — the start or the end of it (design §6).
+ * Named matches are tried before id parts, and online sessions before the rest, so a leftover
+ * registration of an exited session never shadows the live one with the same name. This session
+ * is removed from the candidates first: it is in the roster too, and addressing yourself is an
+ * error rather than a self-delivery.
  */
 export function resolveTarget(peers: Peer[], to: string, selfId: string): Resolved {
 	const needle = to.trim();
@@ -200,14 +213,16 @@ export function resolveTarget(peers: Peer[], to: string, selfId: string): Resolv
 	if (named.kind === "many") return { ok: false, error: ambiguous(needle, named.peers) };
 	if (self && nameMatches(self, needle)) return yourself();
 
-	const prefixed = pick(others.filter((p) => prefixMatches(p, needle)));
-	if (prefixed.kind === "one") return { ok: true, peer: prefixed.peer };
-	if (prefixed.kind === "many") return { ok: false, error: ambiguous(needle, prefixed.peers) };
+	// An id is addressed by its start or by its end, and a needle that matches one session each
+	// way is ambiguous rather than a guess.
+	const byPart = pick(others.filter((p) => prefixMatches(p, needle) || suffixMatches(p, needle)));
+	if (byPart.kind === "one") return { ok: true, peer: byPart.peer };
+	if (byPart.kind === "many") return { ok: false, error: ambiguous(needle, byPart.peers) };
 
 	if (needle.length < MIN_PREFIX) {
-		return { ok: false, error: `"${needle}" is too short: an id prefix needs at least ${MIN_PREFIX} characters` };
+		return { ok: false, error: `"${needle}" is too short: an id prefix or suffix needs at least ${MIN_PREFIX} characters` };
 	}
-	if (self && prefixMatches(self, needle)) return yourself();
+	if (self && (prefixMatches(self, needle) || suffixMatches(self, needle))) return yourself();
 
 	return { ok: false, error: `no session matches "${needle}"; use intercom list to see ids` };
 }
@@ -226,7 +241,14 @@ function pick(candidates: Peer[]): Pick {
 	return { kind: "many", peers: pool };
 }
 
+/** The candidates as `name (short id), host, state`; an unnamed session is its short id once. */
 function ambiguous(needle: string, peers: Peer[]): string {
-	const list = peers.map((p) => `${displayName(p.reg)} (${p.reg.id.slice(0, 8)}, ${p.reg.host}, ${p.state})`).join("; ");
+	const list = peers
+		.map((p) => {
+			const shown = displayName(p.reg);
+			const id = shortId(p.reg.id);
+			return `${shown === id ? shown : `${shown} (${id})`}, ${p.reg.host}, ${p.state}`;
+		})
+		.join("; ");
 	return `"${needle}" matches ${peers.length} sessions: ${list}. Use a session id`;
 }

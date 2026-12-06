@@ -20,7 +20,7 @@ import {
 } from "./format.ts";
 import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from "./groupchat.ts";
 import { writeLogCopyBounded } from "./log.ts";
-import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
+import { PeerTracker, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
 import { USER_ID, isStale } from "./usermsg.ts";
@@ -214,7 +214,7 @@ function refreshStatus(s: State): void {
 		const waiting = s.waiter.waiting();
 		if (waiting) {
 			const peer = s.tracker.get(waiting.targetId);
-			s.ctx.ui.setStatus(STATUS_KEY, `waiting for ${peer ? displayName(peer.reg) : waiting.targetId.slice(0, 8)}`);
+			s.ctx.ui.setStatus(STATUS_KEY, `waiting for ${peer ? displayName(peer.reg) : shortId(waiting.targetId)}`);
 			return;
 		}
 		const online = s.tracker.peers().filter((peer) => peer.reg.id !== s.selfId && peer.state === "online").length;
@@ -347,7 +347,7 @@ async function catchUpWake(s: State, peerId: string): Promise<void> {
 	}
 
 	const peer = s.tracker.get(peerId);
-	const who = peer ? displayName(peer.reg) : peerId.slice(0, 8);
+	const who = peer ? displayName(peer.reg) : shortId(peerId);
 	s.held.delete(peerId);
 	s.wakeAt = Date.now();
 	s.pi.sendMessage(
@@ -429,7 +429,7 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 			if (check.justPaused) {
 				s.pausedPeers.add(msg.from.id);
 				const peer = s.tracker.get(msg.from.id);
-				const who = peer ? displayName(peer.reg) : (msg.from.name ?? msg.from.id.slice(0, 8));
+				const who = peer ? displayName(peer.reg) : (msg.from.name ?? shortId(msg.from.id));
 				notify(
 					s.ctx,
 					`${who} keeps waking this session; automatic wakes from it are paused until you type something`,
@@ -438,7 +438,7 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 			}
 			if (check.tripped) {
 				const peer = s.tracker.get(msg.from.id);
-				const who = peer ? displayName(peer.reg) : (msg.from.name ?? msg.from.id.slice(0, 8));
+				const who = peer ? displayName(peer.reg) : (msg.from.name ?? shortId(msg.from.id));
 				notify(
 					s.ctx,
 					`${who} woke this session ${check.count} times in 2 minutes; its further messages wait for the next turn`,
@@ -457,7 +457,7 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 		{
 			customType: MESSAGE_TYPE,
 			content: user
-				? userInboundContent(msg, { selfName: currentName(s.pi) ?? s.selfId.slice(0, 8), staleFor, unread })
+				? userInboundContent(msg, { selfName: currentName(s.pi) ?? shortId(s.selfId), staleFor, unread })
 				: inboundContent(msg, { late, ...(held === undefined ? {} : { held }) }),
 			display: true,
 			details: msg,
@@ -504,7 +504,7 @@ async function sendMessage(
 	if (opts.toId) {
 		targetId = opts.toId;
 		const peer = s.tracker.get(targetId);
-		label = peer ? displayName(peer.reg) : targetId.slice(0, 8);
+		label = peer ? displayName(peer.reg) : shortId(targetId);
 		peerState = peer?.state;
 		tcp = peer?.reg.tcp ?? null;
 	} else {
@@ -921,12 +921,12 @@ function describeStatus(s: State): string {
 	const target = waiting ? s.tracker.get(waiting.targetId) : undefined;
 	return statusText({
 		selfId: s.selfId,
-		name: currentName(s.pi) ?? s.selfId.slice(0, 8),
+		name: currentName(s.pi) ?? shortId(s.selfId),
 		root: s.root,
 		port: s.bell?.port ?? null,
 		online: peers.filter((peer) => peer.state === "online").length,
 		total: s.tracker.peers().length,
-		...(waiting ? { waiting: target ? displayName(target.reg) : waiting.targetId.slice(0, 8) } : {}),
+		...(waiting ? { waiting: target ? displayName(target.reg) : shortId(waiting.targetId) } : {}),
 	});
 }
 
@@ -1060,7 +1060,8 @@ function install(pi: ExtensionAPI, session: Session): void {
 			to: Type.Optional(
 				Type.String({
 					description:
-						"Peer to address: its session name, full id, or at least 4 characters of its id. " +
+						"Peer to address: its session name, full id, or at least 4 characters from the start " +
+						"or the end of its id (an unnamed session is shown by the end). " +
 						"Optional for reply when several asks are waiting.",
 				}),
 			),
@@ -1222,7 +1223,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 	pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
 		const details = message.details as Message | undefined;
 		const body = typeof message.content === "string" ? message.content : "";
-		const who = details ? (details.from.name ?? details.from.id.slice(0, 8)) : "peer";
+		const who = details ? (details.from.name ?? shortId(details.from.id)) : "peer";
 		const kind =
 			details?.kind === "ask"
 				? theme.fg("warning", "ask")

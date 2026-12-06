@@ -1,3 +1,4 @@
+import { shortId } from "./peers.ts";
 import type { Message } from "./store.ts";
 
 /**
@@ -115,7 +116,7 @@ function matchesSender(ask: InboundAsk, to: string): boolean {
 
 function describeAsks(asks: InboundAsk[]): string {
 	return asks
-		.map((ask) => `${ask.from.name ?? ask.from.host} <${ask.from.id.slice(0, 8)}>`)
+		.map((ask) => `${ask.from.name ?? ask.from.host} <${shortId(ask.from.id)}>`)
 		.join(", ");
 }
 
