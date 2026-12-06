@@ -880,12 +880,18 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		if (!s || s.stopped) return;
 		s.running = false;
 		s.currentAsk = undefined;
-		// Anything still steered was dropped with the turn (Esc, clear_queue, exit): hand its
-		// file back, and deliver it later without waking this session again.
-		for (const msgId of [...s.steered]) {
-			s.steered.delete(msgId);
-			s.quiet.add(msgId);
-			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
+		// An abort or a /compact only stops the turn: pi keeps a steer it has not taken yet in
+		// its own queue and injects it when the next turn starts, so releasing it here — and
+		// delivering it again quietly — would inject it twice. Only a steer pi no longer holds
+		// is ours to recover. A clear_queue run while this session sits idle removes the queue
+		// without a turn, and nothing here sees it: that message waits for the next
+		// agent_settled or for the exit write. It arrives late, but it is not lost.
+		if (!s.ctx.hasPendingMessages()) {
+			for (const msgId of [...s.steered]) {
+				s.steered.delete(msgId);
+				s.quiet.add(msgId);
+				void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
+			}
 		}
 		void writeReg(session, { status: "idle" });
 	});
