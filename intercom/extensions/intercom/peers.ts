@@ -159,7 +159,10 @@ export async function scanPeers(
 }
 
 export function displayName(reg: Registration): string {
-	return reg.name ?? `${reg.host}-${reg.id.slice(0, 6)}`;
+	// No host in the fallback: a session resumed on another node keeps its id but changes
+	// host, and a name that moves is useless for addressing. The 8-character id prefix is
+	// also what an injected message shows as its `address:`.
+	return reg.name ?? reg.id.slice(0, 8);
 }
 
 export type Resolved = { ok: true; peer: Peer } | { ok: false; error: string };

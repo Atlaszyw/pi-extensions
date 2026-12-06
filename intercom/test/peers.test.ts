@@ -196,13 +196,18 @@ test("resolveTarget: duplicated names prefer the online session, otherwise it is
 	}
 });
 
-test("an unnamed session is displayed but not addressable by that name", () => {
-	const anon = peer("abcdef12-0000-4000-8000-000000000009", { name: undefined });
-	assert.equal(displayName(anon.reg), "n1-abcdef");
-	const res = resolveTarget([anon], displayName(anon.reg), "self");
-	assert.equal(res.ok, false);
-	const byId = resolveTarget([anon], "abcdef12", "self");
-	assert.equal(byId.ok, true);
+test("an unnamed session shows its id prefix, which survives a resume on another node", () => {
+	// The same session resumed on another node has a different host, but the same id: the
+	// display name must not change with it, and must stay usable as an address.
+	const first = peer("abcdef12-0000-4000-8000-000000000009", { name: undefined, host: "n1" });
+	const moved = peer("abcdef12-0000-4000-8000-000000000009", { name: undefined, host: "n7" });
+	assert.equal(displayName(first.reg), "abcdef12");
+	assert.equal(displayName(moved.reg), "abcdef12");
+	assert.equal(displayName(first.reg), displayName(moved.reg));
+
+	const res = resolveTarget([moved], displayName(first.reg), "self");
+	assert.equal(res.ok, true);
+	if (res.ok) assert.equal(res.peer.reg.id, moved.reg.id);
 
 	const named = peer("11112222-0000-4000-8000-00000000000a", { name: "worker" });
 	assert.equal(displayName(named.reg), "worker");
