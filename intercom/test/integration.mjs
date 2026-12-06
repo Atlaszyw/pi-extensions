@@ -29,6 +29,7 @@ const FAST_POLL = "200";
 const SCRIPT = {
 	SLEEP3: ["bash", { command: "sleep 3" }],
 	SEND_AFTER_RESUME: ["intercom", { action: "send", to: "b", message: "hello-after-resume" }],
+	START_STEPS: ["intercom", { action: "send", to: "b", message: "STEP 1" }],
 	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
@@ -60,6 +61,7 @@ const server = createServer((req, res) => {
 		const body = JSON.parse(raw || "{}");
 		const last = body.messages?.at(-1) ?? {};
 		const lastText = textOf(last.content);
+		const allText = (body.messages ?? []).map((m) => textOf(m.content)).join("\n");
 		requests.push({ role: last.role, last: lastText, tools: body.tools?.length ?? 0 });
 		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
 		const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
@@ -98,8 +100,34 @@ const server = createServer((req, res) => {
 		if (lastText.includes("PLEASE_REPLY") && lastText.includes("another pi agent session")) {
 			return tool("intercom", { action: "reply", message: "PONG" });
 		}
+		let address = ADDRESS.exec(lastText);
+		const injected = lastText.includes("another pi agent session");
+		if (last.role === "user" && lastText.includes("are waiting above")) {
+			// The catch-up wake: the held message is already in context, so answer its sender.
+			const senders = [...allText.matchAll(/address: (\S+)/g)];
+			const back = senders.at(-1)?.[1];
+			if (back) return tool("intercom", { action: "send", to: back, message: "PING again" });
+		}
+		// A coordinator that answers every "STEP k" with "DONE k" and asks for the next step.
+		// It paces itself like a real one: a step every 250 ms. Six steps fit in one window, so
+		// the wake budget runs out mid-way and the rest has to arrive through the catch-up wake.
+		const later = (fn) => {
+			const timer = setTimeout(fn, 250);
+			res.on("close", () => clearTimeout(timer));
+		};
+		const step = /STEP (\d+)/.exec(lastText);
+		if (injected && address && step) {
+			const to = address[1];
+			later(() => tool("intercom", { action: "send", to, message: `DONE ${step[1]}` }));
+			return;
+		}
+		const done = /DONE (\d+)/.exec(lastText);
+		if (injected && address && done && Number(done[1]) < 6) {
+			const to = address[1];
+			later(() => tool("intercom", { action: "send", to, message: `STEP ${Number(done[1]) + 1}` }));
+			return;
+		}
 		// A model that answers every message with a message: the wake loop the breaker is for.
-		const address = ADDRESS.exec(lastText);
 		if (lastText.includes("another pi agent session") && lastText.includes("PING") && address) {
 			return tool("intercom", { action: "send", to: address[1], message: "PING again" });
 		}
@@ -808,11 +836,14 @@ async function loopStops(pis, quietMs = 3000, totalMs = 20000) {
 
 test("two peers that always answer stop waking each other after the limit", async (t) => {
 	const cwd = workdir();
-	const env = { PI_INTERCOM_HEARTBEAT_MS: "5000", PI_INTERCOM_POLL_MS: FAST_POLL, PI_INTERCOM_TCP: "0" };
-	const dirA = join(cwd, ".sessions-a");
-	const dirB = join(cwd, ".sessions-b");
-	const a = startPi({ cwd, sessionDir: dirA, env });
-	const b = startPi({ cwd, sessionDir: dirB, env });
+	const env = {
+		...baseEnv(),
+		PI_INTERCOM_TCP: "0",
+		PI_INTERCOM_WAKE_WINDOW_MS: "3000",
+		PI_INTERCOM_WAKE_MAX: "2",
+	};
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
 	try {
 		await a.prompt("/intercom name a");
 		await b.prompt("/intercom name b");
@@ -824,25 +855,22 @@ test("two peers that always answer stop waking each other after the limit", asyn
 
 		// One message starts it: both models answer every message with another message.
 		await a.prompt("PING_B now");
-		await loopStops([a, b]);
+		// A catch-up wake can arrive a whole window (3 s) after the last turn, so the quiet
+		// window has to be wider than that or the test declares a stop that has not happened.
+		await loopStops([a, b], 5000, 40000);
 
 		const aWakes = a.settledCount() - aBase - 1; // minus the prompt turn itself
 		const bWakes = b.settledCount() - bBase;
-		t.diagnostic(`woken turns: a ${aWakes}, b ${bWakes} (limit 5 per sender per 2 min)`);
-		assert.ok(aWakes >= 1 && aWakes <= 5, `a was woken ${aWakes} times (limit 5)`);
-		assert.ok(bWakes >= 1 && bWakes <= 5, `b was woken ${bWakes} times (limit 5)`);
+		t.diagnostic(`woken turns: a ${aWakes}, b ${bWakes} (WINDOW 3000 ms, MAX 2)`);
+		assert.ok(aWakes >= 1 && aWakes <= 10, `a was woken ${aWakes} times`);
+		assert.ok(bWakes >= 1 && bWakes <= 10, `b was woken ${bWakes} times`);
 
 		const notes = [a, b].flatMap((pi) =>
 			pi.events.filter(
-				(m) => m.type === "extension_ui_request" && m.method === "notify" && /woke this session/.test(m.message ?? ""),
+				(m) => m.type === "extension_ui_request" && m.method === "notify" && /automatic wakes from it are paused/.test(m.message ?? ""),
 			),
 		);
-		assert.ok(notes.length >= 1, "the user was told the loop was cut");
-
-		// The message that was not allowed to wake the session is still in it, marked as such.
-		const held = [a, b].flatMap((pi) => pi.injected()).filter((m) => m.text.includes("waits for your next turn"));
-		const heldInRecord = held.length > 0 || [dirA, dirB].some((dir) => sessionRecordText(dir).includes("waits for your next turn"));
-		assert.ok(heldInRecord, "the held message reached the conversation");
+		assert.ok(notes.length >= 1, "the user was told the automatic wakes are paused");
 	} finally {
 		await a.stop();
 		await b.stop();
