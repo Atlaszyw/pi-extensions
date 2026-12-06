@@ -10,6 +10,7 @@ import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
 import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from "./groupchat.ts";
+import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
@@ -495,6 +496,10 @@ async function sendMessage(
 		const reply = await s.client.ring(targetId, tcp, msg);
 		if (reply.ok) path = "doorbell";
 	}
+	const copy = await writeLogCopyBounded(s.root, msg);
+	if (!copy.ok) {
+		reportError(s, new Error(`could not keep a copy of the message for the chat window: ${copy.error}`));
+	}
 	return { msg, path, target: { id: targetId, label } };
 }
 
@@ -720,6 +725,7 @@ async function startRuntime(
 		beat: 0,
 		owner,
 		tcp: null,
+		caps: ["user-msg", "log"],
 	};
 
 	const seen = new SeenSet();

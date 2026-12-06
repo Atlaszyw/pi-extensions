@@ -41,6 +41,7 @@ import {
 	writeGroupMessage,
 	type GroupMessage,
 } from "./groups.ts";
+import { cleanupLog } from "./log.ts";
 import { displayName, type Peer } from "./peers.ts";
 import type { Message } from "./store.ts";
 
@@ -282,6 +283,11 @@ export class GroupChat {
 			} catch (error) {
 				this.host.reportError(error);
 			}
+		}
+		try {
+			await cleanupLog(root, nowMs);
+		} catch (error) {
+			this.host.reportError(error);
 		}
 	}
 
