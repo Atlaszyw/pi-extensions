@@ -80,6 +80,21 @@ test("recipientsFor: all is every session, group is its members, direct is one i
 	assert.deepEqual(recipientsFor({ kind: "direct", id: "zz" }, peers), []);
 });
 
+test("recipientsFor leaves exited sessions out of all and group sends, but not out of a direct one", () => {
+	const peers = [
+		peer("alice"),
+		peer("bob", {}, "exited"),
+		peer("carol", { groups: ["design"] }, "silent"),
+		peer("dave", { groups: ["design"] }, "exited"),
+	];
+	// "全体" means the sessions that are currently working: silent stays (a stuck node or NFS lag
+	// may explain it), exited does not.
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers).map((x) => x.id), ["alice", "carol"]);
+	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers).map((x) => x.id), ["carol"]);
+	// Picking one with Tab still works: it gets the message when it resumes.
+	assert.deepEqual(recipientsFor({ kind: "direct", id: "bob" }, peers).map((x) => x.id), ["bob"]);
+});
+
 test("parseMentions matches names literally, including CJK and regex characters", () => {
 	const names = ["bob", "a.b", "测试员"];
 	assert.deepEqual(parseMentions("@Bob 看下", names), ["bob"]);
@@ -137,7 +152,7 @@ test("sendAsUser to a group writes one post and one inbox message per member, no
 
 test("sendAsUser to all writes one inbox message per session and a single log copy", async () => {
 	const root = tmp();
-	const peers = [peer("alice"), peer("bob", {}, "exited")];
+	const peers = [peer("alice"), peer("bob", {}, "silent")];
 	const out = await sendAsUser({ ...base, root, peers, target: { kind: "all" }, text: "hello" });
 	const a = await inboxOf(root, "alice");
 	const b = await inboxOf(root, "bob");
@@ -153,6 +168,49 @@ test("sendAsUser to all writes one inbox message per session and a single log co
 	assert.notEqual(copies[0]!.id, a[0]!.id);
 	assert.deepEqual(out.mailbox, ["alice"]);
 	assert.deepEqual(out.offline, ["bob"]);
+});
+
+test("sendAsUser to all skips an exited session, names it, and still leaves the copy", async () => {
+	const root = tmp();
+	const peers = [peer("alice"), peer("bob", {}, "exited")];
+	const out = await sendAsUser({ ...base, root, peers, target: { kind: "all" }, text: "hello" });
+
+	assert.equal(out.none, false);
+	assert.deepEqual(out.mailbox, ["alice"]);
+	assert.deepEqual(out.skipped, ["bob"]);
+	assert.equal((await inboxOf(root, "alice")).length, 1);
+	assert.deepEqual(await inboxOf(root, "bob"), []);
+	assert.equal(existsSync(join(root, "inbox", "bob")), false, "no inbox is created for it");
+	// The timeline still shows what went out.
+	assert.equal((await logCopies(root)).length, 1);
+	assert.equal(
+		outcomeText(out, { kind: "all" }),
+		"已放进 alice 的收件箱，几秒到几十秒内收到；跳过已退出的 bob",
+	);
+});
+
+test("only exited sessions: nothing is written, and the text says who was skipped", async () => {
+	const root = tmp();
+	const peers = [peer("carol", {}, "exited")];
+	const all = await sendAsUser({ ...base, root, peers, target: { kind: "all" }, text: "hello" });
+	assert.equal(all.none, true);
+	assert.deepEqual(all.skipped, ["carol"]);
+	for (const d of ["inbox", "groups", "log"]) assert.equal(existsSync(join(root, d)), false);
+	assert.equal(
+		outcomeText(all, { kind: "all" }),
+		"没有在运行的会话；跳过已退出的 carol，可以按 Tab 单独发给它",
+	);
+
+	const groupRoot = tmp();
+	const members = [peer("carol", { groups: ["design"] }, "exited"), peer("dave")];
+	const group = await sendAsUser({ ...base, root: groupRoot, peers: members, target: { kind: "group", group: "design" }, text: "hello" });
+	assert.equal(group.none, true);
+	assert.deepEqual(group.skipped, ["carol"]);
+	assert.equal(existsSync(join(groupRoot, "groups")), false, "no group post for nobody");
+	assert.equal(
+		outcomeText(group, { kind: "group", group: "design" }),
+		"#design 没有在运行的成员；跳过已退出的 carol，可以按 Tab 单独发给它",
+	);
 });
 
 test("sendAsUser direct writes the inbox message and its log copy, without mentions", async () => {
@@ -199,15 +257,18 @@ test("sendAsUser rejects a group text over 16384 bytes and writes nothing", asyn
 test("outcomeText names delivered, mailbox and offline sessions", () => {
 	const t = { kind: "all" } as const;
 	assert.equal(
-		outcomeText({ none: false, delivered: ["alice", "bob"], mailbox: [], offline: ["carol"], failed: [] }, t),
+		outcomeText({ none: false, delivered: ["alice", "bob"], mailbox: [], offline: ["carol"], failed: [], skipped: [] }, t),
 		"已送达 alice、bob；carol 不在线，恢复后收到",
 	);
 	assert.equal(
-		outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [], failed: [] }, t),
+		outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [], failed: [], skipped: [] }, t),
 		"已放进 dave 的收件箱，几秒到几十秒内收到",
 	);
 	assert.equal(
-		outcomeText({ none: false, delivered: [], mailbox: [], offline: [], failed: [{ label: "erin", error: "ENOSPC: no space left" }] }, t),
+		outcomeText(
+			{ none: false, delivered: [], mailbox: [], offline: [], failed: [{ label: "erin", error: "ENOSPC: no space left" }], skipped: [] },
+			t,
+		),
 		"erin 发送失败（ENOSPC: no space left）",
 	);
 });

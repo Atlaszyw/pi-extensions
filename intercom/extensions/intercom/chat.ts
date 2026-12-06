@@ -34,7 +34,7 @@ import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry } from "./timeline.ts";
-import { outcomeText, recipientsFor, sendAsUser } from "./usermsg.ts";
+import { outcomeText, recipientsFor, sendAsUser, skippedFor } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** Newest posts read from a group the first time it is seen. */
@@ -56,7 +56,7 @@ const DAY_MS = 86_400_000;
  */
 const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
-const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [] };
+const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
 const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
 /**
  * The window is an overlay that paints every row, not a component in pi's editor slot: in
@@ -591,10 +591,15 @@ class ChatView implements Component, Focusable {
 			this.notice = `正文 ${bytes} 字节，超过上限 ${limit} 字节；长内容请写进项目里的文件，再发它的路径`;
 			return;
 		}
-		if (recipientsFor(target, this.deps.feed.tracker.peers()).length === 0) {
+		const peers = this.deps.feed.tracker.peers();
+		if (recipientsFor(target, peers).length === 0) {
 			this.editor.setText(text);
 			// Before the first scan the roster is simply not known yet: do not claim there is nobody.
-			this.notice = this.deps.feed.loaded ? outcomeText(NONE, target) : "还在加载会话列表，请稍等";
+			// After it, name the exited sessions an "all" or group send leaves out (nothing is sent,
+			// so the outcome is only about who was skipped).
+			this.notice = this.deps.feed.loaded
+				? outcomeText({ ...NONE, skipped: skippedFor(target, peers) }, target)
+				: "还在加载会话列表，请稍等";
 			return;
 		}
 		this.editor.addToHistory(text);

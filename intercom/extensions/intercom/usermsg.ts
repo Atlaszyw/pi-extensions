@@ -28,11 +28,18 @@ export interface Recipient {
 	legacy: boolean;
 }
 
+/**
+ * Who a send reaches. "全体" and a group mean the sessions that are currently working: a session
+ * that exited normally is left out (it would carry the instruction into a resume that may never
+ * happen), while a silent one stays — a stuck node or NFS lag can look like a silent session, and
+ * skipping a live session would lose the message. A direct send still reaches an exited session.
+ */
 export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
 	const picked = peers.filter((p) => {
+		if (target.kind === "direct") return p.reg.id === target.id;
+		if (p.state === "exited") return false;
 		if (target.kind === "all") return true;
-		if (target.kind === "group") return p.reg.groups?.includes(target.group) ?? false;
-		return p.reg.id === target.id;
+		return p.reg.groups?.includes(target.group) ?? false;
 	});
 	return picked.map((p) => ({
 		id: p.reg.id,
@@ -41,6 +48,17 @@ export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
 		tcp: p.reg.tcp,
 		legacy: !(p.reg.caps?.includes("user-msg") && p.reg.caps.includes("log")),
 	}));
+}
+
+/**
+ * The labels of the sessions a send of this target leaves out because they have exited, in peer
+ * order. A direct send leaves nobody out: it can be aimed at an exited session on purpose.
+ */
+export function skippedFor(target: Target, peers: Peer[]): string[] {
+	if (target.kind === "direct") return [];
+	return peers
+		.filter((p) => p.state === "exited" && (target.kind === "all" || (p.reg.groups?.includes(target.group) ?? false)))
+		.map((p) => displayName(p.reg));
 }
 
 const ALL_WORDS = ["所有人", "all", "everyone"];
@@ -89,6 +107,8 @@ export interface SendOutcome {
 	offline: string[];
 	/** Recipients whose own inbox write (or ring) failed: the others still got it. */
 	failed: { label: string; error: string }[];
+	/** Sessions left out of an "all" or group send because they had exited. */
+	skipped: string[];
 	groupKey?: string;
 }
 
@@ -108,7 +128,14 @@ export async function sendAsUser(opts: {
 	if (bytes > limit) {
 		throw new Error(`message is ${bytes} bytes; the limit is ${limit} bytes. Write long text into a file in the project and send its path.`);
 	}
-	const outcome: SendOutcome = { none: false, delivered: [], mailbox: [], offline: [], failed: [] };
+	const outcome: SendOutcome = {
+		none: false,
+		delivered: [],
+		mailbox: [],
+		offline: [],
+		failed: [],
+		skipped: skippedFor(target, peers),
+	};
 	const recipients = recipientsFor(target, peers);
 	if (recipients.length === 0) return { ...outcome, none: true };
 
@@ -192,11 +219,18 @@ export async function sendAsUser(opts: {
 }
 
 export function outcomeText(outcome: SendOutcome, target: Target): string {
-	if (outcome.none) return target.kind === "group" ? `#${target.group} 目前没有成员` : "目前没有会话";
+	if (outcome.none) {
+		const group = target.kind === "group";
+		if (outcome.skipped.length === 0) return group ? `#${target.group} 目前没有成员` : "目前没有会话";
+		const who = outcome.skipped.join("、");
+		const it = outcome.skipped.length === 1 ? "它" : "它们";
+		return `${group ? `#${target.group} 没有在运行的成员` : "没有在运行的会话"}；跳过已退出的 ${who}，可以按 Tab 单独发给${it}`;
+	}
 	const parts: string[] = [];
 	if (outcome.delivered.length > 0) parts.push(`已送达 ${outcome.delivered.join("、")}`);
 	if (outcome.mailbox.length > 0) parts.push(`已放进 ${outcome.mailbox.join("、")} 的收件箱，几秒到几十秒内收到`);
 	if (outcome.offline.length > 0) parts.push(`${outcome.offline.join("、")} 不在线，恢复后收到`);
 	for (const f of outcome.failed) parts.push(`${f.label} 发送失败（${f.error}）`);
+	if (outcome.skipped.length > 0) parts.push(`跳过已退出的 ${outcome.skipped.join("、")}`);
 	return parts.join("；");
 }
