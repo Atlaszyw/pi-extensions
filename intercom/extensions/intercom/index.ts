@@ -78,6 +78,8 @@ interface State {
 	heartbeat?: NodeJS.Timeout;
 	/** True while a heartbeat round is in flight: a stuck NFS read must not pile rounds up. */
 	ticking: boolean;
+	/** Serialises registration writes so a late status write cannot undo the exit write. */
+	regQueue: Promise<void>;
 	/** Set by agent_start and cleared by agent_settled: isIdle() is also false during compaction. */
 	running: boolean;
 	/** Steered messages pi has to record before their inbox file may be settled. */
@@ -172,6 +174,20 @@ function clearStatus(ctx: ExtensionContext): void {
 }
 
 /**
+ * Run registration work one piece at a time, in the order it was requested. Status writes are
+ * fire-and-forget (agent_settled does not await them), so without this a status write that
+ * started just before the session exits can land after the "exited" write and undo it.
+ */
+function enqueueRegistration(s: State, task: () => Promise<void>): Promise<void> {
+	const next = s.regQueue.then(task, task);
+	s.regQueue = next.then(
+		() => undefined,
+		() => undefined,
+	);
+	return next;
+}
+
+/**
  * Write this session's registration. `takeover` is only for the first write of a session
  * start; every later write refuses when another process owns the registration, so a
  * session opened elsewhere is not overwritten by the one that was left behind.
@@ -179,6 +195,12 @@ function clearStatus(ctx: ExtensionContext): void {
 async function writeReg(session: Session, patch: Partial<Registration> = {}, takeover = false): Promise<void> {
 	const s = session.current;
 	if (!s || s.stopped) return;
+	await enqueueRegistration(s, () => writeRegNow(s, patch, takeover));
+}
+
+async function writeRegNow(s: State, patch: Partial<Registration>, takeover: boolean): Promise<void> {
+	// Waited behind another write: the session may have stopped (or been replaced) meanwhile.
+	if (s.stopped) return;
 
 	if (!takeover) {
 		let current: Awaited<ReturnType<typeof readRegistration>> | undefined;
@@ -510,6 +532,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		localFs: rootResult.localFs,
 		stopped: false,
 		ticking: false,
+		regQueue: Promise.resolve(),
 		running: false,
 		steered: new Set(),
 		quiet: new Set(),
@@ -900,7 +923,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// Bounded: pi waits for this handler with no timeout of its own, and a stuck NFS
 		// write would hang the exit. A late failure is swallowed by withTimeout.
 		await withTimeout(
-			(async () => {
+			enqueueRegistration(s, async () => {
 				// A steer whose turn is cut by the exit would otherwise stay claimed until another
 				// session reclaims it.
 				for (const msgId of [...s.steered]) {
@@ -911,7 +934,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 				if (!current || current === "missing" || current === "invalid") return;
 				if (current.reg.owner !== s.owner) return;
 				await writeRegistration(s.root, { ...current.reg, status: "exited", beat: current.reg.beat + 1 });
-			})().catch(() => undefined),
+			}).catch(() => undefined),
 			SHUTDOWN_WRITE_MS,
 		).catch(() => undefined);
 	});

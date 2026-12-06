@@ -102,6 +102,11 @@ const server = createServer((req, res) => {
 				return tool(name, args);
 			}
 		}
+		// A delayed text reply: the print session's turn then ends right as the process exits.
+		if (lastText.includes("PRINT_DELAYED")) {
+			setTimeout(() => reply("ACK"), 800);
+			return;
+		}
 		return reply("ACK");
 	});
 });
@@ -580,6 +585,48 @@ test("an idle print-mode session leaves mail in its inbox", async () => {
 	} finally {
 		await a.stop();
 		if (print.exitCode === null) print.kill("SIGKILL");
+	}
+});
+
+test("a print session that exits deliberately still records exited", async () => {
+	// A status write is fire-and-forget: before registration writes were serialised, the
+	// "idle" write started by agent_settled could land after the "exited" write of the exit
+	// path and undo it, leaving a registration that says idle forever.
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_POLL_MS: "60000" };
+	for (let attempt = 0; attempt < 6; attempt += 1) {
+		const cwd = workdir();
+		const print = spawn(
+			"pi",
+			[
+				"-p",
+				"PRINT_DELAYED",
+				"--offline",
+				"--no-mcp",
+				"--agent-dir",
+				agentDir,
+				"--session-dir",
+				join(cwd, ".sessions-print"),
+				"-e",
+				EXTENSION,
+				"--model",
+				"mock/main",
+			],
+			{ cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] },
+		);
+		live.add(print);
+		print.on("exit", () => live.delete(print));
+		const printExit = new Promise((ok) => print.on("exit", ok));
+		try {
+			await eventually(() => registrationOf(cwd, print.pid)?.mode === "print", 15000, "the print registration");
+			await printExit;
+			await eventually(
+				() => registrationOf(cwd, print.pid)?.status === "exited",
+				5000,
+				`attempt ${attempt + 1}: the print registration to say exited`,
+			);
+		} finally {
+			if (print.exitCode === null) print.kill("SIGKILL");
+		}
 	}
 });
 
