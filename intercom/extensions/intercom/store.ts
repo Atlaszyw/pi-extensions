@@ -41,6 +41,8 @@ export interface Registration {
 	startedAt: string;
 	beat: number;
 	owner: string;
+	/** Takeover generation: a session start that takes the registration over bumps it. */
+	gen?: number;
 	tcp: { port: number; addrs: string[] } | null;
 }
 

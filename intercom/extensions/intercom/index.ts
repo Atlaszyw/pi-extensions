@@ -10,6 +10,7 @@ import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
+import { holdsRegistration } from "./ownership.ts";
 import { WakeLimiter } from "./wake.ts";
 import {
 	loadSecret,
@@ -210,9 +211,19 @@ async function writeRegNow(s: State, patch: Partial<Registration>, takeover: boo
 			reportError(s, error);
 		}
 		if (current && current !== "missing" && current !== "invalid" && current.reg.owner !== s.owner) {
-			await stopRuntime(s);
-			notify(s.ctx, `this session is now open on ${current.reg.host}; it stopped receiving intercom messages here`, "warning");
-			return;
+			const mine = { owner: s.owner, gen: s.reg.gen ?? 0 };
+			const theirs = { owner: current.reg.owner, gen: current.reg.gen ?? 0 };
+			if (!holdsRegistration(mine, theirs)) {
+				// A newer process took this session over: yield rather than flap between the two.
+				await stopRuntime(s);
+				notify(
+					s.ctx,
+					`this session is now open on ${current.reg.host}; it stopped receiving intercom messages here`,
+					"warning",
+				);
+				return;
+			}
+			// Otherwise the file holds a stale write from an older process: ours is authoritative.
 		}
 	}
 
@@ -519,6 +530,11 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 	const waiter = new AskWaiter();
 	const pending = new PendingAsks();
 	const live = (): State | undefined => session.current;
+	// Taking the registration over means outbidding whatever generation is on disk, so a stale
+	// process that is still exiting cannot overwrite this one afterwards.
+	const existing = await readRegistration(rootResult.root, selfId).catch(() => undefined);
+	reg.gen = ((existing && existing !== "missing" && existing !== "invalid" ? existing.reg.gen : undefined) ?? 0) + 1;
+
 	const s: State = {
 		session,
 		pi,
