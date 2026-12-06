@@ -12,6 +12,7 @@ import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, 
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
 import { WakeLimiter } from "./wake.ts";
+import { WAKE } from "./wake.ts";
 import {
 	loadSecret,
 	newOwner,
@@ -72,6 +73,12 @@ interface State {
 	pending: PendingAsks;
 	/** Breaks reply loops: one peer may only wake this session a few times per window. */
 	limiter: WakeLimiter;
+	/** Peers whose messages are held (injected, but without starting a turn). */
+	held: Set<string>;
+	/** Peers whose automatic wakes are paused, mirrored from the limiter's verdict. */
+	pausedPeers: Set<string>;
+	/** One catch-up wake per held peer, at the moment its window frees a slot. */
+	catchTimers: Map<string, NodeJS.Timeout>;
 	/** A reply may still be in flight while the target already looks gone. */
 	deadGrace: DeadPeerGrace;
 	currentAsk?: string;
@@ -98,6 +105,14 @@ function numberEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): numb
 
 function askTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
 	return numberEnv(env, "PI_INTERCOM_ASK_TIMEOUT_MS", 600_000);
+}
+
+function wakeWindowMs(env: NodeJS.ProcessEnv = process.env): number {
+	return numberEnv(env, "PI_INTERCOM_WAKE_WINDOW_MS", WAKE.windowMs);
+}
+
+function wakeMax(env: NodeJS.ProcessEnv = process.env): number {
+	return numberEnv(env, "PI_INTERCOM_WAKE_MAX", WAKE.max);
 }
 
 function pollMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -254,6 +269,53 @@ function acceptIncoming(s: State): boolean {
 	return true;
 }
 
+/** Cancel every scheduled catch-up wake (any turn start, pause, or shutdown). */
+function clearCatchTimers(s: State): void {
+	for (const timer of s.catchTimers.values()) clearTimeout(timer);
+	s.catchTimers.clear();
+}
+
+/**
+ * Ring once when a held peer's window frees a slot: without it a peer that paces its messages
+ * just under the limit would leave both sessions idle until a human typed something.
+ */
+function scheduleCatchUp(s: State, peerId: string, at: number | undefined): void {
+	if (at === undefined || s.catchTimers.has(peerId)) return;
+	const delay = Math.max(0, at - Date.now());
+	const timer = setTimeout(() => {
+		s.catchTimers.delete(peerId);
+		void catchUpWake(s, peerId);
+	}, delay);
+	timer.unref?.();
+	s.catchTimers.set(peerId, timer);
+}
+
+async function catchUpWake(s: State, peerId: string): Promise<void> {
+	if (s.stopped) return;
+	// A turn started since the hold: the held messages are already in its context.
+	if (!s.held.has(peerId)) return;
+	// A running turn will read them at its next step anyway.
+	if (!s.ctx.isIdle()) return;
+	if (s.pausedPeers.has(peerId)) return;
+
+	if (!s.limiter.catchUp(peerId)) {
+		scheduleCatchUp(s, peerId, s.limiter.nextFreeAt(peerId));
+		return;
+	}
+
+	const peer = s.tracker.get(peerId);
+	const who = peer ? displayName(peer.reg) : peerId.slice(0, 8);
+	s.held.delete(peerId);
+	s.pi.sendMessage(
+		{
+			customType: "intercom-wake",
+			content: `Held intercom messages from ${who} are waiting above; handle them now. Reply only if needed.`,
+			display: true,
+		},
+		{ triggerTurn: true },
+	);
+}
+
 async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
@@ -298,6 +360,18 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 		if (!check.wake) {
 			wake = false;
 			held = check.count;
+			s.held.add(msg.from.id);
+			scheduleCatchUp(s, msg.from.id, check.catchUpAt);
+			if (check.justPaused) {
+				s.pausedPeers.add(msg.from.id);
+				const peer = s.tracker.get(msg.from.id);
+				const who = peer ? displayName(peer.reg) : (msg.from.name ?? msg.from.id.slice(0, 8));
+				notify(
+					s.ctx,
+					`${who} keeps waking this session; automatic wakes from it are paused until you type something`,
+					"warning",
+				);
+			}
 			if (check.tripped) {
 				const peer = s.tracker.get(msg.from.id);
 				const who = peer ? displayName(peer.reg) : (msg.from.name ?? msg.from.id.slice(0, 8));
@@ -477,6 +551,7 @@ async function stopRuntime(s: State): Promise<void> {
 	clearStatus(s.ctx);
 	if (s.heartbeat) clearInterval(s.heartbeat);
 	s.heartbeat = undefined;
+	clearCatchTimers(s);
 	s.receiver.stop();
 	if (s.bell) {
 		const bell = s.bell;
@@ -550,7 +625,13 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		reg,
 		waiter,
 		pending,
-		limiter: new WakeLimiter(),
+		limiter: new WakeLimiter({
+			max: wakeMax(env),
+			windowMs: wakeWindowMs(env),
+		}),
+		held: new Set(),
+		pausedPeers: new Set(),
+		catchTimers: new Map(),
 		deadGrace: new DeadPeerGrace(t.heartbeatMs * 3),
 		localFs: rootResult.localFs,
 		stopped: false,
@@ -898,6 +979,9 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		const s = session.current;
 		if (!s || s.stopped) return;
 		s.running = true;
+		// Whatever was held is part of this turn's context now, so no catch-up is owed.
+		s.held.clear();
+		clearCatchTimers(s);
 		void writeReg(session, { status: "busy" });
 	});
 
@@ -935,6 +1019,16 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// Delivered: the next delivery of this id, if any, must not wait on an old release.
 		s.quiet.delete(msgId);
 		void s.receiver.settle(msgId).catch((error: unknown) => reportError(s, error));
+	});
+
+	// Only a run the user started counts as "you typed something": pi reports it as
+	// messageType "user" on before_agent_start (extensions.md, before_agent_start).
+	pi.on("before_agent_start", (event) => {
+		if (event.messageType !== "user") return;
+		const s = session.current;
+		if (!s || s.stopped) return;
+		s.limiter.resetForUser();
+		s.pausedPeers.clear();
 	});
 
 	pi.on("model_select", (event) => {
