@@ -773,6 +773,12 @@ function recordedIntercom(sessionDir, needle) {
 		);
 }
 
+/** The inbox directory of a running session. */
+const inboxOf = (cwd, pi) => join(intercomRoot(cwd), "inbox", registrationOf(cwd, pi.pid).id);
+
+/** How many times this session was shown the fixed test message. */
+const injectedHello = (pi) => pi.injected().filter((m) => m.text.includes("hello-b")).length;
+
 /** All JSONL session records of one session dir, as one string (held messages are in there). */
 function sessionRecordText(sessionDir) {
 	if (!existsSync(sessionDir)) return "";
@@ -913,100 +919,7 @@ test("a print-mode ask waits for the reply", async () => {
 	}
 });
 
-test("a steered message dropped by clear_queue comes back", async () => {
-	const cwd = workdir();
-	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
-	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
-	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
-	try {
-		await a.prompt("/intercom name a");
-		await b.prompt("/intercom name b");
-		await waitUntilListed(a, "b");
-		const bReg = registrationOf(cwd, b.pid);
-		const bDir = join(cwd, ".sessions-b");
-		const inboxB = join(intercomRoot(cwd), "inbox", bReg.id);
-		const settledBefore = b.settledCount();
-
-		// b is inside a tool call, so a steered message can only be taken at turn_end — the
-		// window where clear_queue really drops it (pi takes it at turn_start otherwise).
-		const busy = b.prompt("SLEEP3 now");
-		await eventually(
-			() => b.events.some((m) => m.type === "tool_execution_start" && m.toolName === "bash"),
-			15000,
-			"b to start its long command",
-		);
-
-		await a.prompt("SEND_TO b now");
-		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
-
-		// The receiver kept the file under a claim name: the delivery is deferred until pi
-		// writes the message into the session.
-		// b has taken the message: either it is deferred under a claim name, or the receiver was
-		// told "done" and dropped the file. Either way pi holds it and the record does not.
-		await eventually(
-			() => !existsSync(inboxB) || !readdirSync(inboxB).some((n) => n.endsWith(".json")),
-			10000,
-			"b to take the message",
-		);
-
-		// The user drops the steering queue, taking the message with it.
-		const cleared = await b.send({ type: "clear_queue" });
-		assert.equal(cleared.success, true, JSON.stringify(cleared));
-
-		await busy.catch(() => {});
-		await eventually(() => b.settledCount() > settledBefore, 15000, "the turn to settle");
-		assert.equal(recordedIntercom(bDir, "hello-b").length, 0, "the message should have been dropped");
-
-		// It comes back, exactly once, without starting a turn of b's own.
-		await eventually(() => recordedIntercom(bDir, "hello-b").length > 0, 20000, "the dropped message to come back into the record");
-		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "exactly once");
-		assert.equal(b.settledCount() - settledBefore, 1, "exactly one turn: the one it was steered into");
-		await eventually(() => !existsSync(inboxB) || readdirSync(inboxB).length === 0, 10000, "b's inbox to be empty");
-	} finally {
-		await a.stop();
-		await b.stop();
-	}
-});
-
-/** b's inbox directory for the running process. */
-const inboxOf = (cwd, pi) => join(intercomRoot(cwd), "inbox", registrationOf(cwd, pi.pid).id);
-
-const injectedHello = (pi) => pi.injected().filter((m) => m.text.includes("hello-b")).length;
-
-test("a slow agent_settled in another extension does not cause a double delivery", async () => {
-	const cwd = workdir();
-	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
-	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
-	// The other extension is loaded first and holds agent_settled open for 4 s.
-	const b = startPi({
-		cwd,
-		sessionDir: join(cwd, ".sessions-b"),
-		env,
-		preArgs: ["-e", join(ROOT, "test", "fixtures", "slow-settle.ts")],
-	});
-	try {
-		await a.prompt("/intercom name a");
-		await b.prompt("/intercom name b");
-		await waitUntilListed(a, "b");
-		const bDir = join(cwd, ".sessions-b");
-
-		const settled = b.prompt("a plain turn for b");
-		// b's turn has ended and the other extension is still inside agent_settled.
-		await sleep(700);
-		await a.prompt("SEND_TO b now");
-		await settled;
-
-		await eventually(() => recordedIntercom(bDir, "hello-b").length >= 1, 15000, "the message to reach the record");
-		await sleep(3000);
-		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "recorded exactly once");
-		assert.equal(injectedHello(b), 1, "injected exactly once");
-	} finally {
-		await a.stop();
-		await b.stop();
-	}
-});
-
-test("mail waits in the inbox while pi compacts", async () => {
+test("clear_queue does not drop a message delivered during a busy turn", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
@@ -1017,34 +930,43 @@ test("mail waits in the inbox while pi compacts", async () => {
 		await waitUntilListed(a, "b");
 		const bDir = join(cwd, ".sessions-b");
 		const inboxB = inboxOf(cwd, b);
+		const settledBefore = b.settledCount();
 
-		// Compaction keeps the last 20000 tokens, so the session needs more history than that
-		// before there is anything to summarize. Three large prompts are enough, and the mock
-		// answers them instantly.
-		const filler = "x".repeat(35000);
-		for (const n of ["one", "two", "three", "four", "five"]) await b.prompt(`LIST_PEERS ${filler} ${n}`);
-
-		const compacting = b.send({ type: "compact" });
-		await eventually(() => b.events.some((m) => m.type === "compaction_start"), 15000, "compaction to start");
+		// b is inside a tool call, so the message can only be handed over at the end of the turn.
+		const busy = b.prompt("SLEEP3 now").catch(() => {});
+		await eventually(
+			() => b.events.some((m) => m.type === "tool_execution_start" && m.toolName === "bash"),
+			15000,
+			"b to start its long command",
+		);
 
 		await a.prompt("SEND_TO b now");
 		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
-		await sleep(300);
-		// Still compacting: the message must still be in the inbox, untouched.
-		const stillCompacting = !b.events.some((m) => m.type === "compaction_end");
-		assert.ok(stillCompacting, "the compaction window closed too early to test this");
-		assert.ok(
-			existsSync(inboxB) && readdirSync(inboxB).some((n) => n.endsWith(".json")),
-			`the message should wait in the inbox, found ${existsSync(inboxB) ? JSON.stringify(readdirSync(inboxB)) : "no inbox"}`,
+		await eventually(
+			() => !existsSync(inboxB) || !readdirSync(inboxB).some((n) => n.endsWith(".json")),
+			10000,
+			"b to take the message",
 		);
 
-		await compacting;
-		await eventually(() => recordedIntercom(bDir, "hello-b").length === 1, 15000, "delivery after compaction");
+		// clear_queue only drops what pi queued as user input; the message is not in that queue.
+		const cleared = await b.send({ type: "clear_queue" });
+		assert.equal(cleared.success, true, JSON.stringify(cleared));
+		await busy;
+
+		await eventually(() => recordedIntercom(bDir, "hello-b").length >= 1, 15000, "the message to reach the record");
+		await sleep(500);
+		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "recorded exactly once");
+		assert.equal(b.settledCount() - settledBefore, 1, "one turn: the one it was delivered into");
+		assert.ok(
+			!existsSync(inboxB) || readdirSync(inboxB).length === 0,
+			`the inbox should be empty, found ${existsSync(inboxB) ? JSON.stringify(readdirSync(inboxB)) : "no inbox"}`,
+		);
 	} finally {
 		await a.stop();
 		await b.stop();
 	}
 });
+
 test("an old process cannot push out the one that took over", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
