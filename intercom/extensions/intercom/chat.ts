@@ -24,7 +24,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { Component, EditorTheme, Focusable, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
+import type { Component, EditorTheme, Focusable, KeybindingsManager, OverlayOptions, TUI } from "@earendil-works/pi-tui";
 
 import { DoorbellClient } from "./doorbell.ts";
 import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage } from "./groups.ts";
@@ -49,12 +49,6 @@ const READ_CONCURRENCY = 16;
 const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
-/**
- * Rows pi keeps for itself in fullscreen mode: one for its transcript, which never shrinks to
- * nothing, and the spacer above the editor slot this window replaces. In regular mode the
- * window is the bottom of the output and the terminal scrolls everything above it away.
- */
-const FULLSCREEN_RESERVED = 2;
 const DAY_MS = 86_400_000;
 /**
  * `Feed.floors` keys: one per source, and the log never shares a key with a group — a group
@@ -64,6 +58,16 @@ const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [] };
 const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
+/**
+ * The window is an overlay that paints every row, not a component in pi's editor slot: in
+ * fullscreen mode pi keeps a transcript row above that slot (plus a spacer row), and whatever
+ * pi printed before the window opened — its startup notices, a changelog, the model-scope
+ * hint — stayed visible in it. Painting the whole screen leaves nothing of pi's own layout.
+ */
+const WINDOW_OVERLAY: { overlay: true; overlayOptions: () => OverlayOptions } = {
+	overlay: true,
+	overlayOptions: () => ({ row: 0, col: 0, width: "100%", maxHeight: "100%" }),
+};
 
 function pollMs(env: NodeJS.ProcessEnv): number {
 	const value = Number(env.PI_INTERCOM_POLL_MS);
@@ -432,7 +436,7 @@ class ChatView implements Component, Focusable {
 			this.cacheWidth = width;
 		}
 		const terminalRows = tui.terminal.rows > 0 ? tui.terminal.rows : 24;
-		const rows = terminalRows - (tui.mode === "fullscreen" ? FULLSCREEN_RESERVED : 0);
+		const rows = terminalRows;
 
 		const sessions = recipientsFor({ kind: "all" }, feed.tracker.peers())
 			.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
@@ -705,7 +709,7 @@ export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise
 			timer.unref();
 			void tick();
 			return view;
-		});
+		}, WINDOW_OVERLAY);
 	} catch (error) {
 		fail(errorText(error));
 		return;

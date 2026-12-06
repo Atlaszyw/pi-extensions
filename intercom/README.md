@@ -144,7 +144,7 @@ pi --no-extensions -e ~/Projects/pi-extensions/intercom/extensions/intercom/inde
 zellij run -n chat -- pi --no-session --intercom-chat
 ```
 
-终端不是交互模式时（`pi -p`、`--mode rpc`）不打开窗口，只打印 `intercom chat needs an interactive terminal` 后退出，不写任何文件。在全屏模式下窗口按 pi 的全屏布局铺满终端，其中两行留给 pi 自己的布局（它的 transcript 和编辑器上方那一行空白），别的插件在编辑器上下加了 widget 时窗口会被挤少几行；常规模式下窗口占满终端，pi 的内容滚进回滚区。根目录不安全（属于别人、别人可写）时，窗口显示原因后退出。
+终端不是交互模式时（`pi -p`、`--mode rpc`）不打开窗口，只打印 `intercom chat needs an interactive terminal` 后退出，不写任何文件。窗口是盖在整屏上的一层：全屏和常规模式下都自己画满每一行，顶栏在第一行、按键提示在最后一行，pi 自己的界面（启动提示、changelog 之类）不会从上面露出来；别的插件在编辑器上下加的 widget 也不会挤小它。根目录不安全（属于别人、别人可写）时，窗口显示原因后退出。
 
 ### 时间线里有什么
 
