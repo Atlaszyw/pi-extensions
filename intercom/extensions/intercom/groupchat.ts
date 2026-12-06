@@ -244,6 +244,35 @@ export class GroupChat {
 	}
 
 	/**
+	 * Every unread post as one digest's text, for a message from the user to carry along: a
+	 * session told "do what carol said" has then seen what carol said. The posts are marked and
+	 * recorded as seen. Nothing is sent, so this is no group wake and the scheduler does not
+	 * count it. Undefined when nothing is unread.
+	 */
+	takeUnread(): string | undefined {
+		if (this.host.stopped()) return undefined;
+		const unread = this.book.unread();
+		if (unread.length === 0) return undefined;
+		const { text, seen } = digestText(unread);
+		for (const [group, keys] of Object.entries(seen)) {
+			this.book.markSeen(group, keys);
+			this.record({ v: 1, sid: this.host.selfId, op: "seen", group, keys });
+		}
+		this.host.refreshStatus();
+		return text;
+	}
+
+	/**
+	 * A post of a joined group that reached this session some other way (the user's group
+	 * message, also delivered to the inbox): seen, and recorded so, before any poll reads it.
+	 */
+	markSeen(group: string, key: string): void {
+		if (this.host.stopped() || !this.book.isJoined(group)) return;
+		this.book.markSeen(group, [key]);
+		this.record({ v: 1, sid: this.host.selfId, op: "seen", group, keys: [key] });
+	}
+
+	/**
 	 * A run settled. One the user stopped with Esc is not followed by a digest, the same rule
 	 * point-to-point delivery keeps; a run that ends normally lifts that again. Otherwise this
 	 * is the moment posts that piled up during the turn go out.

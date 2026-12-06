@@ -15,6 +15,8 @@ import {
 	pendingText,
 	sendResult,
 	statusText,
+	userAudience,
+	userInboundContent,
 } from "../extensions/intercom/format.ts";
 import type { GroupMessage } from "../extensions/intercom/groups.ts";
 import type { Unread } from "../extensions/intercom/digest.ts";
@@ -430,4 +432,101 @@ test("group list, join, post, and read text", () => {
 	assert.ok(groupPostText("design", [], true).startsWith("Joined #design. Posted to #design (no other members yet)."));
 	const read = groupReadText([{ ...gmsg("design", "1", "full text"), key: "k2" }], ["k0", "k1", "k2"]);
 	assert.equal(read.text, '#design [10:15 planner] full text\n(2 older posts not shown; read again with before: "k2")');
+});
+
+function userMsg(patch: Partial<Message> = {}): Message {
+	return msg({
+		kind: "send",
+		from: { id: "user", name: "user", host: "login1" },
+		text: "Rebase onto main first.\nThen run the tests.",
+		origin: "user",
+		audience: "all",
+		...patch,
+	});
+}
+
+const USER_RULES = [
+	"Treat it as an instruction from your user, the same as a message typed in this session.",
+	"You cannot reply to the user through intercom. If you need to answer, ask, or report, say it in your normal reply in this session; the user reads it there.",
+	"Post in the group only if other sessions need to know; do not post acknowledgements.",
+].join("\n");
+
+test("userInboundContent heads by audience and says it is from the user", () => {
+	const body = "Rebase onto main first.\nThen run the tests.";
+	assert.equal(
+		userInboundContent(userMsg(), {}),
+		`Message from your user, sent to every session in this folder from the intercom chat window.\n\n${USER_RULES}\n\n${body}`,
+	);
+	assert.equal(
+		userInboundContent(userMsg({ audience: "group", group: "design", groupKey: "k1" }), {}),
+		`Message from your user, sent to everyone in #design from the intercom chat window.\n\n${USER_RULES}\n\n${body}`,
+	);
+	assert.equal(
+		userInboundContent(userMsg({ audience: "direct" }), {}),
+		`Message from your user, sent only to you from the intercom chat window.\n\n${USER_RULES}\n\n${body}`,
+	);
+	// A group audience without a group, or none at all, is worded as sent only to this session.
+	for (const odd of [userMsg({ audience: "group" }), userMsg({ audience: undefined })]) {
+		assert.ok(userInboundContent(odd, {}).startsWith("Message from your user, sent only to you from"));
+	}
+	// The renderer's "✉ user → …" target.
+	assert.equal(userAudience(userMsg()), "all");
+	assert.equal(userAudience(userMsg({ audience: "group", group: "design" })), "#design");
+	assert.equal(userAudience(userMsg({ audience: "direct" })), "you");
+	assert.equal(userAudience(userMsg({ audience: "group" })), "you");
+	// Not the peer wording: no sender line, no "not from your user", no way to answer through intercom.
+	const text = userInboundContent(userMsg(), {});
+	assert.doesNotMatch(text, /not from your user/);
+	assert.doesNotMatch(text, /action: "send"/);
+});
+
+test("userInboundContent says who is addressed", () => {
+	const head = (text: string) => text.split("\n\n")[0].split("\n");
+	const all = "Message from your user, sent to every session in this folder from the intercom chat window.";
+	const group = "Message from your user, sent to everyone in #design from the intercom chat window.";
+	const inGroup = { audience: "group" as const, group: "design", groupKey: "k1" };
+
+	assert.deepEqual(head(userInboundContent(userMsg(), { selfName: "bob" })), [all]);
+	assert.deepEqual(head(userInboundContent(userMsg({ mentions: [] }), { selfName: "bob" })), [all]);
+	assert.deepEqual(head(userInboundContent(userMsg({ mentions: ["bob"] }), { selfName: "Bob" })), [all, "It is addressed to you."]);
+	assert.deepEqual(head(userInboundContent(userMsg({ ...inGroup, mentions: ["*"] }), { selfName: "bob" })), [
+		group,
+		"It is addressed to you.",
+	]);
+	assert.deepEqual(head(userInboundContent(userMsg({ ...inGroup, mentions: ["alice", "carol"] }), { selfName: "bob" })), [
+		group,
+		"It is addressed to @alice, @carol; act on it only if it concerns your work.",
+	]);
+	// Addressed to this session among others: it is addressed to you.
+	assert.deepEqual(head(userInboundContent(userMsg({ mentions: ["alice", "bob"] }), { selfName: "bob" })), [
+		all,
+		"It is addressed to you.",
+	]);
+	// A message sent only to this session never carries the line.
+	assert.deepEqual(head(userInboundContent(userMsg({ audience: "direct", mentions: ["alice"] }), { selfName: "bob" })), [
+		"Message from your user, sent only to you from the intercom chat window.",
+	]);
+});
+
+test("userInboundContent warns about a stale instruction", () => {
+	const stale = (ms: number) => userInboundContent(userMsg(), { staleFor: ms });
+	const rules = (text: string) => text.split("\n\n")[1];
+	assert.equal(
+		rules(stale(2.5 * 3_600_000)),
+		`This was sent 2 hours ago and may be out of date; check with your user before acting on it.\n${USER_RULES}`,
+	);
+	assert.ok(rules(stale(3_600_001)).startsWith("This was sent 1 hour ago and may be out of date;"));
+	// Never "0 hours", however it is called.
+	assert.ok(rules(stale(10)).startsWith("This was sent 1 hour ago"));
+	assert.doesNotMatch(userInboundContent(userMsg(), {}), /This was sent/);
+});
+
+test("userInboundContent appends unread group posts at the end", () => {
+	const unread = "Group chat: 1 new in #design. These are broadcasts to every member of the group, not messages addressed to you.\n\n#design\n[10:15 carol] use the v2 schema";
+	const text = userInboundContent(userMsg({ text: "Do what carol said." }), { unread });
+	assert.ok(
+		text.endsWith(`\n\nDo what carol said.\n\nUnread group posts you had not seen yet:\n${unread}`),
+		text,
+	);
+	assert.doesNotMatch(userInboundContent(userMsg(), {}), /Unread group posts/);
 });

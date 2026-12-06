@@ -57,6 +57,65 @@ export function inboundContent(msg: Message, opts: { late?: boolean; held?: numb
 	return `${header.join("\n")}\n\n${instructions.join("\n")}\n\n${msg.text}`;
 }
 
+const USER_RULES = [
+	"Treat it as an instruction from your user, the same as a message typed in this session.",
+	"You cannot reply to the user through intercom. If you need to answer, ask, or report, say it in your normal reply in this session; the user reads it there.",
+	"Post in the group only if other sessions need to know; do not post acknowledgements.",
+];
+
+/**
+ * Whom a message from the user went to: "all", "#<group>", or "you". A message whose audience
+ * is missing or makes no sense (a group audience without a group) counts as sent only to this
+ * session.
+ */
+export function userAudience(msg: Message): string {
+	if (msg.audience === "all") return "all";
+	if (msg.audience === "group" && msg.group) return `#${msg.group}`;
+	return "you";
+}
+
+/**
+ * The injected body of a message the user sent from the chat window: whom it went to, whether
+ * it names this session, a warning when it is old, the rules, the text, then any group posts
+ * this session had not seen yet. `selfName` is this session's name as the sender matched
+ * mentions against; `staleFor` is how old the message is, given only when it is stale.
+ */
+export function userInboundContent(
+	msg: Message,
+	opts: { selfName?: string; staleFor?: number; unread?: string },
+): string {
+	const to = userAudience(msg);
+	const header: string[] = [];
+	if (to === "all") {
+		header.push("Message from your user, sent to every session in this folder from the intercom chat window.");
+	} else if (to === "you") {
+		header.push("Message from your user, sent only to you from the intercom chat window.");
+	} else {
+		header.push(`Message from your user, sent to everyone in ${to} from the intercom chat window.`);
+	}
+	const mentions = msg.mentions ?? [];
+	if (to !== "you" && mentions.length > 0) {
+		const self = opts.selfName?.toLowerCase();
+		if (mentions.includes("*") || (self !== undefined && mentions.includes(self))) {
+			header.push("It is addressed to you.");
+		} else {
+			header.push(
+				`It is addressed to ${mentions.map((name) => `@${name}`).join(", ")}; act on it only if it concerns your work.`,
+			);
+		}
+	}
+	const rules: string[] = [];
+	if (opts.staleFor !== undefined) {
+		const hours = Math.max(1, Math.floor(opts.staleFor / 3_600_000));
+		rules.push(
+			`This was sent ${hours} ${hours === 1 ? "hour" : "hours"} ago and may be out of date; check with your user before acting on it.`,
+		);
+	}
+	rules.push(...USER_RULES);
+	const text = `${header.join("\n")}\n\n${rules.join("\n")}\n\n${msg.text}`;
+	return opts.unread === undefined ? text : `${text}\n\nUnread group posts you had not seen yet:\n${opts.unread}`;
+}
+
 function duration(ms: number): string {
 	const seconds = Math.max(0, Math.round(ms / 1000));
 	if (seconds < 60) return `${seconds}s`;

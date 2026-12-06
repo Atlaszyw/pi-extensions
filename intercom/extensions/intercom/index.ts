@@ -8,12 +8,21 @@ import { Type } from "typebox";
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
 import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
-import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
+import {
+	inboundContent,
+	listText,
+	pendingText,
+	sendResult,
+	statusText,
+	userAudience,
+	userInboundContent,
+} from "./format.ts";
 import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from "./groupchat.ts";
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
+import { isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
 import { WAKE } from "./wake.ts";
 import {
@@ -380,11 +389,27 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// Released after a dropped steer: deliver it without starting a turn, because the user may
 	// have just pressed Esc and must not be woken by it.
 	const quiet = s.quiet.has(msg.id);
-	let wake = !busy && !quiet;
+	// A message the user sent from the chat window is the user giving direction, as if typed
+	// here: wake counts and pauses start over, it is never held, its group post is not shown
+	// again in a digest, and it brings unread group posts along. One sent over an hour ago
+	// (a session resumed late) goes into the conversation without starting a turn.
+	const user = msg.origin === "user";
+	let staleFor: number | undefined;
+	let unread: string | undefined;
+	if (user) {
+		s.limiter.resetForUser();
+		s.pausedPeers.clear();
+		s.groups?.userTyped();
+		if (msg.group !== undefined && msg.groupKey !== undefined) s.groups?.markSeen(msg.group, msg.groupKey);
+		const now = Date.now();
+		if (isStale(msg.sentAt, now)) staleFor = now - Date.parse(msg.sentAt);
+		unread = s.groups?.takeUnread();
+	}
+	let wake = !busy && !quiet && staleFor === undefined;
 	let held: number | undefined;
 	// A peer that keeps waking this session stops starting turns and waits for the next one.
 	// An ask is exempt: its reply goes straight to the blocked tool call and wakes nobody.
-	if (wake && msg.kind !== "ask") {
+	if (wake && msg.kind !== "ask" && !user) {
 		const check = s.limiter.check(msg.from.id);
 		if (!check.wake) {
 			wake = false;
@@ -421,7 +446,9 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	s.pi.sendMessage(
 		{
 			customType: MESSAGE_TYPE,
-			content: inboundContent(msg, { late, ...(held === undefined ? {} : { held }) }),
+			content: user
+				? userInboundContent(msg, { selfName: currentName(s.pi) ?? s.selfId.slice(0, 8), staleFor, unread })
+				: inboundContent(msg, { late, ...(held === undefined ? {} : { held }) }),
 			display: true,
 			details: msg,
 		},
@@ -1190,7 +1217,11 @@ function install(pi: ExtensionAPI, session: Session): void {
 			details?.kind === "ask"
 				? theme.fg("warning", "ask")
 				: theme.fg("dim", details?.kind === "reply" ? "reply" : "message");
-		const head = `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", who)} ${kind}`;
+		// A message from the user says whom it went to, worded as userInboundContent words it.
+		const head =
+			details?.origin === "user"
+				? `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", "user")} ${theme.fg("dim", "→")} ${theme.fg("toolTitle", userAudience(details))}`
+				: `${theme.fg("accent", "✉")} ${theme.fg("toolTitle", who)} ${kind}`;
 		if (options.expanded) return new Text(`${head}\n${theme.fg("dim", body)}`, options.outputPad, 0);
 		// Collapsed: one line, so the transcript stays scannable; Ctrl+O shows the whole message.
 		const first = (details?.text ?? "").split("\n")[0]?.trim() ?? "";

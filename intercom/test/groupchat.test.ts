@@ -52,24 +52,31 @@ test("restore ignores group names that are not valid", () => {
 	}
 });
 
-/** A GroupChat on a temp folder with a recording host; `idle` is false so nothing is delivered. */
-function fixture() {
+/**
+ * A GroupChat on a temp folder with a recording host. `idle` is false unless the test says
+ * otherwise, so nothing is delivered; `now` replaces the chat's clock.
+ */
+function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
 	const root = mkdtempSync(join(tmpdir(), "intercom-groupchat-"));
 	const selfId = "self-1";
 	const records: { customType: string; data: any }[] = [];
+	const sent: { content: string; options: unknown }[] = [];
 	const notices: { text: string; level?: string }[] = [];
 	const errors: unknown[] = [];
 	let refreshes = 0;
+	let wakes = 0;
 	const host = {
 		pi: {
 			appendEntry: (customType: string, data: unknown) => records.push({ customType, data }),
-			sendMessage: () => {},
+			sendMessage: (message: { content: string }, options: unknown) => sent.push({ content: message.content, options }),
 		},
 		root,
 		selfId,
 		print: false,
-		idle: () => false,
-		noteWake: () => {},
+		idle: opts.idle ?? (() => false),
+		noteWake: () => {
+			wakes++;
+		},
 		stopped: () => false,
 		from: () => ({ id: selfId, name: "me", host: "node1" }),
 		peers: () => [],
@@ -80,10 +87,8 @@ function fixture() {
 		notify: (text: string, level?: string) => notices.push({ text, level }),
 		reportError: (error: unknown) => errors.push(error),
 	} as unknown as GroupHost;
-	const chat = new GroupChat(host, {
-		pollMs: 1000,
-		timing: { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3 },
-	});
+	const timing = { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3 };
+	const chat = new GroupChat(host, { pollMs: 1000, timing, ...(opts.now ? { now: opts.now } : {}) });
 	let n = 0;
 	/** A post from another session, each one a second after the last so keys sort in write order. */
 	const post = async (group: string, text: string): Promise<string> => {
@@ -102,13 +107,17 @@ function fixture() {
 	const seenRecords = () => records.filter((r) => r.data.op === "seen").map((r) => ({ group: r.data.group, keys: r.data.keys }));
 	return {
 		root,
+		host,
+		timing,
 		chat,
 		post,
 		records,
 		seenRecords,
+		sent,
 		notices,
 		errors,
 		refreshes: () => refreshes,
+		wakes: () => wakes,
 		done: () => rmSync(root, { recursive: true, force: true }),
 	};
 }
@@ -294,6 +303,70 @@ test("the status suffix says held while an Esc hold keeps digests back", async (
 		f.chat.settled(true);
 		f.chat.settled(false);
 		assert.equal(f.chat.statusSuffix(), " · #design 1");
+	} finally {
+		f.done();
+	}
+});
+
+test("markSeen records a seen entry only for a joined group", async () => {
+	const f = fixture();
+	try {
+		await f.chat.join("design");
+		const key = await f.post("design", "the user's words, also delivered to the inbox");
+		f.chat.markSeen("design", key);
+		f.chat.markSeen("ops", "20261206T100000000Z-x");
+		assert.deepEqual(f.seenRecords(), [{ group: "design", keys: [key] }]);
+		await f.chat.poll();
+		assert.equal(f.chat.statusSuffix(), "", "never counted as unread");
+
+		// The record alone keeps it seen in a session restored from the record.
+		const again = new GroupChat(f.host, { pollMs: 1000, timing: f.timing });
+		again.restore(f.records.map((r) => ({ type: "custom", customType: r.customType, data: r.data })));
+		await again.poll();
+		assert.equal(again.statusSuffix(), "");
+	} finally {
+		f.done();
+	}
+});
+
+test("takeUnread returns the digest text, marks everything seen, and is not a wake", async () => {
+	let now = Date.UTC(2026, 11, 6, 12, 0, 0);
+	let idle = false;
+	const f = fixture({ idle: () => idle, now: () => now });
+	try {
+		assert.equal(f.chat.takeUnread(), undefined, "nothing joined");
+		await f.chat.join("design");
+		await f.chat.join("alpha");
+		assert.equal(f.chat.takeUnread(), undefined, "nothing unread");
+		const d1 = await f.post("design", "first");
+		const d2 = await f.post("design", "second");
+		const a1 = await f.post("alpha", "third");
+		await f.chat.poll();
+		assert.equal(f.chat.statusSuffix(), " · #design 2 · #alpha 1");
+
+		const text = f.chat.takeUnread();
+		assert.ok(text?.startsWith("Group chat: 1 new in #alpha, 2 new in #design."), text);
+		assert.ok(text?.includes("\n#design\n[10:00 peer] first\n[10:00 peer] second"), text);
+		assert.ok(text?.includes("\n#alpha\n[10:00 peer] third"), text);
+		assert.deepEqual(f.seenRecords(), [
+			{ group: "design", keys: [d1, d2] },
+			{ group: "alpha", keys: [a1] },
+		]);
+		assert.equal(f.chat.statusSuffix(), "");
+		assert.equal(f.chat.takeUnread(), undefined);
+		assert.equal(f.seenRecords().length, 2);
+
+		// Not a wake: nothing sent, no wake noted, and the next digest does not wait out a wake gap.
+		assert.equal(f.sent.length, 0);
+		assert.equal(f.wakes(), 0);
+		await f.post("design", "fourth");
+		await f.chat.poll();
+		idle = true;
+		now += f.timing.quietMs;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 1);
+		assert.ok(f.sent[0].content.includes("[10:00 peer] fourth"));
+		assert.ok(f.timing.quietMs < f.timing.wakeGapMs);
 	} finally {
 		f.done();
 	}
