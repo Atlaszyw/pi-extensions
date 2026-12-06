@@ -1,0 +1,700 @@
+/**
+ * The chat window (`pi --intercom-chat`): one full-screen timeline of every group post and
+ * direct message in this folder, a "send to" picker and an input box that sends as the user.
+ *
+ * The window is not a session: it never registers, never receives, joins no group. It only
+ * reads the group directories, `log/` and the registrations, and only writes other sessions'
+ * inboxes, group posts and log copies (through usermsg.ts).
+ *
+ * Only this file and index.ts import pi. The data model is timeline.ts and the sending is
+ * usermsg.ts, both plain node; what is here is file polling and drawing.
+ */
+
+import { hostname } from "node:os";
+import { basename } from "node:path";
+
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import {
+	Editor,
+	Key,
+	matchesKey,
+	replaceControlCharacters,
+	stripTerminalSequences,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@earendil-works/pi-tui";
+import type { Component, EditorTheme, Focusable, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
+
+import { DoorbellClient } from "./doorbell.ts";
+import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage } from "./groups.ts";
+import { listLogDays, listLogKeys, logDay, readLogMessage } from "./log.ts";
+import { PeerTracker, scanPeers, timing, displayName } from "./peers.ts";
+import { LIMITS, loadSecret, openRoot } from "./store.ts";
+import type { Message } from "./store.ts";
+import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
+import type { Entry } from "./timeline.ts";
+import { outcomeText, recipientsFor, sendAsUser } from "./usermsg.ts";
+import type { SendOutcome, Target } from "./usermsg.ts";
+
+/** Newest posts read from a group the first time it is seen. */
+const GROUP_FIRST = 300;
+/** Most entries one PgUp at the top reads. */
+const PAGE = 300;
+/** Entries kept in memory; older ones fall off. */
+const TIMELINE_MAX = 3000;
+/** Files read at once. */
+const READ_CONCURRENCY = 16;
+/** Delivery lines kept for the window. */
+const NOTE_MAX = 100;
+/** "HH:MM " in front of every entry; wrapped lines are indented by it. */
+const GUTTER = 6;
+/**
+ * Rows pi keeps for itself in fullscreen mode: one for its transcript, which never shrinks to
+ * nothing, and the spacer above the editor slot this window replaces. In regular mode the
+ * window is the bottom of the output and the terminal scrolls everything above it away.
+ */
+const FULLSCREEN_RESERVED = 2;
+const DAY_MS = 86_400_000;
+const LOG = "log";
+const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [] };
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
+
+function pollMs(env: NodeJS.ProcessEnv): number {
+	const value = Number(env.PI_INTERCOM_POLL_MS);
+	return Number.isFinite(value) && value > 0 ? value : 2000;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+// ------------------------------------------------------------------ pure layout helpers
+
+/** Text written by other processes: no escape sequences or control characters reach the terminal. */
+function clean(text: string): string {
+	return text
+		.replace(/\r\n?/g, "\n")
+		.split("\n")
+		.map((line) => replaceControlCharacters(stripTerminalSequences(line)))
+		.join("\n");
+}
+
+function cleanLabel(text: string): string {
+	return replaceControlCharacters(stripTerminalSequences(text));
+}
+
+/** Local wall-clock time of an ISO timestamp, "HH:MM". */
+function clock(sentAt: string): string {
+	const t = new Date(sentAt);
+	if (Number.isNaN(t.getTime())) return "--:--";
+	return `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`;
+}
+
+/** `HH:MM from → to [ask|reply] text`, wrapped under a time gutter. */
+function entryLines(e: Entry, width: number, theme: Theme): string[] {
+	const route = `${cleanLabel(e.from)} → ${cleanLabel(e.to)}`;
+	const head = e.fromUser ? theme.bold(theme.fg("accent", route)) : theme.bold(route);
+	const kind = e.kind ? ` ${theme.fg(e.kind === "ask" ? "warning" : "success", e.kind)}` : "";
+	const text = clean(e.text);
+	const body = e.fromUser ? theme.fg("accent", text) : text;
+	const wrapped = wrapTextWithAnsi(`${head}${kind}  ${body}`, Math.max(1, width - GUTTER));
+	const pad = " ".repeat(GUTTER);
+	return wrapped.map((line, i) => (i === 0 ? `${theme.fg("dim", clock(e.sentAt))} ${line}` : `${pad}${line}`));
+}
+
+/** A line only this window shows (delivery outcome), indented under the entries. */
+function noteLines(text: string, width: number, theme: Theme): string[] {
+	const pad = " ".repeat(GUTTER);
+	return wrapTextWithAnsi(theme.fg("dim", text), Math.max(1, width - GUTTER)).map((line) => `${pad}${line}`);
+}
+
+/** Folder on the left, sessions on the right; the sessions that do not fit become "…". */
+function headerLine(left: string, sessions: string[], width: number): string {
+	const room = width - visibleWidth(left) - 2;
+	let right = "";
+	for (const [i, s] of sessions.entries()) {
+		const next = right === "" ? s : `${right}  ${s}`;
+		// Keep room for "  …" while more sessions follow.
+		const more = i < sessions.length - 1 ? 3 : 0;
+		if (visibleWidth(next) + more > room) {
+			right = right === "" ? "…" : `${right}  …`;
+			break;
+		}
+		right = next;
+	}
+	const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right));
+	return truncateToWidth(`${left}${" ".repeat(gap)}${right}`, width, "…");
+}
+
+function sameTarget(a: Target, b: Target): boolean {
+	if (a.kind !== b.kind) return false;
+	if (a.kind === "group" && b.kind === "group") return a.group === b.group;
+	if (a.kind === "direct" && b.kind === "direct") return a.id === b.id;
+	return true;
+}
+
+/** Start of the whitespace-delimited word that ends at the cursor. */
+function wordStart(text: string, cursor: number): number {
+	let start = cursor;
+	while (start > 0 && !/\s/.test(text[start - 1])) start--;
+	return start;
+}
+
+/** Editor position (line, column) as an offset into `lines.join("\n")`. */
+function offsetOf(lines: string[], cursor: { line: number; col: number }): number {
+	let offset = 0;
+	for (let i = 0; i < cursor.line && i < lines.length; i++) offset += lines[i].length + 1;
+	return offset + cursor.col;
+}
+
+// ------------------------------------------------------------------ files → timeline
+
+interface ReadTask {
+	id: string;
+	read: () => Promise<Entry | undefined>;
+}
+
+/**
+ * Everything the window knows from disk: sessions, groups and the timeline. Each source (the
+ * log, or one group) has a floor: keys from it up are read as they appear, older ones only
+ * when the user pages back. A file is read once; a failed read is retried on the next round.
+ */
+class Feed {
+	readonly timeline = new Timeline({ max: TIMELINE_MAX });
+	readonly tracker: PeerTracker;
+	private readonly root: string;
+	private readonly names = new Map<string, string>();
+	/** Timeline keys read, being read, or unreadable for good. */
+	private readonly seen = new Set<string>();
+	private readonly floors = new Map<string, string>();
+	private readonly groupKeys = new Map<string, string[]>();
+	private groupDirs: string[] = [];
+	private chain: Promise<void> = Promise.resolve();
+	loaded = false;
+
+	constructor(root: string, tracker: PeerTracker) {
+		this.root = root;
+		this.tracker = tracker;
+	}
+
+	/** Refresh and paging touch the same floors: one at a time. */
+	serial<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.chain.then(fn);
+		this.chain = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		return run;
+	}
+
+	/** Groups that have posts or members. */
+	groups(): string[] {
+		const all = new Set(this.groupDirs);
+		for (const p of this.tracker.peers()) for (const g of p.reg.groups ?? []) all.add(g);
+		return [...all].sort();
+	}
+
+	async refresh(nowMs: number = Date.now()): Promise<void> {
+		try {
+			await scanPeers(this.root, this.tracker);
+		} catch {
+			// The registrations are read again next round.
+		}
+		for (const p of this.tracker.peers()) this.names.set(p.reg.id, displayName(p.reg));
+
+		const tasks: ReadTask[] = [];
+		const dirs = await listGroups(this.root).catch(() => undefined);
+		if (dirs) this.groupDirs = dirs;
+		for (const group of dirs ?? []) {
+			const keys = await listGroupKeys(this.root, group).catch(() => undefined);
+			if (!keys) continue;
+			this.groupKeys.set(group, keys);
+			let floor = this.floors.get(group);
+			if (floor === undefined) {
+				floor = keys.length > GROUP_FIRST ? keys[keys.length - GROUP_FIRST] : "";
+				this.floors.set(group, floor);
+			}
+			for (const key of keys) if (key >= floor) this.queue(tasks, `g:${group}:${key}`, () => this.readPost(group, key));
+		}
+
+		const yesterday = logDay(new Date(nowMs - DAY_MS).toISOString());
+		const listed: { day: string; key: string }[] = [];
+		for (const day of [yesterday, logDay(new Date(nowMs).toISOString())]) {
+			const keys = await listLogKeys(this.root, day).catch(() => undefined);
+			for (const key of keys ?? []) listed.push({ day, key });
+		}
+		let logFloor = this.floors.get(LOG);
+		if (logFloor === undefined) {
+			// Today and yesterday, unless that is more than the timeline keeps.
+			logFloor = listed.length > TIMELINE_MAX ? listed[listed.length - TIMELINE_MAX].key : yesterday.replace(/-/g, "");
+			this.floors.set(LOG, logFloor);
+		}
+		for (const { day, key } of listed) if (key >= logFloor) this.queue(tasks, `l:${key}`, () => this.readCopy(day, key));
+
+		this.timeline.add(await this.readAll(tasks));
+		this.loaded = true;
+	}
+
+	/** Reads up to one page of entries older than everything loaded; "full" when memory is. */
+	async loadOlder(): Promise<number | "full"> {
+		const room = TIMELINE_MAX - this.timeline.entries().length;
+		if (room <= 0) return "full";
+		const want = Math.min(PAGE, room);
+		const found: (ReadTask & { source: string; key: string })[] = [];
+
+		const logFloor = this.floors.get(LOG);
+		if (logFloor !== undefined) {
+			const days = (await listLogDays(this.root).catch(() => [] as string[])).filter((d) => d.replace(/-/g, "") <= logFloor.slice(0, 8));
+			let count = 0;
+			for (const day of days.reverse()) {
+				const keys = await listLogKeys(this.root, day).catch(() => undefined);
+				// A day that cannot be listed now stops the walk, so the floor never passes it.
+				if (!keys) break;
+				// Unseen keys above the floor are copies an earlier page failed to read: retry them.
+				const older = keys.filter((k) => k < logFloor || !this.seen.has(`l:${k}`));
+				for (const key of older) found.push({ source: LOG, key, id: `l:${key}`, read: () => this.readCopy(day, key) });
+				count += older.length;
+				if (count >= want) break;
+			}
+		}
+		for (const [group, keys] of this.groupKeys) {
+			const floor = this.floors.get(group);
+			if (floor === undefined) continue;
+			for (const key of keys.filter((k) => k < floor).slice(-want)) {
+				found.push({ source: group, key, id: `g:${group}:${key}`, read: () => this.readPost(group, key) });
+			}
+		}
+
+		// Keys of every source start with the send time, so the newest `want` across sources is
+		// a run at the top of each source: each floor moves down to the oldest key taken from it.
+		found.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
+		const taken = found.slice(0, want);
+		for (const t of taken) {
+			const floor = this.floors.get(t.source);
+			if (floor === undefined || t.key < floor) this.floors.set(t.source, t.key);
+		}
+		const tasks: ReadTask[] = [];
+		for (const t of taken) this.queue(tasks, t.id, t.read);
+		return this.timeline.add(await this.readAll(tasks));
+	}
+
+	private queue(tasks: ReadTask[], id: string, read: () => Promise<Entry | undefined>): void {
+		if (this.seen.has(id)) return;
+		this.seen.add(id);
+		tasks.push({ id, read });
+	}
+
+	private async readPost(group: string, key: string): Promise<Entry | undefined> {
+		const msg = await readGroupMessage(this.root, group, key);
+		// Gone (cleaned up) or unreadable for good: stays seen, never read again.
+		if (msg === "missing" || msg === "bad") return undefined;
+		return entryFromPost(group, key, msg, this.names);
+	}
+
+	private async readCopy(day: string, key: string): Promise<Entry | undefined> {
+		const msg = await readLogMessage(this.root, day, key);
+		if (msg === "missing" || msg === "bad") return undefined;
+		return entryFromLog(key, msg, this.names);
+	}
+
+	private async readAll(tasks: ReadTask[]): Promise<Entry[]> {
+		const out: Entry[] = [];
+		let next = 0;
+		const worker = async () => {
+			while (next < tasks.length) {
+				const task = tasks[next++];
+				try {
+					const entry = await task.read();
+					if (entry) out.push(entry);
+				} catch {
+					// A transient error (NFS): read it again next round.
+					this.seen.delete(task.id);
+				}
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, tasks.length) }, worker));
+		// In time order, each Timeline.add insert lands at the end instead of scanning back.
+		return out.sort((a, b) => (a.sentAt !== b.sentAt ? (a.sentAt < b.sentAt ? -1 : 1) : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+	}
+}
+
+// ------------------------------------------------------------------ the window
+
+interface Note {
+	/** The sent message's `sentAt`: the note sits under it once it is on the timeline. */
+	sentAt: string;
+	text: string;
+}
+
+interface ViewDeps {
+	tui: TUI;
+	theme: Theme;
+	keybindings: KeybindingsManager;
+	feed: Feed;
+	folder: string;
+	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
+	/** Reads the folder again now instead of at the next poll. */
+	refreshSoon: () => void;
+	exit: () => void;
+	dispose: () => void;
+}
+
+class ChatView implements Component, Focusable {
+	/** Fullscreen PgUp/PgDn come here instead of scrolling pi's own transcript. */
+	readonly capturesViewportInput = true;
+	private readonly deps: ViewDeps;
+	private readonly editor: Editor;
+	private isFocused = false;
+	private selected: { label: string; target: Target } = { label: "全体", target: { kind: "all" } };
+	/** One line above the input: why a send did not go, or what paging did. */
+	private notice: string | undefined;
+	private readonly notes: Note[] = [];
+	private loadingOlder = false;
+	/** From the last render: entries on screen, and whether the first one is fully shown. */
+	private shownEntries = 0;
+	private topShown = true;
+	private readonly lineCache = new Map<string, string[]>();
+	private cacheWidth = 0;
+
+	constructor(deps: ViewDeps) {
+		this.deps = deps;
+		const { theme } = deps;
+		const editorTheme: EditorTheme = {
+			borderColor: (s) => theme.fg("border", s),
+			selectList: {
+				selectedPrefix: (t) => theme.fg("accent", t),
+				selectedText: (t) => theme.fg("accent", t),
+				description: (t) => theme.fg("muted", t),
+				scrollInfo: (t) => theme.fg("dim", t),
+				noMatch: (t) => theme.fg("warning", t),
+			},
+		};
+		this.editor = new Editor(deps.tui, editorTheme);
+		this.editor.onSubmit = (text) => this.submit(text);
+	}
+
+	get focused(): boolean {
+		return this.isFocused;
+	}
+
+	set focused(value: boolean) {
+		this.isFocused = value;
+		this.editor.focused = value;
+	}
+
+	invalidate(): void {
+		this.lineCache.clear();
+		this.editor.invalidate();
+	}
+
+	dispose(): void {
+		this.deps.dispose();
+	}
+
+	handleInput(data: string): void {
+		const kb = this.deps.keybindings;
+		// A notice answers the last key only; what this key does may set a new one.
+		this.notice = undefined;
+		if (kb.matches(data, "app.clear")) {
+			if (this.editor.getText() === "") {
+				this.deps.exit();
+				return;
+			}
+			this.editor.setText("");
+		} else if (kb.matches(data, "tui.editor.pageUp")) {
+			if (this.topShown) {
+				void this.older();
+				return;
+			}
+			this.deps.feed.timeline.scrollUp(this.page());
+		} else if (kb.matches(data, "tui.editor.pageDown")) {
+			this.deps.feed.timeline.scrollDown(this.page());
+		} else if (kb.matches(data, "tui.input.tab")) {
+			if (!this.complete()) this.cycle(1);
+		} else if (matchesKey(data, Key.shift("tab"))) {
+			this.cycle(-1);
+		} else {
+			this.editor.handleInput(data);
+		}
+		this.deps.tui.requestRender();
+	}
+
+	render(width: number): string[] {
+		const { tui, theme, feed } = this.deps;
+		if (width !== this.cacheWidth) {
+			this.lineCache.clear();
+			this.cacheWidth = width;
+		}
+		const terminalRows = tui.terminal.rows > 0 ? tui.terminal.rows : 24;
+		const rows = terminalRows - (tui.mode === "fullscreen" ? FULLSCREEN_RESERVED : 0);
+
+		const sessions = recipientsFor({ kind: "all" }, feed.tracker.peers())
+			.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
+			.map((r) => {
+				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");
+				return `${cleanLabel(r.label)} ${mark}`;
+			});
+		const header = headerLine(theme.bold(`intercom · ${this.deps.folder}`), sessions, width);
+		const notice = this.notice ? [truncateToWidth(theme.fg("warning", this.notice), width, "…")] : [];
+		const picker = this.pickerLine(width);
+		const editor = this.editor.render(width);
+		const help = truncateToWidth(theme.fg("dim", HELP), width, "…");
+		const fixed = 1 + notice.length + 1 + editor.length + 1;
+		const body = this.body(width, Math.max(1, rows - fixed));
+		return [header, ...body, ...notice, picker, ...editor, help];
+	}
+
+	// -------------------------------------------------------------- timeline area
+
+	private linesOf(e: Entry, width: number): string[] {
+		let lines = this.lineCache.get(e.key);
+		if (!lines) {
+			// Entries that fell off the timeline would otherwise stay here.
+			if (this.lineCache.size > TIMELINE_MAX * 2) this.lineCache.clear();
+			lines = entryLines(e, width, this.deps.theme);
+			this.lineCache.set(e.key, lines);
+		}
+		return lines;
+	}
+
+	/** An entry plus the delivery lines of sends made between it and the next entry. */
+	private blockOf(entries: readonly Entry[], i: number, width: number): string[] {
+		const e = entries[i];
+		const next = entries[i + 1];
+		const notes = this.notes.filter((n) => n.sentAt >= e.sentAt && (!next || n.sentAt < next.sentAt));
+		const lines = this.linesOf(e, width);
+		if (notes.length === 0) return lines;
+		return [...lines, ...notes.flatMap((n) => noteLines(n.text, width, this.deps.theme))];
+	}
+
+	private body(width: number, height: number): string[] {
+		const { theme, feed } = this.deps;
+		const timeline = feed.timeline;
+		const entries = timeline.entries();
+		if (entries.length === 0) {
+			this.shownEntries = 0;
+			this.topShown = true;
+			const empty = feed.loaded ? "还没有消息。" : "加载中…";
+			const lines = [theme.fg("dim", empty), ...this.notes.flatMap((n) => noteLines(n.text, width, theme))];
+			return [...Array<string>(Math.max(0, height - lines.length)).fill(""), ...lines].slice(-height);
+		}
+
+		// Scrolled so far up that the oldest entry would leave blank rows on top: come back down.
+		while (timeline.offset() > 0) {
+			let used = 0;
+			const last = entries.length - 1 - timeline.offset();
+			for (let i = 0; i <= last && used < height; i++) used += this.blockOf(entries, i, width).length;
+			if (used >= height - 1) break;
+			timeline.scrollDown(1);
+		}
+
+		const atBottom = timeline.atBottom();
+		const room = atBottom ? height : height - 1;
+		const blocks: string[][] = [];
+		let used = 0;
+		let i = entries.length - 1 - timeline.offset();
+		while (i >= 0 && used < room) {
+			const block = this.blockOf(entries, i, width);
+			blocks.unshift(block);
+			used += block.length;
+			i--;
+		}
+		this.topShown = i < 0 && used <= room;
+		this.shownEntries = blocks.length;
+		let lines = blocks.flat();
+		if (lines.length > room) lines = lines.slice(lines.length - room);
+		lines = [...Array<string>(room - lines.length).fill(""), ...lines];
+		if (!atBottom) {
+			const unseen = timeline.unseenBelow();
+			lines.push(unseen > 0 ? theme.fg("accent", `↓ ${unseen} 条新消息`) : theme.fg("dim", "↓ 下面还有消息，PgDn 回到最新"));
+		}
+		return lines;
+	}
+
+	private page(): number {
+		return Math.max(1, this.shownEntries - 1);
+	}
+
+	private async older(): Promise<void> {
+		if (this.loadingOlder) return;
+		this.loadingOlder = true;
+		this.notice = "正在加载更早的消息…";
+		this.deps.tui.requestRender();
+		try {
+			const added = await this.deps.feed.serial(() => this.deps.feed.loadOlder());
+			if (added === "full") this.notice = `时间线已有 ${TIMELINE_MAX} 条，不再往前加载`;
+			else if (added === 0) this.notice = "没有更早的消息了";
+			else this.notice = `已加载更早的 ${added} 条，PgUp 继续往上翻`;
+		} catch (error) {
+			this.notice = `加载更早的消息失败：${errorText(error)}`;
+		} finally {
+			this.loadingOlder = false;
+			this.deps.tui.requestRender();
+		}
+	}
+
+	// -------------------------------------------------------------- picker and input
+
+	private targets(): { label: string; target: Target }[] {
+		return targetsFor(this.deps.feed.groups(), this.deps.feed.tracker.peers());
+	}
+
+	private pickerLine(width: number): string {
+		const { theme } = this.deps;
+		const list = this.targets();
+		const current = list.find((t) => sameTarget(t.target, this.selected.target)) ?? this.selected;
+		const choices = list.map((t) => cleanLabel(t.label)).join(" / ");
+		return truncateToWidth(`发给: ${theme.bold(theme.fg("accent", `[${cleanLabel(current.label)}]`))}  ${theme.fg("dim", `Tab: ${choices}`)}`, width, "…");
+	}
+
+	private cycle(step: 1 | -1): void {
+		const list = this.targets();
+		const at = list.findIndex((t) => sameTarget(t.target, this.selected.target));
+		this.selected = list[at < 0 ? 0 : (at + step + list.length) % list.length];
+	}
+
+	/** Completes an `@name` at the cursor; false when the cursor is not on one. */
+	private complete(): boolean {
+		const text = this.editor.getText();
+		const cursor = offsetOf(this.editor.getLines(), this.editor.getCursor());
+		const start = wordStart(text, cursor);
+		if (!text.slice(start, cursor).startsWith("@")) return false;
+		const names = recipientsFor(this.selected.target, this.deps.feed.tracker.peers()).map((r) => r.label);
+		const done = completeMention(text, cursor, names);
+		if (!done) return true;
+		const typed = text.slice(start, cursor);
+		const replacement = done.input.slice(start, done.cursor);
+		// Usually only letters are added at the cursor; a different case rewrites the whole text.
+		if (replacement.startsWith(typed)) this.editor.insertTextAtCursor(replacement.slice(typed.length));
+		else this.editor.setText(done.input);
+		return true;
+	}
+
+	private submit(text: string): void {
+		if (text === "") return;
+		const target = this.selected.target;
+		const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
+		const bytes = Buffer.byteLength(text, "utf8");
+		// The editor empties itself before calling here: a message that does not go is put back.
+		if (bytes > limit) {
+			this.editor.setText(text);
+			this.notice = `正文 ${bytes} 字节，超过上限 ${limit} 字节；长内容请写进项目里的文件，再发它的路径`;
+			return;
+		}
+		if (recipientsFor(target, this.deps.feed.tracker.peers()).length === 0) {
+			this.editor.setText(text);
+			this.notice = outcomeText(NONE, target);
+			return;
+		}
+		this.editor.addToHistory(text);
+		const sentAt = new Date();
+		const note: Note = { sentAt: sentAt.toISOString(), text: "发送中…" };
+		this.notes.push(note);
+		if (this.notes.length > NOTE_MAX) this.notes.shift();
+		this.deps.feed.timeline.toBottom();
+		this.deps.send(target, text, sentAt).then(
+			(outcome) => {
+				note.text = outcomeText(outcome, target);
+			},
+			(error: unknown) => {
+				note.text = `发送失败：${errorText(error)}`;
+			},
+		).finally(() => {
+			this.deps.refreshSoon();
+			this.deps.tui.requestRender();
+		});
+	}
+}
+
+// ------------------------------------------------------------------ entry point
+
+export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	const env = process.env;
+	const fail = (reason: string) => {
+		const text = `intercom 聊天窗口无法打开：${reason}`;
+		ctx.ui.notify(text, "error");
+		// Fullscreen mode drops the screen on exit: say it again once the terminal is back.
+		process.once("exit", () => console.error(text));
+		ctx.shutdown();
+	};
+
+	const opened = await openRoot(ctx.cwd, env);
+	if (!opened.ok) {
+		fail(opened.reason);
+		return;
+	}
+	let secret: Buffer;
+	try {
+		secret = await loadSecret(opened.root);
+	} catch (error) {
+		fail(`读不了 secret（${errorText(error)}）`);
+		return;
+	}
+	const root = opened.root;
+	const client = env.PI_INTERCOM_TCP === "0" ? undefined : new DoorbellClient({ secret });
+	const ring = client
+		? async (id: string, tcp: { port: number; addrs: string[] }, msg: Message) => (await client.ring(id, tcp, msg)).ok
+		: undefined;
+	const feed = new Feed(root, new PeerTracker(timing(env)));
+	const host = hostname();
+	const folder = basename(ctx.cwd) || ctx.cwd;
+
+	try {
+		// The footer (model, tokens) means nothing here, and the window wants the whole screen.
+		ctx.ui.setFooter(() => ({ render: () => [], invalidate() {} }));
+		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+			let timer: NodeJS.Timeout | undefined;
+			const stop = () => {
+				if (timer) clearInterval(timer);
+				timer = undefined;
+			};
+			let busy = false;
+			const tick = async () => {
+				if (busy || !timer) return;
+				busy = true;
+				try {
+					await feed.serial(() => feed.refresh());
+				} catch {
+					// Every read in refresh is already guarded; nothing here is worth stopping for.
+				} finally {
+					busy = false;
+					tui.requestRender();
+				}
+			};
+			const view = new ChatView({
+				tui,
+				theme,
+				keybindings,
+				feed,
+				folder,
+				send: (target, text, sentAt) =>
+					sendAsUser({
+						root,
+						peers: feed.tracker.peers(),
+						target,
+						text,
+						host,
+						...(env.LSB_JOBID ? { job: env.LSB_JOBID } : {}),
+						...(ring ? { ring } : {}),
+						now: () => sentAt,
+					}),
+				refreshSoon: () => void tick(),
+				exit: () => {
+					stop();
+					done();
+				},
+				// pi disposes the component after done(), and also on reload without calling done().
+				dispose: stop,
+			});
+			timer = setInterval(() => void tick(), pollMs(env));
+			timer.unref();
+			void tick();
+			return view;
+		});
+	} catch (error) {
+		fail(errorText(error));
+		return;
+	}
+	ctx.shutdown();
+}

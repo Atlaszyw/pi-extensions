@@ -6,6 +6,7 @@ import { hostname } from "node:os";
 import { Type } from "typebox";
 
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
+import { runChat } from "./chat.ts";
 import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
@@ -1241,9 +1242,27 @@ function install(pi: ExtensionAPI, session: Session): void {
 export default function intercomExtension(pi: ExtensionAPI): void {
 	const session: Session = {};
 
+	pi.registerFlag("intercom-chat", {
+		description: "Open the intercom chat window instead of a coding session",
+		type: "boolean",
+		default: false,
+	});
+
 	pi.on("session_start", async (event, ctx) => {
 		if (session.current) await stopRuntime(session.current);
 		if (!isEnabled()) return;
+		// The chat window is not a session: no tools, no registration, no runtime. Every other
+		// handler below finds session.current undefined and does nothing.
+		if (pi.getFlag("intercom-chat") === true) {
+			if (ctx.mode !== "tui" || !ctx.hasUI) {
+				console.error("intercom chat needs an interactive terminal");
+				ctx.shutdown();
+				return;
+			}
+			// Not awaited: pi's startup must not wait for the window to close.
+			void runChat(pi, ctx);
+			return;
+		}
 		install(pi, session);
 		await startRuntime(pi, ctx, session, event.reason);
 	});
