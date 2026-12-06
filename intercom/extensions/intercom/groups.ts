@@ -91,15 +91,24 @@ export async function writeGroupMessage(root: string, msg: GroupMessage): Promis
 			`group message is ${bytes} bytes; the limit is ${GROUP_LIMITS.textBytes} bytes (16 KiB). Write long text into a file in the project and post its path.`,
 		);
 	}
+	const key = groupKey(msg);
+	const write = () =>
+		writeFileAtomic(
+			groupDir(root, msg.group),
+			`${TMP_PREFIX}${key}-${randomBytes(4).toString("hex")}`,
+			`${key}${MSG_SUFFIX}`,
+			`${JSON.stringify(msg)}\n`,
+		);
 	// Every time: cleanup may have removed the directory since the last post.
 	await ensureGroup(root, msg.group);
-	const key = groupKey(msg);
-	await writeFileAtomic(
-		groupDir(root, msg.group),
-		`${TMP_PREFIX}${key}-${randomBytes(4).toString("hex")}`,
-		`${key}${MSG_SUFFIX}`,
-		`${JSON.stringify(msg)}\n`,
-	);
+	try {
+		await write();
+	} catch (error) {
+		// Cleanup can remove the directory between ensureGroup and the open: retry once.
+		if (errno(error) !== "ENOENT") throw error;
+		await ensureGroup(root, msg.group);
+		await write();
+	}
 	return key;
 }
 
