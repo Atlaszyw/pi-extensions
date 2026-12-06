@@ -1233,9 +1233,10 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 	const cwd = workdir();
 	const env = groupEnv({
 		PI_INTERCOM_GROUPS: "design",
-		PI_INTERCOM_GROUP_QUIET_MS: "1000",
-		PI_INTERCOM_GROUP_MAX_WAIT_MS: "3000",
-		PI_INTERCOM_GROUP_WAKE_MS: "2500",
+		// A quiet time long enough that a's two posts, one turn each, always land in one batch.
+		PI_INTERCOM_GROUP_QUIET_MS: "3000",
+		PI_INTERCOM_GROUP_MAX_WAIT_MS: "6000",
+		PI_INTERCOM_GROUP_WAKE_MS: "4000",
 	});
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
@@ -1243,7 +1244,7 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
 		await a.prompt("POST_ONE");
 		await a.prompt("POST_TWO");
-		await eventually(() => digests(b).length >= 1, 10000, "b's first digest");
+		await eventually(() => digests(b).length >= 1, 15000, "b's first digest");
 		const first = Date.now();
 		await a.prompt("POST_THREE");
 		assert.equal(digests(b).length, 1, "one digest for the two posts in a row");
@@ -1251,9 +1252,9 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 		assert.match(digests(b)[0].text, /GROUP-TWO/);
 		assert.doesNotMatch(digests(b)[0].text, /GROUP-THREE/);
 
-		await eventually(() => digests(b).length >= 2, 10000, "b's second digest");
+		await eventually(() => digests(b).length >= 2, 15000, "b's second digest");
 		const gap = Date.now() - first;
-		assert.ok(gap >= 2300, `the second digest came ${gap} ms after the first`);
+		assert.ok(gap >= 3800, `the second digest came ${gap} ms after the first`);
 		assert.match(digests(b)[1].text, /GROUP-THREE/);
 		assert.doesNotMatch(digests(b)[1].text, /GROUP-ONE|GROUP-TWO/);
 		assert.equal(digests(b).length, 2);
@@ -1341,21 +1342,31 @@ test("group: a direct send still wakes at once, and that turn carries no digest"
 		await waitUntilListed(a, "b");
 		const n0 = requests.length;
 		const settledBefore = b.settledCount();
-		await a.prompt("POST_ONE");
+		// Before the post: the quiet time counts from when b reads it, which is later still.
 		const postedAt = Date.now();
+		await a.prompt("POST_ONE");
 		await a.prompt("SEND_TO b now");
 		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
 
 		await eventually(() => sentToB(b), 8000, "b to receive hello-b");
 		await eventually(() => b.settledCount() > settledBefore, 8000, "b to start a turn");
-		assert.ok(Date.now() - postedAt < 3500, "the direct send came well before the quiet time ran out");
-		assert.equal(digests(b).length, 0, "no digest with the direct message");
-		const turn = requests.slice(n0).filter((r) => r.all.includes("hello-b") && r.all.includes("another pi agent session") && !r.all.includes("SEND_TO"));
+
+		await eventually(() => digests(b).some((m) => m.text.includes("GROUP-ONE")), 15000, "b's digest after the quiet time");
+		assert.ok(Date.now() - postedAt >= 3500, "the digest waited for its quiet time");
+		// Order, not a clock: the direct message started its own turn, and that turn ended
+		// before the digest came in.
+		const directAt = b.events.findIndex((m) => m.type === "message_end" && textOf(m.message?.content).includes("hello-b"));
+		const directEnd = b.events.findIndex((m, i) => i > directAt && m.type === "agent_settled");
+		const digestAt = b.events.findIndex((m) => m.type === "message_end" && m.message?.customType === "intercom-group");
+		assert.ok(directAt >= 0 && directEnd > directAt, "the direct message ran a turn");
+		assert.ok(digestAt > directEnd, `the digest came after that turn (${directAt}, ${directEnd}, ${digestAt})`);
+		// The model requests of that turn, up to the digest's own, never saw the group post.
+		const digestRequest = requests.findIndex((r, i) => i >= n0 && r.last.includes("Group chat:"));
+		const turn = requests
+			.slice(n0, digestRequest === -1 ? requests.length : digestRequest)
+			.filter((r) => r.all.includes("hello-b") && r.all.includes("another pi agent session") && !r.all.includes("SEND_TO"));
 		assert.ok(turn.length >= 1, "b's turn reached the model");
 		for (const r of turn) assert.ok(!r.all.includes("GROUP-ONE"), "that turn carries no group post");
-
-		await eventually(() => digests(b).some((m) => m.text.includes("GROUP-ONE")), 10000, "b's digest after the quiet time");
-		assert.ok(Date.now() - postedAt >= 3500, "the digest waited for its quiet time");
 	} finally {
 		await a.stop();
 		await b.stop();
