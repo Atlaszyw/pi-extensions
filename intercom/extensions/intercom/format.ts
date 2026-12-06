@@ -1,15 +1,23 @@
 import type { InboundAsk } from "./asks.ts";
-import { displayName } from "./peers.ts";
 import type { Peer } from "./peers.ts";
-import type { Message } from "./store.ts";
+import type { Message, Registration } from "./store.ts";
 
 /**
  * Text this file produces is read by the model (English) or pasted into a
  * list/status line for the human. Nothing here does I/O.
  */
 
+/**
+ * The one fallback name: a session's own name, or the id prefix that is also its address.
+ * peername in peers.ts follows the same rule; this copy keeps format.ts free of runtime
+ * imports from the transport layer.
+ */
+function shownName(reg: Registration): string {
+	return reg.name ?? reg.id.slice(0, 8);
+}
+
 function senderLine(msg: Message): string {
-	const who = msg.from.name ?? msg.from.id.slice(0, 6);
+	const who = msg.from.name ?? msg.from.id.slice(0, 8);
 	const where = [msg.from.host];
 	if (msg.from.job) where.push(`job ${msg.from.job}`);
 	return `From ${who} (${where.join(", ")}) — address: ${addressOf(msg)}`;
@@ -78,7 +86,7 @@ export function peerLine(peer: Peer, _selfId: string, nowMs: number = Date.now()
 	if (reg.mode === "print") details.push("batch");
 	if (reg.model) details.push(reg.model);
 	const beat = peer.state === "silent" ? ` · no heartbeat for ${duration(nowMs - peer.lastChangeMs)}` : "";
-	return `• ${displayName(reg)} (${reg.id.slice(0, 8)}) — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
+	return `• ${shownName(reg)} (${reg.id.slice(0, 8)}) — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
 }
 
 export function listText(
@@ -117,7 +125,7 @@ export function pendingText(asks: InboundAsk[], nowMs: number): string {
 	return asks
 		.map(
 			(ask) =>
-				`• ${ask.from.name ?? ask.from.host} (${ask.from.id.slice(0, 8)}) — waiting ${duration(nowMs - ask.receivedAt)}: ${ask.preview}`,
+				`• ${ask.from.name ?? ask.from.id.slice(0, 8)} (${ask.from.id.slice(0, 8)}) — waiting ${duration(nowMs - ask.receivedAt)}: ${ask.preview}`,
 		)
 		.join("\n");
 }

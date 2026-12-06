@@ -83,6 +83,22 @@ test("a held message says it waits for the next turn", () => {
 	assert.doesNotMatch(inboundContent(msg({ kind: "send", text: "again" }), {}), /woken you/);
 });
 
+test("an unnamed session is shown and addressed by the same id prefix", () => {
+	const UNNAMED = "bbbbbbbb-1111-1111-1111-111111111111";
+	const peer: Peer = { reg: reg({ id: UNNAMED, name: undefined, host: "migrated-host" }), state: "online", lastChangeMs: 0 };
+	const text = listText([peer], "self");
+	const row = text.split("\n").find((line) => line.startsWith("•")) ?? "";
+	const sent = inboundContent(msg({ kind: "send", from: { id: UNNAMED, host: "migrated-host" }, text: "hi" }), {});
+
+	// The row shows the id prefix, not the host name (which may change when a session resumes
+	// on another node), and that prefix is exactly the address the injected message offers.
+	assert.ok(row.startsWith("• bbbbbbbb ("), row);
+	// Not the old host-prefixed fallback, which changes when a session resumes on another node.
+	assert.doesNotMatch(row, /migrated-host-bbbbbb/);
+	assert.ok(sent.includes('address: bbbbbbbb'));
+	assert.ok(sent.includes('to: "bbbbbbbb"'));
+});
+
 test("an unnamed sender is addressed by its id prefix", () => {
 	const bare = msg({
 		kind: "send",

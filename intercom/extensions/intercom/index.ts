@@ -632,7 +632,7 @@ function describeStatus(s: State): string {
 	const target = waiting ? s.tracker.get(waiting.targetId) : undefined;
 	return statusText({
 		selfId: s.selfId,
-		name: currentName(s.pi) ?? `${s.reg.host}-${s.selfId.slice(0, 6)}`,
+		name: currentName(s.pi) ?? s.selfId.slice(0, 8),
 		root: s.root,
 		port: s.bell?.port ?? null,
 		online: peers.filter((peer) => peer.state === "online").length,
