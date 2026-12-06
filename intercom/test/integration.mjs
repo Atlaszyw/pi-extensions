@@ -1228,12 +1228,13 @@ test("a peer that wakes an idle session too often is caught up, not stalled", as
 		const n0 = requests.length;
 		// One task every 400 ms: b answers each in well under that, so every one finds b idle and
 		// would wake it. The fourth to sixth exceed the budget of three per window and are held.
-		// The burst (6 × 400 ms) has to stay clearly shorter than the 3000 ms window: the catch-up
-		// is scheduled one window after the first wake, so a burst as long as the window would put
-		// its last task a few milliseconds after the catch-up wake — inside the catch-up turn, where
-		// the message correctly takes the busy path and is appended for the next round instead of
-		// being shown to the model by the catch-up itself (found by the diagnosis in
-		// diagnose-c-report.md: 6 × 600 ms = the window, and 600 ms is a multiple of the poll).
+		// The burst (6 × 400 ms) has to stay clearly shorter than the 3000 ms window: the catch-up is
+		// scheduled one window after the first wake, so a burst as long as the window would put its
+		// last task a few milliseconds after the catch-up wake — inside the catch-up turn, where the
+		// message correctly takes the busy path and is appended for the next round instead of being
+		// shown to the model by the catch-up itself. That is exactly how this test used to fail: 6 ×
+		// 600 ms equalled the 3000 ms window, and 600 ms is a multiple of the 200 ms poll, so the
+		// last drop stayed locked a few milliseconds behind the catch-up wake.
 		for (const task of TASKS) {
 			await eventually(() => registrationOf(cwd, b.pid)?.status === "idle", 5000, `b to be idle before ${task}`);
 			dropInto(cwd, id, task);
