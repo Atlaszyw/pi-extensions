@@ -27,6 +27,7 @@ const FAST_POLL = "200";
 // ---------------------------------------------------------------- mock model
 
 const SCRIPT = {
+	SLEEP3: ["bash", { command: "sleep 3" }],
 	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
@@ -77,8 +78,9 @@ const server = createServer((req, res) => {
 			]);
 
 		if (last.role === "tool") {
-			// The reply to an ask arrives as the ask tool's result.
-			return reply("ACK-TOOL");
+			// The reply to an ask arrives as the ask tool's result. Echo it so a print-mode run
+			// prints the answer on stdout.
+			return reply(lastText.includes("PONG") ? "REPLY WAS PONG" : "ACK-TOOL");
 		}
 		// An injected message from the other session: answer its ask.
 		if (lastText.includes("PLEASE_REPLY") && lastText.includes("another pi agent session")) {
@@ -662,6 +664,27 @@ test("a reply reaches an asker that has no registration", async () => {
 	}
 });
 
+/** Intercom entries recorded in a session dir whose text contains `needle`. */
+function recordedIntercom(sessionDir, needle) {
+	if (!existsSync(sessionDir)) return [];
+	return readdirSync(sessionDir)
+		.filter((n) => n.endsWith(".jsonl"))
+		.flatMap((n) =>
+			readFileSync(join(sessionDir, n), "utf8")
+				.split("\n")
+				.filter((line) => line.includes(needle))
+				.flatMap((line) => {
+					try {
+						const entry = JSON.parse(line);
+						if (entry.type !== "custom_message" || entry.customType !== "intercom") return [];
+						return [entry];
+					} catch {
+						return [];
+					}
+				}),
+		);
+}
+
 /** All JSONL session records of one session dir, as one string (held messages are in there). */
 function sessionRecordText(sessionDir) {
 	if (!existsSync(sessionDir)) return "";
@@ -726,6 +749,131 @@ test("two peers that always answer stop waking each other after the limit", asyn
 		const held = [a, b].flatMap((pi) => pi.injected()).filter((m) => m.text.includes("waits for your next turn"));
 		const heldInRecord = held.length > 0 || [dirA, dirB].some((dir) => sessionRecordText(dir).includes("waits for your next turn"));
 		assert.ok(heldInRecord, "the held message reached the conversation");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+const commandNames = (response) => (response?.data?.commands ?? []).map((c) => c.name);
+
+test("/new keeps the intercom tool and command", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+
+		const before = await a.send({ type: "get_commands" });
+		assert.ok(commandNames(before).includes("intercom"), JSON.stringify(before.data).slice(0, 400));
+
+		const created = await a.send({ type: "new_session" });
+		assert.equal(created.success, true, JSON.stringify(created));
+
+		const after = await a.send({ type: "get_commands" });
+		assert.ok(commandNames(after).includes("intercom"), JSON.stringify(after.data).slice(0, 400));
+
+		// The fresh session's tool still reaches the other session.
+		await a.prompt("SEND_TO b now");
+		const result = a.toolResults().at(-1);
+		assert.equal(result.isError, false, result.text);
+		await eventually(() => sentToB(b), 8000, "the message from the new session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("a print-mode ask waits for the reply", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "b", 15000, "b's registration");
+		// b must be visible to a's first scan; a print-mode process does not wait for it.
+		await sleep(1200);
+
+		const args = [
+			"-p",
+			"ASK_B now",
+			"--offline",
+			"--no-mcp",
+			"--agent-dir",
+			agentDir,
+			"--session-dir",
+			join(cwd, ".sessions-a"),
+			"-e",
+			EXTENSION,
+			"--model",
+			"mock/main",
+		];
+		const child = spawn("pi", args, { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+		live.add(child);
+		child.on("exit", () => live.delete(child));
+		let stdout = "";
+		child.stdout.on("data", (d) => (stdout += d));
+		const code = await new Promise((resolve) => child.on("exit", (c) => resolve(c)));
+
+		assert.equal(code, 0, `exit code ${code}; stdout:\n${stdout}`);
+		assert.match(stdout, /PONG/, `stdout was empty or had no reply:\n${stdout}`);
+	} finally {
+		await b.stop();
+	}
+});
+
+test("a steered message dropped by clear_queue comes back", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const bReg = registrationOf(cwd, b.pid);
+		const bDir = join(cwd, ".sessions-b");
+		const inboxB = join(intercomRoot(cwd), "inbox", bReg.id);
+		const settledBefore = b.settledCount();
+
+		// b is inside a tool call, so a steered message can only be taken at turn_end — the
+		// window where clear_queue really drops it (pi takes it at turn_start otherwise).
+		const busy = b.prompt("SLEEP3 now");
+		await eventually(
+			() => b.events.some((m) => m.type === "tool_execution_start" && m.toolName === "bash"),
+			15000,
+			"b to start its long command",
+		);
+
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+
+		// The receiver kept the file under a claim name: the delivery is deferred until pi
+		// writes the message into the session.
+		// b has taken the message: either it is deferred under a claim name, or the receiver was
+		// told "done" and dropped the file. Either way pi holds it and the record does not.
+		await eventually(
+			() => !existsSync(inboxB) || !readdirSync(inboxB).some((n) => n.endsWith(".json")),
+			10000,
+			"b to take the message",
+		);
+
+		// The user drops the steering queue, taking the message with it.
+		const cleared = await b.send({ type: "clear_queue" });
+		assert.equal(cleared.success, true, JSON.stringify(cleared));
+
+		await busy.catch(() => {});
+		await eventually(() => b.settledCount() > settledBefore, 15000, "the turn to settle");
+		assert.equal(recordedIntercom(bDir, "hello-b").length, 0, "the message should have been dropped");
+
+		// It comes back, exactly once, without starting a turn of b's own.
+		await eventually(() => recordedIntercom(bDir, "hello-b").length > 0, 20000, "the dropped message to come back into the record");
+		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "exactly once");
+		assert.equal(b.settledCount() - settledBefore, 1, "exactly one turn: the one it was steered into");
+		await eventually(() => !existsSync(inboxB) || readdirSync(inboxB).length === 0, 10000, "b's inbox to be empty");
 	} finally {
 		await a.stop();
 		await b.stop();
