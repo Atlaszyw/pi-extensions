@@ -6,7 +6,7 @@
  * packages are imported as types only, so node erases them and nothing here loads pi.
  */
 
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -57,7 +57,6 @@ const READ_FAILURES_MAX = 3;
 
 export interface GroupHost {
 	pi: ExtensionAPI;
-	ctx: ExtensionContext;
 	root: string;
 	selfId: string;
 	/** Print and JSON runs neither poll groups nor get a digest; they can still post and read. */

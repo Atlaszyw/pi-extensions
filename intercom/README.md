@@ -76,11 +76,13 @@ pi install ~/Projects/pi-extensions/intercom
 | `join` | 加入群，不存在就新建 | `group` |
 | `leave` | 退出群 | `group` |
 | `post` | 在群里发言；还没加入会自动加入 | `group`、`message` |
-| `read` | 读未读的消息并记为已读；带 `history` 时读最近 N 条（含已读，最多 50） | 可选 `group`（不给就读所有已加入群的未读）、可选 `history` |
+| `read` | 读未读的消息并记为已读；带 `history` 时读最近 N 条（含已读，最多 50）；再带 `before` 时只读比这个 key 更早的，用来往前翻 | 可选 `group`（不给就读所有已加入群的未读）、可选 `history`（要带 `group`）、可选 `before`（要带 `history`） |
 
 群名带不带 `#` 都行，不分大小写；规则是字母、数字、`_`、`-`，以字母或数字开头，最长 32 个字符，显示时写作 `#design`。
 
 正文上限 16 KiB，更长的内容写进项目里的文件，再把路径发到群里。超过上限时直接报错，不会因此自动加入这个群。
+
+**一次 `read` 最多返回 32768 个字符**，和一份摘要一样大，免得积压很久的未读一次塞满模型的上下文。每条消息都完整给出，至少给一条。读未读时先给最早的，只有给出的才记为已读，结尾注明每个群还剩几条，再 `read` 一次接着读。带 `history` 时留下最新的，结尾注明更早的还有几条，以及下一次 `before` 填哪个 key。摘要太长时从最早的消息开始省略，每个群注明省略了几条，并给出用 `history` 加 `before` 看它们的写法。
 
 **加入时不推送历史。** 加入时群里已有的消息都算已读，结果里会说有多少条，想看就用 `read` 加 `history`。读一个没加入的群也可以，不会改变成员关系。
 
@@ -94,7 +96,7 @@ pi install ~/Projects/pi-extensions/intercom
 | `/intercom group post <群> <消息>` | 以本会话的名义发言 |
 | `/intercom group read <群>` | 显示最近 20 条给你看。**不会**把它们标为模型已读，你看过不等于模型看过 |
 
-状态栏在 `✉ N` 后面列出有未读的群，例如 `✉ 2 · #design 3`；群唤醒被暂停时写 `#design 3 paused`。
+状态栏在 `✉ N` 后面列出有未读的群，例如 `✉ 2 · #design 3`；群唤醒被暂停时写 `#design 3 paused`，按 Esc 之后摘要被扣住时写 `#design 3 held`。
 
 ### 什么时候投递摘要
 
@@ -110,7 +112,7 @@ pi install ~/Projects/pi-extensions/intercom
 
 **暂停。** 你一次都没输入，群连续唤醒了 12 次（按默认间隔约一小时持续的群聊），就暂停群唤醒，并提示 `group chat woke this session 12 times without you typing; group wakes are paused until you type something`。暂停期间未读照常计数，模型仍然可以主动 `read`；你输入任何内容后恢复。
 
-**按 Esc 之后。** 你按 Esc 中止一轮后，不会自动投递群摘要，直到你输入内容，或者之后有一轮正常结束（例如被点对点消息唤醒的那一轮）。这期间未读继续在状态栏计数。
+**按 Esc 之后。** 你按 Esc 中止一轮后，不会自动投递群摘要，直到你输入内容，或者之后有一轮正常结束（例如被点对点消息唤醒的那一轮）。这期间未读继续在状态栏计数，并标上 `held`。
 
 ### 群和会话身份
 

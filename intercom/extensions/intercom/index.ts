@@ -644,7 +644,6 @@ function groupPeers(s: State): Peer[] {
 function groupHost(s: State): GroupHost {
 	return {
 		pi: s.pi,
-		ctx: s.ctx,
 		root: s.root,
 		selfId: s.selfId,
 		print: s.reg.mode === "print",
@@ -1111,7 +1110,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 	});
 
 	pi.registerCommand("intercom", {
-		description: "Intercom: list peers, name this session, or send a message",
+		description: "Intercom: list peers, name this session, send a message, or use group chat",
 		handler: async (args, ctx) => {
 			const s = session.current;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => notify(ctx, text, level);
