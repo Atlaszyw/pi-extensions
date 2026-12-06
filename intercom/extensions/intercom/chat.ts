@@ -56,7 +56,12 @@ const GUTTER = 6;
  */
 const FULLSCREEN_RESERVED = 2;
 const DAY_MS = 86_400_000;
-const LOG = "log";
+/**
+ * `Feed.floors` keys: one per source, and the log never shares a key with a group — a group
+ * may legally be called "log", and then the two would move each other's boundary.
+ */
+const LOG_FLOOR = "l:";
+const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [] };
 const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
 
@@ -210,10 +215,10 @@ class Feed {
 			const keys = await listGroupKeys(this.root, group).catch(() => undefined);
 			if (!keys) continue;
 			this.groupKeys.set(group, keys);
-			let floor = this.floors.get(group);
+			let floor = this.floors.get(groupFloor(group));
 			if (floor === undefined) {
 				floor = keys.length > GROUP_FIRST ? keys[keys.length - GROUP_FIRST] : "";
-				this.floors.set(group, floor);
+				this.floors.set(groupFloor(group), floor);
 			}
 			for (const key of keys) if (key >= floor) this.queue(tasks, `g:${group}:${key}`, () => this.readPost(group, key));
 		}
@@ -224,11 +229,11 @@ class Feed {
 			const keys = await listLogKeys(this.root, day).catch(() => undefined);
 			for (const key of keys ?? []) listed.push({ day, key });
 		}
-		let logFloor = this.floors.get(LOG);
+		let logFloor = this.floors.get(LOG_FLOOR);
 		if (logFloor === undefined) {
 			// Today and yesterday, unless that is more than the timeline keeps.
 			logFloor = listed.length > TIMELINE_MAX ? listed[listed.length - TIMELINE_MAX].key : yesterday.replace(/-/g, "");
-			this.floors.set(LOG, logFloor);
+			this.floors.set(LOG_FLOOR, logFloor);
 		}
 		for (const { day, key } of listed) if (key >= logFloor) this.queue(tasks, `l:${key}`, () => this.readCopy(day, key));
 
@@ -243,7 +248,7 @@ class Feed {
 		const want = Math.min(PAGE, room);
 		const found: (ReadTask & { source: string; key: string })[] = [];
 
-		const logFloor = this.floors.get(LOG);
+		const logFloor = this.floors.get(LOG_FLOOR);
 		if (logFloor !== undefined) {
 			const days = (await listLogDays(this.root).catch(() => [] as string[])).filter((d) => d.replace(/-/g, "") <= logFloor.slice(0, 8));
 			let count = 0;
@@ -253,16 +258,16 @@ class Feed {
 				if (!keys) break;
 				// Unseen keys above the floor are copies an earlier page failed to read: retry them.
 				const older = keys.filter((k) => k < logFloor || !this.seen.has(`l:${k}`));
-				for (const key of older) found.push({ source: LOG, key, id: `l:${key}`, read: () => this.readCopy(day, key) });
+				for (const key of older) found.push({ source: LOG_FLOOR, key, id: `l:${key}`, read: () => this.readCopy(day, key) });
 				count += older.length;
 				if (count >= want) break;
 			}
 		}
 		for (const [group, keys] of this.groupKeys) {
-			const floor = this.floors.get(group);
+			const floor = this.floors.get(groupFloor(group));
 			if (floor === undefined) continue;
 			for (const key of keys.filter((k) => k < floor).slice(-want)) {
-				found.push({ source: group, key, id: `g:${group}:${key}`, read: () => this.readPost(group, key) });
+				found.push({ source: groupFloor(group), key, id: `g:${group}:${key}`, read: () => this.readPost(group, key) });
 			}
 		}
 
@@ -619,7 +624,15 @@ export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise
 		ctx.shutdown();
 	};
 
-	const opened = await openRoot(ctx.cwd, env);
+	// Not a rejection-free call: mkdir and the .gitignore write can fail (EACCES, EIO, ENOSPC).
+	// Whatever goes wrong before the window is open has to say so and end the process.
+	let opened: Awaited<ReturnType<typeof openRoot>>;
+	try {
+		opened = await openRoot(ctx.cwd, env);
+	} catch (error) {
+		fail(`建不了收件目录（${errorText(error)}）`);
+		return;
+	}
 	if (!opened.ok) {
 		fail(opened.reason);
 		return;

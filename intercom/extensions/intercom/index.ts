@@ -1259,8 +1259,13 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 				ctx.shutdown();
 				return;
 			}
-			// Not awaited: pi's startup must not wait for the window to close.
-			void runChat(pi, ctx);
+			// Not awaited: pi's startup must not wait for the window to close. The catch is not
+			// optional — a rejection here would leave the process running with no window, no
+			// message and no way out, since install() below never ran.
+			void runChat(pi, ctx).catch((error: unknown) => {
+				console.error(`intercom chat failed: ${error instanceof Error ? error.message : String(error)}`);
+				ctx.shutdown();
+			});
 			return;
 		}
 		install(pi, session);
