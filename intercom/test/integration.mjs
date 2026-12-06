@@ -28,6 +28,7 @@ const FAST_POLL = "200";
 
 const SCRIPT = {
 	SLEEP3: ["bash", { command: "sleep 3" }],
+	SEND_AFTER_RESUME: ["intercom", { action: "send", to: "b", message: "hello-after-resume" }],
 	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
@@ -471,6 +472,11 @@ test("a message to a stopped session arrives after resume", async () => {
 		await waitUntilListed(a, "b");
 		const sessionId = registrationOf(cwd, b.pid).id;
 
+		// A session with no model turn yet has nothing on disk: give it one, so the resume
+		// below really opens the same session instead of creating a new one under the same id.
+		await b.prompt("LIST_PEERS now");
+		assert.ok(readdirSync(join(cwd, ".sessions-b")).some((n) => n.endsWith(".jsonl")), "the session file exists");
+
 		await b.stop();
 		await eventually(() => registrationOf(cwd, b.pid)?.status === "exited", 15000, "b to exit");
 
@@ -478,10 +484,33 @@ test("a message to a stopped session arrives after resume", async () => {
 		assert.match(a.toolResults().at(-1).text, /not running|resume/);
 
 		resumed = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env, extraArgs: ["--session-id", sessionId] });
-		await eventually(() => registrationOf(cwd, resumed.pid)?.status !== "exited", 15000, "the resumed registration");
+		await eventually(
+			() => {
+				const reg = registrationOf(cwd, resumed.pid);
+				return reg !== undefined && reg.status !== "exited";
+			},
+			15000,
+			"the resumed registration",
+		);
+
+		// The name and the id are the session's, not the process's: a resume keeps both.
+		const afterResume = registrationOf(cwd, resumed.pid);
+		assert.equal(afterResume.id, sessionId, "the same session id");
+		assert.equal(afterResume.name, "b", "the name set before the stop");
+
 		await eventually(() => sentToB(resumed), 8000, "the resumed session to receive hello-b");
 		await sleep(1000);
 		assert.equal(resumed.injected().filter((m) => m.text.includes("hello-b")).length, 1, "only once");
+
+		// And it is still reachable by that name.
+		await a.prompt("SEND_AFTER_RESUME now");
+		const sent = a.toolResults().at(-1);
+		assert.equal(sent.isError, false, sent.text);
+		await eventually(
+			() => resumed.injected().some((m) => m.text.includes("hello-after-resume")),
+			8000,
+			"the resumed session to receive a message addressed by name",
+		);
 	} finally {
 		await a.stop();
 		await b.stop();
