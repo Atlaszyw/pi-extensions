@@ -1,6 +1,6 @@
 /** Unit tests of sending as the user (plain node, no pi): node --test test/usermsg.test.ts */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -199,10 +199,43 @@ test("sendAsUser rejects a group text over 16384 bytes and writes nothing", asyn
 test("outcomeText names delivered, mailbox and offline sessions", () => {
 	const t = { kind: "all" } as const;
 	assert.equal(
-		outcomeText({ none: false, delivered: ["alice", "bob"], mailbox: [], offline: ["carol"] }, t),
+		outcomeText({ none: false, delivered: ["alice", "bob"], mailbox: [], offline: ["carol"], failed: [] }, t),
 		"已送达 alice、bob；carol 不在线，恢复后收到",
 	);
-	assert.equal(outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [] }, t), "已放进 dave 的收件箱，几秒到几十秒内收到");
+	assert.equal(
+		outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [], failed: [] }, t),
+		"已放进 dave 的收件箱，几秒到几十秒内收到",
+	);
+	assert.equal(
+		outcomeText({ none: false, delivered: [], mailbox: [], offline: [], failed: [{ label: "erin", error: "ENOSPC: no space left" }] }, t),
+		"erin 发送失败（ENOSPC: no space left）",
+	);
+});
+
+test("sendAsUser keeps going when one recipient's inbox cannot be written", async () => {
+	const root = tmp();
+	const peers = [peer("alice"), peer("bob")];
+	// A regular file where bob's inbox directory belongs: that one write can only fail.
+	mkdirSync(join(root, "inbox"), { recursive: true, mode: 0o700 });
+	writeFileSync(join(root, "inbox", "bob"), "not a directory\n");
+
+	const out = await sendAsUser({ ...base, root, peers, target: { kind: "all" }, text: "hello" });
+	assert.equal(out.none, false);
+	assert.deepEqual(out.mailbox, ["alice"], "the other recipient still got it");
+	assert.equal((await inboxOf(root, "alice")).length, 1);
+	assert.equal(out.failed.length, 1, JSON.stringify(out.failed));
+	assert.equal(out.failed[0]!.label, "bob");
+	assert.match(out.failed[0]!.error, /EEXIST|ENOTDIR|not a directory/);
+	const copies = await logCopies(root);
+	assert.equal(copies.length, 1, "the timeline still gets its copy");
+	assert.equal(copies[0]!.to, "*");
+	assert.match(outcomeText(out, { kind: "all" }), /^已放进 alice 的收件箱，几秒到几十秒内收到；bob 发送失败（/);
+
+	// Nobody got it: no copy either, so the timeline does not show a send that never happened.
+	const alone = await sendAsUser({ ...base, root, peers: [peer("bob")], target: { kind: "all" }, text: "nobody" });
+	assert.deepEqual(alone.mailbox, []);
+	assert.equal(alone.failed.length, 1);
+	assert.equal((await logCopies(root)).length, 1, "no second copy");
 });
 
 test("group mentions only match the group's members", async () => {

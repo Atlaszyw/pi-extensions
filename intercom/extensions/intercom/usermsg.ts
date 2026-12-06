@@ -87,6 +87,8 @@ export interface SendOutcome {
 	delivered: string[];
 	mailbox: string[];
 	offline: string[];
+	/** Recipients whose own inbox write (or ring) failed: the others still got it. */
+	failed: { label: string; error: string }[];
 	groupKey?: string;
 }
 
@@ -106,7 +108,7 @@ export async function sendAsUser(opts: {
 	if (bytes > limit) {
 		throw new Error(`message is ${bytes} bytes; the limit is ${limit} bytes. Write long text into a file in the project and send its path.`);
 	}
-	const outcome: SendOutcome = { none: false, delivered: [], mailbox: [], offline: [] };
+	const outcome: SendOutcome = { none: false, delivered: [], mailbox: [], offline: [], failed: [] };
 	const recipients = recipientsFor(target, peers);
 	if (recipients.length === 0) return { ...outcome, none: true };
 
@@ -131,6 +133,9 @@ export async function sendAsUser(opts: {
 		audience = "direct";
 	}
 
+	// One recipient whose directory cannot be written (a deleted inbox, a full or read-only
+	// filesystem) must not cost the others their message, and must be reported by name.
+	let written = 0;
 	for (const r of recipients) {
 		const msg: Message = {
 			v: 1,
@@ -145,24 +150,31 @@ export async function sendAsUser(opts: {
 			...(group !== undefined ? { group, groupKey } : {}),
 			...mentionField,
 		};
-		await writeMessage(root, msg);
-		if (target.kind === "direct") await writeLogCopyBounded(root, msg);
-		if (r.state !== "online") {
-			outcome.offline.push(r.label);
-			continue;
-		}
-		let rung = false;
-		if (opts.ring && r.tcp) {
-			try {
-				rung = await opts.ring(r.id, r.tcp, msg);
-			} catch {
-				rung = false;
+		try {
+			await writeMessage(root, msg);
+			written += 1;
+			if (target.kind === "direct") await writeLogCopyBounded(root, msg);
+			if (r.state !== "online") {
+				outcome.offline.push(r.label);
+				continue;
 			}
+			let rung = false;
+			if (opts.ring && r.tcp) {
+				try {
+					rung = await opts.ring(r.id, r.tcp, msg);
+				} catch {
+					rung = false;
+				}
+			}
+			(rung ? outcome.delivered : outcome.mailbox).push(r.label);
+		} catch (error) {
+			outcome.failed.push({ label: r.label, error: error instanceof Error ? error.message : String(error) });
 		}
-		(rung ? outcome.delivered : outcome.mailbox).push(r.label);
 	}
 
-	if (target.kind === "all") {
+	// The window's timeline shows what went out: nothing at all reached anybody means no copy,
+	// so the timeline never claims a delivery the folder did not get.
+	if (target.kind === "all" && written > 0) {
 		await writeLogCopyBounded(root, {
 			v: 1,
 			id: randomUUID(),
@@ -185,5 +197,6 @@ export function outcomeText(outcome: SendOutcome, target: Target): string {
 	if (outcome.delivered.length > 0) parts.push(`已送达 ${outcome.delivered.join("、")}`);
 	if (outcome.mailbox.length > 0) parts.push(`已放进 ${outcome.mailbox.join("、")} 的收件箱，几秒到几十秒内收到`);
 	if (outcome.offline.length > 0) parts.push(`${outcome.offline.join("、")} 不在线，恢复后收到`);
+	for (const f of outcome.failed) parts.push(`${f.label} 发送失败（${f.error}）`);
 	return parts.join("；");
 }

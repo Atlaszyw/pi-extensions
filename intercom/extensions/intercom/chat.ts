@@ -62,7 +62,7 @@ const DAY_MS = 86_400_000;
  */
 const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
-const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [] };
+const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [] };
 const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
 
 function pollMs(env: NodeJS.ProcessEnv): number {
@@ -589,7 +589,8 @@ class ChatView implements Component, Focusable {
 		}
 		if (recipientsFor(target, this.deps.feed.tracker.peers()).length === 0) {
 			this.editor.setText(text);
-			this.notice = outcomeText(NONE, target);
+			// Before the first scan the roster is simply not known yet: do not claim there is nobody.
+			this.notice = this.deps.feed.loaded ? outcomeText(NONE, target) : "还在加载会话列表，请稍等";
 			return;
 		}
 		this.editor.addToHistory(text);
