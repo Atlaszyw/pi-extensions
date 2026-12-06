@@ -2,7 +2,7 @@
   "name": "pi-intercom-lite",
   "version": "0.1.0",
   "private": true,
-  "description": "Pi extension: messages and group chat between pi sessions in one project folder, over a shared-mailbox directory with an optional TCP doorbell. No npm dependencies.",
+  "description": "Pi extension: messages and group chat between pi sessions in one project folder, over a shared-mailbox directory with an optional TCP doorbell, plus a chat window in which you watch the whole folder and send instructions to its sessions. No npm dependencies.",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
