@@ -17,6 +17,12 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
+// Plain-node modules (no pi imports), so a test can be the chat window itself.
+import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom/log.ts";
+import { PeerTracker, scanPeers, timing } from "../extensions/intercom/peers.ts";
+import { rootDir } from "../extensions/intercom/store.ts";
+import { sendAsUser } from "../extensions/intercom/usermsg.ts";
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 // INTERCOM_TEST_EXTENSION runs the suite against a copy of the extension (a committed
 // revision, for checking that a test really fails without a fix).
@@ -86,6 +92,10 @@ const server = createServer((req, res) => {
 				"[DONE]",
 			]);
 
+		if (last.role === "user" && lastText.includes("Message from your user")) {
+			// A message the user typed in the chat window: acknowledged, no tool call.
+			return reply("ACK-USER");
+		}
 		if (last.role === "user" && lastText.includes("Group chat:")) {
 			// A group digest: looked at, nothing in it concerns this session.
 			return reply("ACK-GROUP");
@@ -428,6 +438,38 @@ const groupEnv = (patch = {}) => ({
 });
 
 const sentToB = (pi) => pi.injected().find((m) => m.text.includes("hello-b"));
+
+/**
+ * Messages the user sent from the chat window that this session was shown. The extension
+ * injects them as `intercom` custom messages whose `details` is the message itself.
+ */
+const userMessages = (pi) =>
+	pi.events.flatMap((m) => {
+		const message = m.type === "message_end" ? m.message : undefined;
+		if (!message || message.customType !== "intercom") return [];
+		const details = message.details;
+		if (details?.origin !== "user") return [];
+		return [{ text: textOf(message.content), details }];
+	});
+
+const userMessageWith = (pi, needle) => userMessages(pi).find((m) => m.text.includes(needle));
+
+/** Index in the event stream of the `n`th (1-based) event of a type, or -1. */
+function nthEventAt(pi, type, n) {
+	let seen = 0;
+	return pi.events.findIndex((m) => m.type === type && ++seen === n);
+}
+
+/**
+ * Be the chat window: read the peers from disk the way the window does, then send as the user.
+ * `opts` goes to `sendAsUser` (for example `now`, to send a message that is already old).
+ */
+async function sendAsChat(cwd, target, text, opts = {}) {
+	const root = rootDir(cwd, {});
+	const tracker = new PeerTracker(timing({ PI_INTERCOM_HEARTBEAT_MS: HEARTBEAT }));
+	await scanPeers(root, tracker);
+	return sendAsUser({ root, peers: tracker.peers(), target, text, host: "chat-window", ...opts });
+}
 
 // ---------------------------------------------------------------- tests
 
@@ -1403,5 +1445,265 @@ test("group: a run the user aborts is not followed by a digest", async () => {
 	} finally {
 		await a.stop();
 		await b.stop();
+	}
+});
+
+// ---------------------------------------------------------------- messages from the user
+
+test("chat: a busy session sees a message to everyone at its next step", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("first turn, so the session is saved");
+		const settledBefore = b.settledCount();
+		const n0 = requests.length;
+
+		const busy = b.prompt("SLEEP3 now").catch(() => {});
+		await eventually(
+			() => b.events.some((m) => m.type === "tool_execution_start" && m.toolName === "bash"),
+			15000,
+			"b's long command",
+		);
+		const outcome = await sendAsChat(cwd, { kind: "all" }, "USER-ALL-1 stop after this");
+		assert.equal(outcome.none, false, "someone was there to receive it");
+
+		await eventually(() => userMessages(b).length >= 1, 10000, "b to be shown the message from the user");
+		await busy;
+
+		// Order, not a clock: it was in the conversation before that run settled.
+		const shownAt = b.events.findIndex(
+			(m) => m.type === "message_end" && m.message?.customType === "intercom" && textOf(m.message.content).includes("USER-ALL-1"),
+		);
+		const settledAt = nthEventAt(b, "agent_settled", settledBefore + 1);
+		assert.ok(shownAt >= 0, "b was shown the message");
+		assert.ok(settledAt > shownAt, `shown at ${shownAt}, but its run settled at ${settledAt}`);
+
+		const shown = userMessageWith(b, "USER-ALL-1");
+		assert.match(shown.text, /^Message from your user, sent to every session in this folder/);
+		assert.equal(shown.details.audience, "all");
+		assert.equal(shown.details.text, "USER-ALL-1 stop after this");
+		// The model was told about it in a request that came after the tool result.
+		assert.ok(
+			requests.slice(n0).some((r) => r.all.includes("USER-ALL-1") && !r.last.includes("SLEEP3")),
+			"the model saw the message in a later request",
+		);
+	} finally {
+		await b.stop();
+	}
+});
+
+test("chat: a group message wakes an idle member at once and never reappears in a digest", async () => {
+	const cwd = workdir();
+	// b's group quiet time is long: a digest would take 3 s, a user message may not wait for it.
+	const env = groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "3000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "6000" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		const settledBefore = b.settledCount();
+
+		const sentAt = Date.now();
+		const outcome = await sendAsChat(cwd, { kind: "group", group: "design" }, "USER-GROUP-2 everyone please");
+		assert.equal(outcome.groupKey !== undefined, true, "a group post was written");
+
+		await eventually(() => userMessageWith(b, "USER-GROUP-2"), 8000, "b to be shown the group message");
+		const elapsed = Date.now() - sentAt;
+		assert.ok(elapsed < 3000, `b was woken ${elapsed} ms after the send, so before the group quiet time`);
+		const shown = userMessageWith(b, "USER-GROUP-2");
+		assert.match(shown.text, /^Message from your user, sent to everyone in #design/);
+		assert.equal(shown.details.group, "design");
+		// The post the same send wrote is marked seen, so it is not also carried along.
+		assert.doesNotMatch(shown.text, /Unread group posts you had not seen yet/);
+		await eventually(() => b.settledCount() > settledBefore, 8000, "b to run a turn for it");
+
+		// Past the quiet time and the maximum wait: the user's own post is never digested.
+		await sleep(4000);
+		assert.deepEqual(digests(b), [], "no digest of the user's own post");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: unread group posts ride along with a message to the user's target", async () => {
+	const cwd = workdir();
+	const env = groupEnv({
+		PI_INTERCOM_GROUPS: "design",
+		PI_INTERCOM_GROUP_QUIET_MS: "4000",
+		PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000",
+	});
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await a.prompt("POST_ONE");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+
+		// Long enough for b to read the post, far short of its quiet time: nothing shown yet.
+		await sleep(800);
+		assert.deepEqual(digests(b), [], "the post has not been digested yet");
+
+		const bId = registrationOf(cwd, b.pid).id;
+		await sendAsChat(cwd, { kind: "direct", id: bId }, "USER-DIRECT-3 look at this");
+		await eventually(() => userMessageWith(b, "USER-DIRECT-3"), 8000, "b to be shown the message from the user");
+
+		const shown = userMessageWith(b, "USER-DIRECT-3");
+		assert.match(shown.text, /^Message from your user, sent only to you/);
+		assert.match(shown.text, /Unread group posts you had not seen yet:\n/);
+		assert.match(shown.text, /\[\d\d:\d\d a\] GROUP-ONE/);
+
+		// Carried along once: the post is not pushed again as a digest later.
+		await sleep(4500);
+		assert.ok(
+			!digests(b).some((m) => m.text.includes("GROUP-ONE")),
+			`the post came again as a digest: ${JSON.stringify(digests(b).map((m) => m.text))}`,
+		);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: @bob reaches everyone, and a is told it is for bob", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	// Named bob, so the mention in the text matches a name of more than one character.
+	const b = await session(cwd, "bob", env);
+	try {
+		const aSettled = a.settledCount();
+		const bSettled = b.settledCount();
+		const outcome = await sendAsChat(cwd, { kind: "all" }, "@bob USER-MENTION-4 please look");
+		assert.deepEqual(outcome.delivered.concat(outcome.mailbox).length, 2, JSON.stringify(outcome));
+
+		// It goes to every session, not only the one it names.
+		await eventually(() => userMessageWith(a, "USER-MENTION-4"), 10000, "a to be shown it");
+		await eventually(() => userMessageWith(b, "USER-MENTION-4"), 10000, "b to be shown it");
+
+		const toB = userMessageWith(b, "USER-MENTION-4");
+		const toA = userMessageWith(a, "USER-MENTION-4");
+		assert.match(toB.text, /It is addressed to you\./);
+		assert.match(toA.text, /It is addressed to @bob; act on it only if it concerns your work\./);
+		assert.deepEqual(toA.details.mentions, ["bob"]);
+
+		await eventually(() => a.settledCount() > aSettled, 8000, "a to run a turn");
+		await eventually(() => b.settledCount() > bSettled, 8000, "b to run a turn");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: a direct message reaches only its target", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		const aId = registrationOf(cwd, a.pid).id;
+		const bId = registrationOf(cwd, b.pid).id;
+		const aSettled = a.settledCount();
+
+		await sendAsChat(cwd, { kind: "direct", id: bId }, "USER-ONLY-B-5 for b alone");
+		await eventually(() => userMessageWith(b, "USER-ONLY-B-5"), 10000, "b to be shown it");
+		const shown = userMessageWith(b, "USER-ONLY-B-5");
+		assert.equal(shown.details.audience, "direct");
+		assert.equal(shown.details.to, bId);
+		assert.match(shown.text, /^Message from your user, sent only to you/);
+
+		// a is not on the way: nothing in its mailbox, nothing in its conversation, no turn.
+		await sleep(1500);
+		assert.deepEqual(
+			inboxTexts(cwd, aId).filter((t) => t.includes("USER-ONLY-B-5")),
+			[],
+			"nothing in a's inbox",
+		);
+		assert.equal(userMessageWith(a, "USER-ONLY-B-5"), undefined, "a was not shown it");
+		assert.equal(a.settledCount(), aSettled, "a was not woken");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: a send leaves a copy under log/ equal to the inbox message", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = await session(cwd, "b", env);
+	try {
+		const bId = registrationOf(cwd, b.pid).id;
+		await sendAsChat(cwd, { kind: "direct", id: bId }, "USER-COPY-6 with a log copy");
+
+		const inbox = inboxMessages(cwd, bId).find((m) => m.text === "USER-COPY-6 with a log copy");
+		assert.ok(inbox, `the message is in b's inbox: ${JSON.stringify(inboxTexts(cwd, bId))}`);
+
+		const root = rootDir(cwd, {});
+		const copies = [];
+		for (const day of await listLogDays(root)) {
+			for (const key of await listLogKeys(root, day)) {
+				const msg = await readLogMessage(root, day, key);
+				if (msg !== "missing" && msg !== "bad" && msg.text === "USER-COPY-6 with a log copy") copies.push(msg);
+			}
+		}
+		assert.equal(copies.length, 1, `exactly one copy under log/ (found ${copies.length})`);
+		assert.deepEqual(copies[0], inbox, "the copy is the same message");
+		assert.equal(copies[0].origin, "user");
+	} finally {
+		await b.stop();
+	}
+});
+
+test("chat: a stale user message does not wake the session", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("first turn, so the session is saved");
+		const settled = b.settledCount();
+
+		// Two hours old: a session that was down while the user typed, resumed later.
+		await sendAsChat(cwd, { kind: "all" }, "USER-STALE-7 old instruction", {
+			now: () => new Date(Date.now() - 2 * 60 * 60 * 1000),
+		});
+		await eventually(() => userMessageWith(b, "USER-STALE-7"), 10000, "b to be shown the stale message");
+
+		const shown = userMessageWith(b, "USER-STALE-7");
+		assert.match(shown.text, /sent 2 hours ago and may be out of date/);
+		// Shown, but no turn: several polls' worth of time, and b still has not run one.
+		await sleep(2000);
+		assert.equal(b.settledCount(), settled, "no turn was started");
+	} finally {
+		await b.stop();
+	}
+});
+
+test("chat: --intercom-chat without a terminal exits and registers nothing", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const chat = startPi({
+		cwd,
+		sessionDir: join(cwd, ".sessions-chat"),
+		env,
+		extraArgs: ["--intercom-chat", "--no-session"],
+	});
+	try {
+		const exited = new Promise((ok) => chat.child.on("exit", (code) => ok(code)));
+		// RPC mode acts on a shutdown asked for in session_start at the next command or when
+		// stdin closes; nothing else would ever make it exit.
+		await sleep(500);
+		chat.child.stdin.end();
+		const code = await Promise.race([
+			exited,
+			sleep(10000).then(() => {
+				throw new Error(`still running 10 s after stdin closed\nstderr:\n${chat.stderr()}`);
+			}),
+		]);
+		assert.equal(code, 0, `exit code ${code}\nstderr:\n${chat.stderr()}`);
+		assert.match(chat.stderr(), /intercom chat needs an interactive terminal/);
+		assert.deepEqual(registrations(cwd), [], "no registration was written");
+		assert.equal(existsSync(intercomRoot(cwd)), false, "chat mode never opened the intercom root");
+	} finally {
+		await chat.stop();
 	}
 });
