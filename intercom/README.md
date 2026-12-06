@@ -26,7 +26,7 @@ pi install ~/Projects/pi-extensions/intercom
 /intercom name planner
 ```
 
-（等同于 pi 的 `/name`。没起名字的会话只能用 id 或至少 4 位的 id 前缀寻址。）
+（等同于 pi 的 `/name`，也可以启动时用 `pi --name planner`。没起名字的会话显示为它的 8 位 id 前缀，只能用 id 或至少 4 位的 id 前缀寻址。）**协作开始前，先给每个会话起名**：名字是会话身份的一部分，重启、resume 之后都靠它找人，见下文“会话身份与 resume”。
 
 ### agent 用的 `intercom` 工具
 
@@ -58,6 +58,16 @@ pi install ~/Projects/pi-extensions/intercom
 | `/intercom send <目标> <消息>` | 以本会话的名义手动发一条消息 |
 
 状态栏显示在线的对端数（`✉ 2`）；有 ask 在等时显示在等谁。
+
+## 会话身份与 resume
+
+intercom 认的是 pi 的**会话**，不是进程：
+
+- **id** 就是 pi 的 session id。`pi -c`、`pi --resume`、`/resume` 恢复同一个会话时 id 不变，收件箱也跟着它，离线期间别人发来的消息在恢复后照常收到。`/new`、`/fork` 会得到新的 id，也就是一个新的身份。
+- **名字**就是 pi 的会话名（`/intercom name`、`/name`、`pi --name`），写在会话文件里，恢复后还在，所以恢复后别人仍能按原来的名字找到它。没起名字的会话显示为 8 位 id 前缀，这个前缀不随主机变化：在 LSF 上从另一个节点恢复，名字和地址都不变。
+- **进程**只用来识别“同一个会话是不是在两处同时打开”：每个 pi 进程有自己的 owner 标记，以最后启动的进程为准，旧进程停止收信并给出提示。进程号、主机名都只用来显示。
+
+所以几个会话要长期协作时，开头就各自 `/intercom name`（例如 `planner`、`exec-a`、`exec-b`）。之后不管哪个会话被 bkill 后重新 bsub、换了节点、用 `pi -c` 恢复，大家都还按同一个名字互相找。
 
 ## 收件箱目录
 
