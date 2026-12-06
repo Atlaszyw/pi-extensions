@@ -34,6 +34,11 @@ const SCRIPT = {
 	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
+	JOIN_DESIGN: ["intercom_group", { action: "join", group: "design" }],
+	POST_ONE: ["intercom_group", { action: "post", group: "design", message: "GROUP-ONE" }],
+	POST_TWO: ["intercom_group", { action: "post", group: "design", message: "GROUP-TWO" }],
+	POST_THREE: ["intercom_group", { action: "post", group: "design", message: "GROUP-THREE" }],
+	READ_HISTORY: ["intercom_group", { action: "read", group: "design", history: 10 }],
 };
 
 /** The `address: <x>` in an injected message head is the way back to its sender. */
@@ -81,6 +86,10 @@ const server = createServer((req, res) => {
 				"[DONE]",
 			]);
 
+		if (last.role === "user" && lastText.includes("Group chat:")) {
+			// A group digest: looked at, nothing in it concerns this session.
+			return reply("ACK-GROUP");
+		}
 		if (last.role === "user" && lastText.includes("SLOWLLM")) {
 			const timer = setTimeout(() => reply("ACK-SLOW"), 2500);
 			res.on("close", () => clearTimeout(timer));
@@ -406,6 +415,16 @@ async function session(cwd, name, env = {}) {
 const baseEnv = () => ({
 	PI_INTERCOM_HEARTBEAT_MS: HEARTBEAT,
 	PI_INTERCOM_POLL_MS: FAST_POLL,
+});
+
+const digests = (pi) => pi.injected().filter((m) => m.customType === "intercom-group");
+
+const groupEnv = (patch = {}) => ({
+	...baseEnv(),
+	PI_INTERCOM_GROUP_QUIET_MS: "300",
+	PI_INTERCOM_GROUP_MAX_WAIT_MS: "1500",
+	PI_INTERCOM_GROUP_WAKE_MS: "2000",
+	...patch,
 });
 
 const sentToB = (pi) => pi.injected().find((m) => m.text.includes("hello-b"));
@@ -1171,6 +1190,207 @@ test("a peer that wakes an idle session too often is caught up, not stalled", as
 		const notices = b.events.filter((m) => m.type === "extension_ui_request" && m.method === "notify").map((m) => m.message ?? "");
 		assert.ok(!notices.some((t) => t.includes("paused")), `not paused: ${JSON.stringify(notices)}`);
 	} finally {
+		await b.stop();
+	}
+});
+
+// ---------------------------------------------------------------- group chat
+
+test("group: a busy member sees nothing mid-turn, then one digest when idle", async () => {
+	const cwd = workdir();
+	const env = groupEnv({ PI_INTERCOM_GROUPS: "design" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		assert.deepEqual(registrationOf(cwd, b.pid).groups, ["design"]);
+
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("POST_ONE");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await busy;
+
+		// Nothing from the group reached b before its slow turn settled.
+		const settledAt = b.events.findIndex((m, i) => m.type === "agent_settled" && b.events.slice(0, i).filter((e) => e.type === "agent_settled").length === settledBefore);
+		assert.ok(settledAt >= 0, "b's slow turn settled");
+		const digestAt = b.events.findIndex((m) => m.type === "message_end" && m.message?.customType === "intercom-group");
+		assert.ok(digestAt < 0 || digestAt > settledAt, "no group message during the busy turn");
+
+		await eventually(() => digests(b).length === 1, 10000, "b's digest");
+		assert.match(digests(b)[0].text, /\[\d\d:\d\d a\] GROUP-ONE/);
+		await eventually(() => b.settledCount() > settledBefore + 1, 10000, "b to run a turn for the digest");
+		await sleep(1000);
+		assert.equal(digests(b).length, 1, "one digest only");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("group: posts in a row make one digest, and the next batch waits for the wake gap", async () => {
+	const cwd = workdir();
+	const env = groupEnv({
+		PI_INTERCOM_GROUPS: "design",
+		PI_INTERCOM_GROUP_QUIET_MS: "1000",
+		PI_INTERCOM_GROUP_MAX_WAIT_MS: "3000",
+		PI_INTERCOM_GROUP_WAKE_MS: "2500",
+	});
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await a.prompt("POST_ONE");
+		await a.prompt("POST_TWO");
+		await eventually(() => digests(b).length >= 1, 10000, "b's first digest");
+		const first = Date.now();
+		await a.prompt("POST_THREE");
+		assert.equal(digests(b).length, 1, "one digest for the two posts in a row");
+		assert.match(digests(b)[0].text, /GROUP-ONE/);
+		assert.match(digests(b)[0].text, /GROUP-TWO/);
+		assert.doesNotMatch(digests(b)[0].text, /GROUP-THREE/);
+
+		await eventually(() => digests(b).length >= 2, 10000, "b's second digest");
+		const gap = Date.now() - first;
+		assert.ok(gap >= 2300, `the second digest came ${gap} ms after the first`);
+		assert.match(digests(b)[1].text, /GROUP-THREE/);
+		assert.doesNotMatch(digests(b)[1].text, /GROUP-ONE|GROUP-TWO/);
+		assert.equal(digests(b).length, 2);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("group: history is not pushed on join; read with history shows it", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	let b;
+	try {
+		await a.prompt("POST_ONE");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		b = await session(cwd, "b", groupEnv());
+		await b.prompt("JOIN_DESIGN");
+		const joined = b.toolResults().at(-1);
+		assert.equal(joined.name, "intercom_group");
+		assert.equal(joined.isError, false, joined.text);
+		assert.match(joined.text, /1 earlier post/);
+
+		await sleep(1500);
+		assert.equal(digests(b).length, 0, "no digest of what was said before joining");
+
+		await b.prompt("READ_HISTORY");
+		const read = b.toolResults().at(-1);
+		assert.equal(read.isError, false, read.text);
+		assert.match(read.text, /GROUP-ONE/);
+	} finally {
+		await a.stop();
+		if (b) await b.stop();
+	}
+});
+
+test("group: resume keeps the groups and does not repeat delivered posts", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const b = await session(cwd, "b", groupEnv());
+	let resumed;
+	try {
+		const sessionId = registrationOf(cwd, b.pid).id;
+		// This turn also writes the session file, so the resume below opens the same session.
+		await b.prompt("JOIN_DESIGN");
+		assert.equal(b.toolResults().at(-1).isError, false, b.toolResults().at(-1).text);
+		assert.ok(readdirSync(join(cwd, ".sessions-b")).some((n) => n.endsWith(".jsonl")), "the session file exists");
+
+		await a.prompt("POST_ONE");
+		await eventually(() => digests(b).some((m) => m.text.includes("GROUP-ONE")), 10000, "b's digest of the first post");
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "idle", 10000, "b to settle");
+		await b.stop();
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "exited", 15000, "b to exit");
+
+		await a.prompt("POST_TWO");
+		resumed = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env: groupEnv(), extraArgs: ["--session-id", sessionId] });
+		await eventually(
+			() => registrationOf(cwd, resumed.pid)?.groups?.join() === "design",
+			15000,
+			"the resumed registration to carry the group",
+		);
+		assert.equal(registrationOf(cwd, resumed.pid).id, sessionId, "the same session");
+
+		await eventually(() => digests(resumed).length >= 1, 10000, "the resumed session's digest");
+		await sleep(2500);
+		assert.equal(digests(resumed).length, 1, "one digest after the resume");
+		assert.match(digests(resumed)[0].text, /GROUP-TWO/);
+		assert.doesNotMatch(digests(resumed)[0].text, /GROUP-ONE/);
+	} finally {
+		await a.stop();
+		await b.stop();
+		if (resumed) await resumed.stop();
+	}
+});
+
+test("group: a direct send still wakes at once, and that turn carries no digest", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const b = await session(
+		cwd,
+		"b",
+		groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" }),
+	);
+	try {
+		await waitUntilListed(a, "b");
+		const n0 = requests.length;
+		const settledBefore = b.settledCount();
+		await a.prompt("POST_ONE");
+		const postedAt = Date.now();
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+
+		await eventually(() => sentToB(b), 8000, "b to receive hello-b");
+		await eventually(() => b.settledCount() > settledBefore, 8000, "b to start a turn");
+		assert.ok(Date.now() - postedAt < 3500, "the direct send came well before the quiet time ran out");
+		assert.equal(digests(b).length, 0, "no digest with the direct message");
+		const turn = requests.slice(n0).filter((r) => r.all.includes("hello-b") && r.all.includes("another pi agent session") && !r.all.includes("SEND_TO"));
+		assert.ok(turn.length >= 1, "b's turn reached the model");
+		for (const r of turn) assert.ok(!r.all.includes("GROUP-ONE"), "that turn carries no group post");
+
+		await eventually(() => digests(b).some((m) => m.text.includes("GROUP-ONE")), 10000, "b's digest after the quiet time");
+		assert.ok(Date.now() - postedAt >= 3500, "the digest waited for its quiet time");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("group: a run the user aborts is not followed by a digest", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const b = await session(cwd, "b", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	try {
+		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("POST_ONE");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+
+		const aborted = await b.send({ type: "abort" });
+		assert.equal(aborted.success, true, JSON.stringify(aborted));
+		await busy;
+		await eventually(() => b.settledCount() > settledBefore, 10000, "the aborted run to settle");
+		const settled = b.settledCount();
+
+		// Far longer than the quiet time plus a few polls: still no digest, no new run.
+		await sleep(2500);
+		assert.equal(digests(b).length, 0, "no digest after an abort");
+		assert.equal(b.settledCount(), settled, "no new run after an abort");
+
+		// The user types: that run settles normally, and the digest follows it.
+		await b.prompt("a plain prompt");
+		await eventually(() => digests(b).length === 1, 10000, "the digest after the user typed");
+		assert.match(digests(b)[0].text, /GROUP-ONE/);
+	} finally {
+		await a.stop();
 		await b.stop();
 	}
 });
