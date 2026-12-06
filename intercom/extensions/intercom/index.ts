@@ -9,7 +9,7 @@ import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
 import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
-import { GroupChat, type GroupHost } from "./groupchat.ts";
+import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from "./groupchat.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
@@ -36,6 +36,7 @@ import {
 
 const MESSAGE_TYPE = "intercom";
 const TOOL_NAME = "intercom";
+const GROUP_TOOL_NAME = "intercom_group";
 const STATUS_KEY = "intercom";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
 const REPLY_ENTRY = "intercom-reply";
@@ -846,6 +847,13 @@ interface ToolParams {
 	message?: string;
 }
 
+interface GroupToolParams {
+	action: "list" | "join" | "leave" | "post" | "read";
+	group?: string;
+	message?: string;
+	history?: number;
+}
+
 function result(text: string, details: Record<string, unknown>, isError = false) {
 	return {
 		content: [{ type: "text" as const, text }],
@@ -1026,6 +1034,78 @@ function install(pi: ExtensionAPI, session: Session): void {
 		},
 	});
 
+	pi.registerTool({
+		name: GROUP_TOOL_NAME,
+		label: "Intercom group",
+		description:
+			"Group chat with the other pi sessions in this project folder. A post is a broadcast to every member of the group. " +
+			"Members see it only when they are idle, usually within minutes. For anything a session must see right now, use the intercom tool's send or ask. " +
+			"list: groups, their members and unread counts. join / leave: enter or leave a group (post joins by itself). " +
+			"post: broadcast a message to a group. read: unread posts, or with history the last N posts of a group. " +
+			"The post body limit is 16 KiB; write longer content into a file in the project and post its path.",
+		promptSnippet: "Group chat with the other pi sessions in this folder (join, post, read, list)",
+		promptGuidelines: [
+			"A group message is a broadcast: reply only when it concerns your own work, and reply in the group.",
+			"Do not post acknowledgements, thanks, or 'no action needed' messages.",
+			"When a session must act on something right now, use intercom send or ask; do not rely on a group post alone.",
+			"Keep group posts short; write longer content into a file in the project and post its path.",
+		],
+		parameters: Type.Object({
+			action: StringEnum(["list", "join", "leave", "post", "read"] as const, {
+				description:
+					"list: groups and members. join / leave: a group. post: broadcast a message to a group. " +
+					"read: unread posts (of one group, or all joined groups).",
+			}),
+			group: Type.Optional(Type.String({ description: "Group name. Required for join, leave and post." })),
+			message: Type.Optional(Type.String({ description: "Post body, for post." })),
+			history: Type.Optional(
+				Type.Integer({
+					minimum: 1,
+					maximum: 50,
+					description: "For read with a group: the last N posts of that group, read or not.",
+				}),
+			),
+		}),
+		async execute(_toolCallId, raw) {
+			const s = session.current;
+			const groups = s?.groups;
+			if (!s || s.stopped || !groups) return result("intercom is not running in this session.", { error: true }, true);
+			const p = raw as GroupToolParams;
+			const need = (text: string) => result(text, { action: p.action, error: true }, true);
+			try {
+				let r: GroupResult;
+				switch (p.action) {
+					case "list":
+						await refreshPeers(s);
+						r = await groups.list();
+						break;
+					case "join":
+						if (!p.group) return need("join needs a group name.");
+						r = await groups.join(p.group);
+						break;
+					case "leave":
+						if (!p.group) return need("leave needs a group name.");
+						r = await groups.leave(p.group);
+						break;
+					case "post":
+						if (!p.group) return need("post needs a group name.");
+						if (!p.message) return need("post needs a message.");
+						await refreshPeers(s);
+						r = await groups.post(p.group, p.message);
+						break;
+					case "read":
+						r = await groups.read(p.group, p.history);
+						break;
+					default:
+						return need(`unknown action: ${String(p.action)}`);
+				}
+				return result(r.text, r.details, r.isError === true);
+			} catch (error) {
+				return result(error instanceof Error ? error.message : String(error), { error: true }, true);
+			}
+		},
+	});
+
 	pi.registerCommand("intercom", {
 		description: "Intercom: list peers, name this session, or send a message",
 		handler: async (args, ctx) => {
@@ -1078,7 +1158,18 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
-			say("usage: /intercom [name <name> | send <peer> <message>]", "warning");
+			if (sub === "group") {
+				if (!s.groups) {
+					say("intercom is not running in this session.", "warning");
+					return;
+				}
+				const word = rest.trim().split(/\s/)[0] ?? "";
+				if (word === "" || word === "post") await refreshPeers(s);
+				await s.groups.command(rest, say);
+				return;
+			}
+
+			say("usage: /intercom [name <name> | send <peer> <message> | group …]", "warning");
 		},
 	});
 
@@ -1096,6 +1187,14 @@ function install(pi: ExtensionAPI, session: Session): void {
 		const first = (details?.text ?? "").split("\n")[0]?.trim() ?? "";
 		const preview = first.length > 120 ? `${first.slice(0, 119)}…` : first;
 		return new Text(preview ? `${head}${theme.fg("muted", ` — ${preview}`)}` : head, options.outputPad, 0);
+	});
+	pi.registerMessageRenderer(GROUP_MESSAGE_TYPE, (message, options, theme) => {
+		const details = message.details as { summary?: unknown } | undefined;
+		const body = typeof message.content === "string" ? message.content : "";
+		const summary = typeof details?.summary === "string" && details.summary ? details.summary : "group chat";
+		const head = `${theme.fg("accent", "✉")} ${summary}`;
+		if (options.expanded) return new Text(`${head}\n${theme.fg("dim", body)}`, options.outputPad, 0);
+		return new Text(head, options.outputPad, 0);
 	});
 }
 

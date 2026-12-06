@@ -437,6 +437,49 @@ export class GroupChat {
 	}
 
 	/**
+	 * The `/intercom group` subcommands. `say` gets the text of the matching tool result.
+	 * `read` shows the latest posts to the person only: it marks nothing seen and appends no
+	 * record, because a person having looked is not the model having looked.
+	 */
+	async command(args: string, say: (text: string, level?: "info" | "warning" | "error") => void): Promise<void> {
+		const usage = "usage: /intercom group [join <group> | leave <group> | post <group> <message> | read <group>]";
+		const show = (r: GroupResult) => say(r.text, r.isError ? "error" : "info");
+		// Cut off one word at a time: a post keeps its own spacing and newlines.
+		const split = (text: string): [string, string] => {
+			const edge = text.search(/\s/);
+			return edge === -1 ? [text, ""] : [text.slice(0, edge), text.slice(edge + 1)];
+		};
+		const trimmed = args.trim();
+		try {
+			if (!trimmed) return show(await this.list());
+			const [sub, rest] = split(trimmed);
+			const [group, text] = split(rest.trimStart());
+			if (sub === "join" && group) return show(await this.join(group));
+			if (sub === "leave" && group) return show(await this.leave(group));
+			if (sub === "post" && group && text.trim()) return show(await this.post(group, text));
+			if (sub === "read" && group) {
+				const norm = normalizeGroupName(group);
+				if (!norm.ok) return say(norm.error, "error");
+				const keys = await listGroupKeys(this.host.root, norm.name);
+				const picked = keys.slice(-READ_DEFAULT);
+				const items: GroupMessage[] = [];
+				for (const key of picked) {
+					try {
+						const got = await readGroupMessage(this.host.root, norm.name, key);
+						if (got !== "missing" && got !== "bad") items.push(got);
+					} catch (error) {
+						this.host.reportError(error);
+					}
+				}
+				return say(groupReadText(items, keys.length - picked.length));
+			}
+			say(usage, "warning");
+		} catch (error) {
+			say(error instanceof Error ? error.message : String(error), "error");
+		}
+	}
+
+	/**
 	 * Read the posts of `groups` this session has not looked at yet into the book. True when
 	 * an unread count changed. A transient read error leaves the key for the next poll.
 	 */
