@@ -8,6 +8,7 @@ import {
 	groupPostText,
 	groupReadText,
 	groupStatusSuffix,
+	groupUnreadText,
 	inboundContent,
 	listText,
 	peerLine,
@@ -242,12 +243,132 @@ test("digestText truncates one post past 4096 characters", () => {
 	assert.ok(!text.includes("x".repeat(4097)));
 });
 
+/** How many lines of `text` start with `marker`: the posts a digest shows. */
+function shownIn(text: string, marker: string): number {
+	return text.split("\n").filter((line) => line.startsWith(marker)).length;
+}
+
 test("digestText omits the oldest past 32768 characters but marks every message seen", () => {
 	const items = Array.from({ length: 20 }, (_, i) => gmsg("design", String(i).padStart(2, "0"), "y".repeat(3000)));
 	const { text, seen } = digestText(items);
 	assert.ok(text.length <= 32768);
-	assert.match(text, /\(\d+ earlier posts omitted; use intercom_group\(\{ action: "read", group: "design", history: 20 \}\) to see them\)/);
+	const shown = shownIn(text, "[10:15 planner]");
+	const omitted = 20 - shown;
+	assert.ok(omitted > 1 && shown > 1, `shown ${shown}`);
+	// The read the line suggests starts right below the oldest post shown and covers exactly the omitted ones.
+	const oldest = items[omitted].key;
+	assert.ok(
+		text.includes(
+			`\n#design\n(${omitted} earlier posts omitted; use intercom_group({ action: "read", group: "design", history: ${omitted}, before: "${oldest}" }) to see them)\n[10:15 planner] y`,
+		),
+		text.slice(0, 1200),
+	);
+	// As full as the budget allows: one more post would not fit.
+	assert.ok(text.length + 3000 > 32768);
 	assert.equal(seen.design.length, 20);
+});
+
+test("digestText says 1 earlier post, singular", () => {
+	const items = Array.from({ length: 11 }, (_, i) => gmsg("design", String(i).padStart(2, "0"), "y".repeat(3000)));
+	const { text } = digestText(items);
+	assert.ok(
+		text.includes(
+			`(1 earlier post omitted; use intercom_group({ action: "read", group: "design", history: 1, before: "${items[1].key}" }) to see them)`,
+		),
+		text.slice(0, 1200),
+	);
+});
+
+test("digestText: a group with every post omitted gets the read line without before", () => {
+	const old = Array.from({ length: 5 }, (_, i) => gmsg("alpha", `a${i}`, "z".repeat(3000), { sentAt: "2026-12-06T09:00:00.000Z" }));
+	const recent = Array.from({ length: 12 }, (_, i) => gmsg("beta", `b${String(i).padStart(2, "0")}`, "w".repeat(3000)));
+	const { text, seen } = digestText([...old, ...recent]);
+	assert.ok(text.length <= 32768);
+	assert.ok(
+		text.includes('\n#alpha\n(5 earlier posts omitted; use intercom_group({ action: "read", group: "alpha", history: 5 }) to see them)\n\n#beta\n'),
+		text.slice(0, 1200),
+	);
+	const shown = shownIn(text, "[10:15 planner]");
+	const omittedBeta = 12 - shown;
+	assert.ok(
+		text.includes(
+			`(${omittedBeta} earlier post${omittedBeta === 1 ? "" : "s"} omitted; use intercom_group({ action: "read", group: "beta", history: ${omittedBeta}, before: "${recent[omittedBeta].key}" }) to see them)`,
+		),
+	);
+	assert.equal(seen.alpha.length + seen.beta.length, 17);
+});
+
+test("digestText of a big backlog is linear: 2000 posts of 2 KB within the cap, fast", () => {
+	const items = Array.from({ length: 2000 }, (_, i) => gmsg("design", String(i).padStart(4, "0"), "q".repeat(2048)));
+	const started = performance.now();
+	const { text, seen } = digestText(items);
+	const took = performance.now() - started;
+	assert.ok(took < 500, `took ${took} ms`);
+	assert.ok(text.length <= 32768);
+	const shown = shownIn(text, "[10:15 planner]");
+	const omitted = 2000 - shown;
+	// history never asks for more than read gives in one call.
+	assert.ok(
+		text.includes(
+			`(${omitted} earlier posts omitted; use intercom_group({ action: "read", group: "design", history: 50, before: "${items[omitted].key}" }) to see them)`,
+		),
+	);
+	assert.equal(seen.design.length, 2000);
+});
+
+test("groupReadText keeps the newest posts that fit 32768 characters and pages back by key", () => {
+	const keys = Array.from({ length: 30 }, (_, i) => `k${String(i).padStart(2, "0")}`);
+	const posts = keys.slice(-10).map((key) => ({ ...gmsg("design", key, "p".repeat(10000)), key }));
+	const out = groupReadText(posts, keys);
+	assert.ok(out.text.length <= 32768);
+	assert.equal(out.shown, 3);
+	assert.equal(out.oldestKey, "k27");
+	assert.equal(out.more, 27);
+	assert.ok(out.text.startsWith("#design [10:15 planner] ppp"));
+	assert.ok(out.text.endsWith('\n(27 older posts not shown; read again with before: "k27")'));
+
+	const small = keys.slice(-10).map((key) => ({ ...gmsg("design", key, `text ${key}`), key }));
+	const all = groupReadText(small, keys);
+	assert.equal(all.shown, 10);
+	assert.equal(all.text.split("\n")[0], "#design [10:15 planner] text k20");
+	assert.ok(all.text.endsWith('\n(20 older posts not shown; read again with before: "k20")'));
+
+	const one = groupReadText(small, keys.slice(19));
+	assert.ok(one.text.endsWith('\n(1 older post not shown; read again with before: "k20")'));
+
+	const first = groupReadText(small.slice(0, 2), keys.slice(20, 22));
+	assert.equal(first.more, 0);
+	assert.equal(first.text, "#design [10:15 planner] text k20\n#design [10:15 planner] text k21");
+	assert.equal(groupReadText([], []).text, "no new posts.");
+});
+
+test("groupReadText always returns at least one post", () => {
+	const huge = [{ ...gmsg("design", "k1", "h".repeat(40000)), key: "k1" }];
+	const out = groupReadText(huge, ["k0", "k1"]);
+	assert.equal(out.shown, 1);
+	assert.ok(out.text.endsWith('(1 older post not shown; read again with before: "k1")'));
+});
+
+test("groupUnreadText keeps the oldest posts that fit and says what is left per group", () => {
+	const design = Array.from({ length: 10 }, (_, i) => gmsg("design", `d${i}`, "u".repeat(10000)));
+	const alpha = [gmsg("alpha", "a0", "late", { sentAt: "2026-12-06T11:00:00.000Z" })];
+	const out = groupUnreadText([...design, ...alpha]);
+	assert.ok(out.text.length <= 32768);
+	assert.equal(out.shown, 3);
+	assert.ok(out.text.startsWith("#design [10:15 planner] uuu"));
+	assert.ok(
+		out.text.endsWith(
+			"\n(1 more unread in #alpha; call intercom_group read again)\n(7 more unread in #design; call intercom_group read again)",
+		),
+		out.text.slice(-300),
+	);
+	assert.equal(out.left, 8);
+
+	const few = groupUnreadText([gmsg("design", "1", "hi"), gmsg("design", "2", "there")]);
+	assert.equal(few.text, "#design [10:15 planner] hi\n#design [10:15 planner] there");
+	assert.equal(few.shown, 2);
+	assert.equal(few.left, 0);
+	assert.equal(groupUnreadText([]).text, "no new posts.");
 });
 
 test("groupStatusSuffix lists groups with unread and marks a pause", () => {
@@ -304,7 +425,6 @@ test("group list, join, post, and read text", () => {
 		"Posted to #design (members: planner online, exec-b exited). Members see group posts when they are idle, usually within minutes; use intercom send for anything a session must see now.",
 	);
 	assert.ok(groupPostText("design", [], true).startsWith("Joined #design. Posted to #design (no other members yet)."));
-	assert.equal(groupReadText([], 0), "no new posts.");
-	const read = groupReadText([gmsg("design", "1", "full text").msg], 2);
-	assert.equal(read, "#design [10:15 planner] full text\n(2 older posts not shown)");
+	const read = groupReadText([{ ...gmsg("design", "1", "full text"), key: "k2" }], ["k0", "k1", "k2"]);
+	assert.equal(read.text, '#design [10:15 planner] full text\n(2 older posts not shown; read again with before: "k2")');
 });

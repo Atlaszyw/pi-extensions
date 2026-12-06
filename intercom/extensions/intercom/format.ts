@@ -149,7 +149,10 @@ export function statusText(opts: {
 	return lines.join("\n");
 }
 
+/** `totalChars` caps a digest and the text of one `read` alike. */
 export const DIGEST_LIMITS = { itemChars: 4096, totalChars: 32768 } as const;
+/** The most posts one `read` with history returns; a digest never suggests more. */
+export const READ_MAX_HISTORY = 50;
 
 function postWho(msg: GroupMessage): string {
 	return `${msg.sentAt.slice(11, 16)} ${msg.from.name ?? msg.from.id.slice(0, 8)}`;
@@ -160,10 +163,68 @@ function clip(text: string, group: string): string {
 	return `${text.slice(0, DIGEST_LIMITS.itemChars)} … (truncated; intercom_group read #${group} with history to see all of it)`;
 }
 
+type Notice = (group: string, left: number, edge: string | undefined) => string | undefined;
+
+interface Line {
+	group: string;
+	key: string;
+	line: string;
+}
+
+/**
+ * Which of `items` (oldest first) fit in `budget` characters: one run from the end `keep` names,
+ * never empty unless `items` is. `fixed` is the length of everything the choice does not change;
+ * each kept item costs its line plus a newline, and so does each group's `notice`, written from how
+ * many of the group's items are left out and the key of its kept item nearest to them (undefined
+ * while none is kept). Adding an item changes only its own group's notice, so this is linear.
+ */
+function fitBudget(
+	items: Line[],
+	keep: "newest" | "oldest",
+	fixed: number,
+	budget: number,
+	notice: Notice,
+): { from: number; to: number; left: Map<string, number>; edge: Map<string, string> } {
+	const left = new Map<string, number>();
+	for (const item of items) left.set(item.group, (left.get(item.group) ?? 0) + 1);
+	const edge = new Map<string, string>();
+	const cost = (group: string): number => {
+		const line = notice(group, left.get(group) ?? 0, edge.get(group));
+		return line === undefined ? 0 : line.length + 1;
+	};
+	let total = fixed;
+	for (const group of left.keys()) total += cost(group);
+	let kept = 0;
+	for (; kept < items.length; kept++) {
+		const item = items[keep === "newest" ? items.length - 1 - kept : kept];
+		const wasLeft = left.get(item.group) ?? 0;
+		const wasEdge = edge.get(item.group);
+		const before = cost(item.group);
+		left.set(item.group, wasLeft - 1);
+		edge.set(item.group, item.key);
+		const next = total - before + cost(item.group) + item.line.length + 1;
+		if (kept > 0 && next > budget) {
+			left.set(item.group, wasLeft);
+			if (wasEdge === undefined) edge.delete(item.group);
+			else edge.set(item.group, wasEdge);
+			break;
+		}
+		total = next;
+	}
+	return keep === "newest"
+		? { from: items.length - kept, to: items.length, left, edge }
+		: { from: 0, to: kept, left, edge };
+}
+
+function plural(n: number, one: string, many: string): string {
+	return `${n} ${n === 1 ? one : many}`;
+}
+
 /**
  * One wake's worth of group posts for the model. `unread` is already ordered by sentAt then id;
  * groups are laid out by name and keep that order inside. When the whole thing is too long the
  * oldest posts are dropped first, but `seen` still lists every post so none comes back as unread.
+ * Each group with posts dropped says how to read them: the posts just before the oldest one shown.
  */
 export function digestText(unread: Unread[]): { text: string; seen: Record<string, string[]>; summary: string } {
 	const seen: Record<string, string[]> = {};
@@ -181,33 +242,31 @@ export function digestText(unread: Unread[]): { text: string; seen: Record<strin
 		"If a post asks you to do substantial work, confirm with its sender through intercom send before starting.",
 	].join("\n");
 
-	const render = (from: number): string => {
-		const omitted = new Map<string, number>();
-		for (let i = 0; i < from; i++) omitted.set(unread[i].group, (omitted.get(unread[i].group) ?? 0) + 1);
-		const sections: string[] = [];
-		for (const name of names) {
-			const lines = [`#${name}`];
-			const n = omitted.get(name) ?? 0;
-			if (n > 0) {
-				lines.push(
-					`(${n} earlier posts omitted; use intercom_group({ action: "read", group: "${name}", history: 20 }) to see them)`,
-				);
-			}
-			for (let i = from; i < unread.length; i++) {
-				const item = unread[i];
-				if (item.group === name) lines.push(`[${postWho(item.msg)}] ${clip(item.msg.text, name)}`);
-			}
-			sections.push(lines.join("\n"));
-		}
-		return `${head}\n\n${sections.join("\n\n")}`;
-	};
-
-	let from = 0;
-	let text = render(0);
-	while (text.length > DIGEST_LIMITS.totalChars && from < unread.length - 1) {
-		from++;
-		text = render(from);
+	// Every post of a group fell out: there is no post to page back from, and the newest posts of
+	// the group are the omitted ones.
+	const omitted: Notice = (group, left, edge) =>
+		left > 0
+			? `(${plural(left, "earlier post", "earlier posts")} omitted; use intercom_group({ action: "read", group: "${group}", history: ${Math.min(left, READ_MAX_HISTORY)}${edge === undefined ? "" : `, before: "${edge}"`} }) to see them)`
+			: undefined;
+	const lines = unread.map((item) => ({
+		group: item.group,
+		key: item.key,
+		line: `[${postWho(item.msg)}] ${clip(item.msg.text, item.group)}`,
+	}));
+	// The head, then per group a blank line and its "#name" heading; posts and notices add their own newline.
+	const fixed = head.length + names.reduce((sum, name) => sum + 3 + name.length, 0);
+	const fit = fitBudget(lines, "newest", fixed, DIGEST_LIMITS.totalChars, omitted);
+	const shown = new Map<string, string[]>();
+	for (const item of lines.slice(fit.from, fit.to)) {
+		const list = shown.get(item.group) ?? [];
+		list.push(item.line);
+		shown.set(item.group, list);
 	}
+	const sections = names.map((name) => {
+		const notice = omitted(name, fit.left.get(name) ?? 0, fit.edge.get(name));
+		return [`#${name}`, ...(notice === undefined ? [] : [notice]), ...(shown.get(name) ?? [])].join("\n");
+	});
+	const text = `${head}\n\n${sections.join("\n\n")}`;
 
 	const first = unread[0];
 	const firstLine = first ? first.msg.text.split("\n")[0].slice(0, 100) : "";
@@ -254,11 +313,66 @@ export function groupPostText(
 	);
 }
 
-export function groupReadText(items: GroupMessage[], more: number): string {
-	if (items.length === 0) return "no new posts.";
-	const lines = items.map((m) => `#${m.group} [${postWho(m)}] ${m.text}`);
-	if (more > 0) lines.push(`(${more} older posts not shown)`);
-	return lines.join("\n");
+/** A group post as `read` hands it over: the key it pages by, and the message. */
+export interface ReadPost {
+	group: string;
+	key: string;
+	msg: GroupMessage;
+}
+
+function readLine(post: ReadPost): string {
+	return `#${post.group} [${postWho(post.msg)}] ${post.msg.text}`;
+}
+
+/**
+ * `read` with history, and `/intercom group read`: the newest of `posts` (one group, oldest
+ * first) that fit the read budget, each in full. `keys` is every key of the group the read could
+ * reach, sorted; the last line counts those older than the oldest post shown and names its key,
+ * the `before` of the next page.
+ */
+export function groupReadText(
+	posts: ReadPost[],
+	keys: string[],
+): { text: string; shown: number; more: number; oldestKey?: string } {
+	if (posts.length === 0) return { text: "no new posts.", shown: 0, more: 0 };
+	const index = new Map(keys.map((key, i) => [key, i]));
+	const older = (key: string) => index.get(key) ?? 0;
+	const moreLine: Notice = (_group, _left, edge) => {
+		if (edge === undefined) return undefined;
+		const n = older(edge);
+		return n > 0 ? `(${plural(n, "older post", "older posts")} not shown; read again with before: "${edge}")` : undefined;
+	};
+	const lines = posts.map((post) => ({ group: post.group, key: post.key, line: readLine(post) }));
+	// Lines joined by newlines: each pays for one, and the first needs none.
+	const fit = fitBudget(lines, "newest", -1, DIGEST_LIMITS.totalChars, moreLine);
+	const oldest = posts[fit.from];
+	const out = lines.slice(fit.from).map((item) => item.line);
+	const notice = moreLine(oldest.group, 0, oldest.key);
+	if (notice !== undefined) out.push(notice);
+	return { text: out.join("\n"), shown: fit.to - fit.from, more: older(oldest.key), oldestKey: oldest.key };
+}
+
+/**
+ * `read` without history: the oldest of `posts` (ordered by sentAt then id, any groups) that fit
+ * the read budget, each in full, then one line per group that still has unread posts. `left` is
+ * how many posts in all were not shown.
+ */
+export function groupUnreadText(posts: ReadPost[]): { text: string; shown: number; left: number } {
+	if (posts.length === 0) return { text: "no new posts.", shown: 0, left: 0 };
+	const leftLine: Notice = (group, left) =>
+		left > 0 ? `(${left} more unread in #${group}; call intercom_group read again)` : undefined;
+	const lines = posts.map((post) => ({ group: post.group, key: post.key, line: readLine(post) }));
+	const fit = fitBudget(lines, "oldest", -1, DIGEST_LIMITS.totalChars, leftLine);
+	const out = lines.slice(0, fit.to).map((item) => item.line);
+	let left = 0;
+	for (const group of [...fit.left.keys()].sort()) {
+		const n = fit.left.get(group) ?? 0;
+		const line = leftLine(group, n, undefined);
+		if (line === undefined) continue;
+		out.push(line);
+		left += n;
+	}
+	return { text: out.join("\n"), shown: fit.to, left };
 }
 
 export function groupStatusSuffix(counts: Map<string, number>, paused: boolean): string {

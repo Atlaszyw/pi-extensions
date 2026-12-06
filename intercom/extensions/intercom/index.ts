@@ -852,6 +852,7 @@ interface GroupToolParams {
 	group?: string;
 	message?: string;
 	history?: number;
+	before?: string;
 }
 
 function result(text: string, details: Record<string, unknown>, isError = false) {
@@ -1065,6 +1066,9 @@ function install(pi: ExtensionAPI, session: Session): void {
 					description: "For read with a group: the last N posts of that group, read or not.",
 				}),
 			),
+			before: Type.Optional(
+				Type.String({ description: "with history: only posts older than this post key, for paging back" }),
+			),
 		}),
 		async execute(_toolCallId, raw) {
 			const s = session.current;
@@ -1094,7 +1098,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 						r = await groups.post(p.group, p.message);
 						break;
 					case "read":
-						r = await groups.read(p.group, p.history);
+						r = await groups.read(p.group, p.history, p.before);
 						break;
 					default:
 						return need(`unknown action: ${String(p.action)}`);

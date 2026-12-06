@@ -19,13 +19,16 @@ import {
 	type GroupRecord,
 } from "./digest.ts";
 import {
+	READ_MAX_HISTORY,
 	digestText,
 	groupJoinText,
 	groupListText,
 	groupPostText,
 	groupReadText,
 	groupStatusSuffix,
+	groupUnreadText,
 	type GroupSummary,
+	type ReadPost,
 } from "./format.ts";
 import {
 	GROUP_LIMITS,
@@ -49,7 +52,6 @@ export const GROUP_STATE_ENTRY = "intercom-group-state";
 /** Stat-ing every post of every group on NFS is heavy; once per this period is enough for a 7-day retention. */
 const CLEANUP_EVERY_MS = 10 * 60_000;
 const READ_DEFAULT = 20;
-const READ_MAX = 50;
 
 export interface GroupHost {
 	pi: ExtensionAPI;
@@ -375,32 +377,40 @@ export class GroupChat {
 	}
 
 	/**
-	 * With a group and `history` (or a group this session is not in): the last `history`
-	 * posts, read or not. With a joined group: its unread posts. Without a group: the unread
-	 * posts of every joined group. What a joined group returns is recorded as seen.
+	 * With a group and `history` (or a group this session is not in): the latest posts, read or
+	 * not, the newest first to fit the read budget; `before` pages back from a key the last read
+	 * named. With a joined group: its unread posts. Without a group: the unread posts of every
+	 * joined group. Unread posts are returned oldest first, as many as fit, and only what is
+	 * returned is marked and recorded as seen, so the rest comes with the next read.
 	 */
-	async read(input: string | undefined, history: number | undefined): Promise<GroupResult> {
-		const root = this.host.root;
-		let items: { group: string; key: string; msg: GroupMessage }[];
-		let more = 0;
+	async read(input: string | undefined, history: number | undefined, before?: string): Promise<GroupResult> {
 		let group: string | undefined;
-
 		if (input !== undefined && input.trim() !== "") {
 			const norm = normalizeGroupName(input);
 			if (!norm.ok) return failure("read", norm.error);
 			group = norm.name;
 		}
+		const from = before !== undefined && before !== "" ? before : undefined;
+		if (history !== undefined && group === undefined) return failure("read", "history needs group");
+		if (from !== undefined && history === undefined) return failure("read", "before needs history");
 
+		let text: string;
+		let items: ReadPost[];
+		let more: number;
+		let oldest: string | undefined;
 		if (group !== undefined && (history !== undefined || !this.book.isJoined(group))) {
-			const want = Number.isFinite(history) ? Math.min(Math.max(Math.floor(history as number), 1), READ_MAX) : READ_DEFAULT;
-			const latest = await this.latest(group, want);
-			items = latest.items;
-			more = latest.more;
+			const want = Number.isFinite(history)
+				? Math.min(Math.max(Math.floor(history as number), 1), READ_MAX_HISTORY)
+				: READ_DEFAULT;
+			({ text, items, more, oldestKey: oldest } = await this.latest(group, want, from));
 		} else {
-			const groups = group !== undefined ? [group] : this.book.joined();
 			// Pick up what arrived since the last poll; a batch session does not poll at all.
-			await this.scan(groups);
-			items = this.book.unread(group);
+			await this.scan(group !== undefined ? [group] : this.book.joined());
+			const unread = this.book.unread(group);
+			const out = groupUnreadText(unread);
+			text = out.text;
+			items = unread.slice(0, out.shown);
+			more = out.left;
 		}
 
 		const byGroup = new Map<string, string[]>();
@@ -418,17 +428,32 @@ export class GroupChat {
 		if (byGroup.size > 0) this.host.refreshStatus();
 
 		return {
-			text: groupReadText(items.map((item) => item.msg), more),
-			details: { action: "read", ...(group !== undefined ? { group } : {}), count: items.length, more },
+			text,
+			details: {
+				action: "read",
+				...(group !== undefined ? { group } : {}),
+				count: items.length,
+				more,
+				...(oldest !== undefined && more > 0 ? { oldest } : {}),
+			},
 		};
 	}
 
-	/** The last `want` posts of a group, read or not, and how many older ones are left out. Marks nothing. */
-	private async latest(group: string, want: number): Promise<{ items: { group: string; key: string; msg: GroupMessage }[]; more: number }> {
-		const keys = await listGroupKeys(this.host.root, group);
-		const picked = keys.slice(-want);
-		const items: { group: string; key: string; msg: GroupMessage }[] = [];
-		for (const key of picked) {
+	/**
+	 * The last `want` posts of a group older than `before` (all of them without it), read or not,
+	 * cut to the newest that fit the read budget. Returns the text, the posts it shows, how many
+	 * older ones are left out, and the key of the oldest shown, which pages further back. Marks nothing.
+	 */
+	private async latest(
+		group: string,
+		want: number,
+		before?: string,
+	): Promise<{ text: string; items: ReadPost[]; more: number; oldestKey?: string }> {
+		// `before` is only ever compared with listed keys, never put into a path.
+		let keys = await listGroupKeys(this.host.root, group);
+		if (before !== undefined) keys = keys.filter((key) => key < before);
+		const posts: ReadPost[] = [];
+		for (const key of keys.slice(-want)) {
 			let got: GroupMessage | "missing" | "bad";
 			try {
 				got = await readGroupMessage(this.host.root, group, key);
@@ -438,9 +463,10 @@ export class GroupChat {
 				continue;
 			}
 			if (got === "missing" || got === "bad") continue;
-			items.push({ group, key, msg: got });
+			posts.push({ group, key, msg: got });
 		}
-		return { items, more: keys.length - picked.length };
+		const out = groupReadText(posts, keys);
+		return { text: out.text, items: posts.slice(posts.length - out.shown), more: out.more, oldestKey: out.oldestKey };
 	}
 
 	/**
@@ -467,8 +493,7 @@ export class GroupChat {
 			if (sub === "read" && group) {
 				const norm = normalizeGroupName(group);
 				if (!norm.ok) return say(norm.error, "error");
-				const latest = await this.latest(norm.name, READ_DEFAULT);
-				return say(groupReadText(latest.items.map((item) => item.msg), latest.more));
+				return say((await this.latest(norm.name, READ_DEFAULT)).text);
 			}
 			say(usage, "warning");
 		} catch (error) {
