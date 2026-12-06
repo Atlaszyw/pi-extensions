@@ -7,6 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createNetServer } from "node:net";
@@ -62,7 +63,7 @@ const server = createServer((req, res) => {
 		const last = body.messages?.at(-1) ?? {};
 		const lastText = textOf(last.content);
 		const allText = (body.messages ?? []).map((m) => textOf(m.content)).join("\n");
-		requests.push({ role: last.role, last: lastText, tools: body.tools?.length ?? 0 });
+		requests.push({ role: last.role, last: lastText, all: allText, tools: body.tools?.length ?? 0 });
 		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
 		const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
 		const reply = (text) =>
@@ -102,7 +103,7 @@ const server = createServer((req, res) => {
 		}
 		let address = ADDRESS.exec(lastText);
 		const injected = lastText.includes("another pi agent session");
-		if (last.role === "user" && lastText.includes("are waiting above")) {
+		if (last.role === "user" && lastText.includes("are waiting above") && allText.includes("PING")) {
 			// The catch-up wake: the held message is already in context, so answer its sender.
 			const senders = [...allText.matchAll(/address: (\S+)/g)];
 			const back = senders.at(-1)?.[1];
@@ -1089,6 +1090,87 @@ test("an old process cannot push out the one that took over", async () => {
 		assert.equal(injectedHello(b), 1, "a session that yielded receives nothing more");
 	} finally {
 		await a.stop();
+		await b.stop();
+	}
+});
+
+/** Put a message from a peer that is not running into a session's inbox, the way a sender does. */
+function dropInto(cwd, toId, text) {
+	const dir = join(intercomRoot(cwd), "inbox", toId);
+	mkdirSync(dir, { recursive: true });
+	const id = randomUUID();
+	const msg = {
+		v: 1,
+		id,
+		kind: "send",
+		from: { id: "aaaaaaaa-0000-4000-8000-000000000000", name: "feeder", host: "elsewhere" },
+		to: toId,
+		text,
+		sentAt: new Date().toISOString(),
+	};
+	writeFileSync(join(dir, `.tmp-${id}`), JSON.stringify(msg));
+	renameSync(join(dir, `.tmp-${id}`), join(dir, `${id}.json`));
+}
+
+const TASKS = [1, 2, 3, 4, 5, 6].map((k) => `TASK ${k}`);
+
+test("a burst to a busy session lands in its turn once each, and is not held", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_WAKE_MAX: "3", PI_INTERCOM_WAKE_WINDOW_MS: "3000" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("first turn, so the session is saved");
+		const bDir = join(cwd, ".sessions-b");
+		const id = registrationOf(cwd, b.pid).id;
+		const n0 = requests.length;
+		const busy = b.prompt("SLOWLLM now").catch(() => {});
+		await eventually(() => requests.slice(n0).some((r) => r.last.includes("SLOWLLM")), 15000, "b's slow request");
+		for (const task of TASKS) {
+			dropInto(cwd, id, task);
+			await sleep(100);
+		}
+		await busy;
+		await eventually(() => TASKS.every((t) => recordedIntercom(bDir, t).length >= 1), 15000, "every task in b's record");
+		await sleep(500);
+		for (const t of TASKS) assert.equal(recordedIntercom(bDir, t).length, 1, `${t} recorded exactly once`);
+		assert.equal(b.injected().filter((m) => m.text.includes("This session has woken you")).length, 0, "nothing held while busy");
+		// The tasks reached the record at the end of the slow turn; one more round shows them to the model.
+		assert.ok(requests.slice(n0).some((r) => !r.last.includes("SLOWLLM") && r.all.includes("TASK 6")), "the model saw the tasks");
+		assert.deepEqual(readdirSync(join(intercomRoot(cwd), "inbox", id)), [], "the inbox is empty");
+	} finally {
+		await b.stop();
+	}
+});
+
+test("a peer that wakes an idle session too often is caught up, not stalled", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_WAKE_MAX: "3", PI_INTERCOM_WAKE_WINDOW_MS: "3000" };
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await b.prompt("first turn, so the session is saved");
+		const bDir = join(cwd, ".sessions-b");
+		const id = registrationOf(cwd, b.pid).id;
+		const n0 = requests.length;
+		// One task every 600 ms: b answers each in well under that, so every one finds b idle and
+		// would wake it. The fourth to sixth exceed the budget of three per window and are held.
+		for (const task of TASKS) {
+			await eventually(() => registrationOf(cwd, b.pid)?.status === "idle", 5000, `b to be idle before ${task}`);
+			dropInto(cwd, id, task);
+			await sleep(600);
+		}
+		await eventually(() => TASKS.every((t) => recordedIntercom(bDir, t).length >= 1), 15000, "every task in b's record");
+		await eventually(
+			() => requests.slice(n0).some((r) => r.last.includes("are waiting above") && r.all.includes("TASK 6")),
+			15000,
+			"a catch-up round that shows the model the last task",
+		);
+		await sleep(500);
+		for (const t of TASKS) assert.equal(recordedIntercom(bDir, t).length, 1, `${t} recorded exactly once`);
+		assert.ok(b.injected().some((m) => m.text.includes("This session has woken you")), "some tasks were held");
+		assert.ok(b.injected().some((m) => m.customType === "intercom-wake"), "a catch-up wake happened");
+		const notices = b.events.filter((m) => m.type === "extension_ui_request" && m.method === "notify").map((m) => m.message ?? "");
+		assert.ok(!notices.some((t) => t.includes("paused")), `not paused: ${JSON.stringify(notices)}`);
+	} finally {
 		await b.stop();
 	}
 });
