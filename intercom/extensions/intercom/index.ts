@@ -1121,7 +1121,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		void writeReg(session, { status: "busy" });
 	});
 
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (event) => {
 		const s = session.current;
 		if (!s || s.stopped) return;
 		s.running = false;
@@ -1141,9 +1141,10 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
 		}
 		void writeReg(session, { status: "idle" });
-		// Group posts that piled up during the turn go out now if their batch is ready; a turn
-		// requested here starts after every settled handler has run.
-		s.groups?.deliverIfDue();
+		// Group posts that piled up during the turn go out now if their batch is ready, unless the
+		// user just stopped the run with Esc. A turn requested here starts after every settled
+		// handler has run.
+		s.groups?.settled(event.aborted === true);
 	});
 
 	// A message that only reached the record at the very end of the run was never seen by the

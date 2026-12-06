@@ -28,6 +28,7 @@ import {
 	type GroupSummary,
 } from "./format.ts";
 import {
+	GROUP_LIMITS,
 	cleanupGroup,
 	ensureGroup,
 	listGroupKeys,
@@ -97,6 +98,11 @@ export class GroupChat {
 	/** True while a poll is in flight: a stuck NFS read must not pile polls up. */
 	private polling = false;
 	private lastCleanupAt = Number.NEGATIVE_INFINITY;
+	/**
+	 * The last run ended with Esc: no digest starts a turn until the user types or a later run
+	 * settles normally. Unread posts keep counting; the status line does not change.
+	 */
+	private afterAbort = false;
 
 	constructor(host: GroupHost, opts: { pollMs: number; timing: DigestTiming; now?: () => number }) {
 		this.host = host;
@@ -178,7 +184,7 @@ export class GroupChat {
 	 */
 	deliverIfDue(): void {
 		const host = this.host;
-		if (host.stopped() || host.print || !host.idle()) return;
+		if (host.stopped() || host.print || this.afterAbort || !host.idle()) return;
 		const unread = this.book.unread();
 		if (!this.scheduler.decide(unread.map((u) => u.arrivedAt)).due) return;
 
@@ -205,8 +211,19 @@ export class GroupChat {
 		host.refreshStatus();
 	}
 
-	/** The user typed something: group wakes count from zero again and a pause ends. */
+	/**
+	 * A run settled. One the user stopped with Esc is not followed by a digest, the same rule
+	 * point-to-point delivery keeps; a run that ends normally lifts that again. Otherwise this
+	 * is the moment posts that piled up during the turn go out.
+	 */
+	settled(aborted: boolean): void {
+		this.afterAbort = aborted;
+		this.deliverIfDue();
+	}
+
+	/** The user typed something: group wakes count from zero again, and a pause or an Esc hold ends. */
 	userTyped(): void {
+		this.afterAbort = false;
 		const wasPaused = this.scheduler.isPaused();
 		this.scheduler.userTyped();
 		if (wasPaused) this.host.refreshStatus();
@@ -294,6 +311,15 @@ export class GroupChat {
 		const norm = normalizeGroupName(input);
 		if (!norm.ok) return failure("post", norm.error);
 		if (!text.trim()) return failure("post", "post needs a message.");
+		// Checked before the auto-join: an oversized post must leave no trace. Same text as
+		// writeGroupMessage, which still enforces the limit itself.
+		const bytes = Buffer.byteLength(text, "utf8");
+		if (bytes > GROUP_LIMITS.textBytes) {
+			return failure(
+				"post",
+				`group message is ${bytes} bytes; the limit is ${GROUP_LIMITS.textBytes} bytes (16 KiB). Write long text into a file in the project and post its path.`,
+			);
+		}
 		const group = norm.name;
 		let autoJoined = false;
 		if (!this.book.isJoined(group)) {
