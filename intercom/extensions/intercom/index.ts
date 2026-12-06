@@ -237,9 +237,9 @@ function acceptIncoming(s: State): boolean {
 	// isIdle() is also false while pi compacts: nothing is streaming then, so a steered message
 	// would be dropped with the queue. Leave the mail for after the compaction.
 	if (!s.ctx.isIdle() && !s.running) return false;
-	// A print-mode session takes mail only while it runs a turn; otherwise the job is about to
-	// exit and nothing would read the message.
-	if (s.reg.mode === "print") return s.running;
+	// A print-mode session takes mail only while it is really mid-turn; otherwise the job is
+	// about to exit and nothing would read the message.
+	if (s.reg.mode === "print") return s.running && !s.ctx.isIdle();
 	return true;
 }
 
@@ -247,14 +247,25 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
-	// A batch session that is not running a turn is about to exit: waking it would keep the job
-	// alive, and nothing would answer. Throwing hands the file back for its next run.
-	if (s.reg.mode === "print" && !s.running) {
-		throw new Error("this batch session is not running; the message stays in its inbox");
-	}
-	// Compaction: nothing is streaming, but nothing will read a message either yet.
-	if (!s.running && !s.ctx.isIdle()) {
+	// pi's own notion of "a turn is running" is the pair of flags below. agent_settled sets
+	// _isAgentRunActive=false before it awaits the handlers, so during that window isIdle() is
+	// already true while our agent_start/agent_settled flag is still set. Three cases follow:
+	// - running and not idle: pi is mid-turn. The message is steered into pi's queue, where an
+	//   abort or a clear_queue can still drop it, so keep the file claimed (deferred) until pi
+	//   records the message (message_end) or a later settle releases it.
+	// - running but idle: the agent_settled dispatch window. pi appends the message and starts
+	//   the turn that carries it once the settled handlers return, so deliver it normally.
+	// - neither: pi compacts. Nothing streams and nothing reads a message yet, so the message
+	//   waits in its inbox (throwing hands the file back to the receiver).
+	const idle = s.ctx.isIdle();
+	if (!s.running && !idle) {
 		throw new Error("pi is busy compacting; the message stays in the inbox");
+	}
+	const busy = s.running && !idle;
+	// A batch session that is not mid-turn is about to exit: waking it would keep the job
+	// alive, and nothing would answer. Throwing hands the file back for its next run.
+	if (s.reg.mode === "print" && !busy) {
+		throw new Error("this batch session is not running; the message stays in its inbox");
 	}
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
@@ -264,10 +275,6 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
-	// "In a turn" comes from agent_start/agent_settled, because those events line up with steer
-	// semantics: a message steered before the turn ends can still be dropped with the queue.
-	// isIdle() additionally counts compaction as busy, so compaction is judged separately above.
-	const busy = s.running;
 	// Released after a dropped steer: deliver it without starting a turn, because the user may
 	// have just pressed Esc and must not be woken by it.
 	const quiet = s.quiet.has(msg.id);
