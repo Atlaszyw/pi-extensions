@@ -393,22 +393,9 @@ export class GroupChat {
 
 		if (group !== undefined && (history !== undefined || !this.book.isJoined(group))) {
 			const want = Number.isFinite(history) ? Math.min(Math.max(Math.floor(history as number), 1), READ_MAX) : READ_DEFAULT;
-			const keys = await listGroupKeys(root, group);
-			const picked = keys.slice(-want);
-			more = keys.length - picked.length;
-			items = [];
-			for (const key of picked) {
-				let got: GroupMessage | "missing" | "bad";
-				try {
-					got = await readGroupMessage(root, group, key);
-				} catch (error) {
-					// A transient read error (ESTALE, EIO) skips the post this time; it is not bad.
-					this.host.reportError(error);
-					continue;
-				}
-				if (got === "missing" || got === "bad") continue;
-				items.push({ group, key, msg: got });
-			}
+			const latest = await this.latest(group, want);
+			items = latest.items;
+			more = latest.more;
 		} else {
 			const groups = group !== undefined ? [group] : this.book.joined();
 			// Pick up what arrived since the last poll; a batch session does not poll at all.
@@ -436,6 +423,26 @@ export class GroupChat {
 		};
 	}
 
+	/** The last `want` posts of a group, read or not, and how many older ones are left out. Marks nothing. */
+	private async latest(group: string, want: number): Promise<{ items: { group: string; key: string; msg: GroupMessage }[]; more: number }> {
+		const keys = await listGroupKeys(this.host.root, group);
+		const picked = keys.slice(-want);
+		const items: { group: string; key: string; msg: GroupMessage }[] = [];
+		for (const key of picked) {
+			let got: GroupMessage | "missing" | "bad";
+			try {
+				got = await readGroupMessage(this.host.root, group, key);
+			} catch (error) {
+				// A transient read error (ESTALE, EIO) skips the post this time; it is not bad.
+				this.host.reportError(error);
+				continue;
+			}
+			if (got === "missing" || got === "bad") continue;
+			items.push({ group, key, msg: got });
+		}
+		return { items, more: keys.length - picked.length };
+	}
+
 	/**
 	 * The `/intercom group` subcommands. `say` gets the text of the matching tool result.
 	 * `read` shows the latest posts to the person only: it marks nothing seen and appends no
@@ -460,18 +467,8 @@ export class GroupChat {
 			if (sub === "read" && group) {
 				const norm = normalizeGroupName(group);
 				if (!norm.ok) return say(norm.error, "error");
-				const keys = await listGroupKeys(this.host.root, norm.name);
-				const picked = keys.slice(-READ_DEFAULT);
-				const items: GroupMessage[] = [];
-				for (const key of picked) {
-					try {
-						const got = await readGroupMessage(this.host.root, norm.name, key);
-						if (got !== "missing" && got !== "bad") items.push(got);
-					} catch (error) {
-						this.host.reportError(error);
-					}
-				}
-				return say(groupReadText(items, keys.length - picked.length));
+				const latest = await this.latest(norm.name, READ_DEFAULT);
+				return say(groupReadText(latest.items.map((item) => item.msg), latest.more));
 			}
 			say(usage, "warning");
 		} catch (error) {
