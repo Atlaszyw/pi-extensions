@@ -87,6 +87,25 @@ function memberOf(peer: Peer, group: string): boolean {
 	return peer.reg.groups?.includes(group) ?? false;
 }
 
+/**
+ * A group name exactly as normalizeGroupName produces it. Group names become directory paths
+ * (groups.ts does not guard them), so a name from the session record that is anything else,
+ * "../sessions" or "Design", must never reach the book.
+ */
+function isGroupName(value: unknown): value is string {
+	if (typeof value !== "string") return false;
+	const norm = normalizeGroupName(value);
+	return norm.ok && norm.name === value;
+}
+
+/** Digest details with only the `seen` groups that pass isGroupName; anything else as given. */
+function withValidSeen(details: unknown): unknown {
+	if (!details || typeof details !== "object") return details;
+	const seen = (details as { seen?: unknown }).seen;
+	if (!seen || typeof seen !== "object" || Array.isArray(seen)) return details;
+	return { ...details, seen: Object.fromEntries(Object.entries(seen).filter(([group]) => isGroupName(group))) };
+}
+
 export class GroupChat {
 	private readonly host: GroupHost;
 	private readonly pollMs: number;
@@ -113,15 +132,21 @@ export class GroupChat {
 		this.scheduler = new DigestScheduler(opts.timing, this.clock);
 	}
 
-	/** Replay the session record, in order: joins, leaves, reads, and delivered digests. */
+	/**
+	 * Replay the session record, in order: joins, leaves, reads, and delivered digests. The
+	 * record is a file anyone can edit, so a group name that normalizeGroupName would not
+	 * produce is skipped, in every record kind and in a digest's `seen` map.
+	 */
 	restore(entries: unknown[]): void {
 		for (const raw of entries) {
 			if (!raw || typeof raw !== "object") continue;
 			const entry = raw as { type?: unknown; customType?: unknown; data?: unknown; details?: unknown };
 			if (entry.type === "custom" && entry.customType === GROUP_STATE_ENTRY) {
+				const data = entry.data as { group?: unknown } | null | undefined;
+				if (!data || typeof data !== "object" || !isGroupName(data.group)) continue;
 				applyRecord(this.book, entry.data, this.host.selfId);
 			} else if (entry.type === "custom_message" && entry.customType === GROUP_MESSAGE_TYPE) {
-				applyDigestDetails(this.book, entry.details, this.host.selfId);
+				applyDigestDetails(this.book, withValidSeen(entry.details), this.host.selfId);
 			}
 		}
 	}
