@@ -140,7 +140,7 @@ export function completeMention(
 	const word = input.slice(start, cursor);
 	if (!word.startsWith("@")) return undefined;
 	const prefix = word.slice(1);
-	const matches = names.filter((n) => n.startsWith(prefix));
+	const matches = names.filter((n) => n.toLowerCase().startsWith(prefix.toLowerCase()));
 	if (matches.length === 0) return undefined;
 	const before = input.slice(0, start);
 	const after = input.slice(cursor);
@@ -149,7 +149,7 @@ export function completeMention(
 		return { input: text + after, cursor: text.length };
 	}
 	let common = matches[0];
-	for (const m of matches) while (!m.startsWith(common)) common = common.slice(0, -1);
+	for (const m of matches) while (!m.toLowerCase().startsWith(common.toLowerCase())) common = common.slice(0, -1);
 	if (common.length <= prefix.length) return undefined;
 	const text = `${before}@${common}`;
 	return { input: text + after, cursor: text.length };

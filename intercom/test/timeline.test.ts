@@ -115,6 +115,8 @@ test("completeMention completes the @word at the cursor from the candidates", ()
 	assert.deepEqual(completeMention("跑一下 @c", 6, n), { input: "跑一下 @carol ", cursor: 11 });
 	assert.deepEqual(completeMention("@bo", 3, n), { input: "@bob", cursor: 4 });
 	assert.equal(completeMention("@bob", 4, n), undefined);
+	assert.deepEqual(completeMention("@C", 2, n), { input: "@carol ", cursor: 7 });
+	assert.deepEqual(completeMention("@Bo", 3, n), { input: "@bob", cursor: 4 });
 	assert.equal(completeMention("@x", 2, n), undefined);
 	assert.equal(completeMention("hello", 5, n), undefined);
 	assert.equal(completeMention("@c ok", 5, n), undefined);
