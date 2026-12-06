@@ -34,7 +34,7 @@ import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry } from "./timeline.ts";
-import { outcomeText, recipientsFor, sendAsUser, skippedFor } from "./usermsg.ts";
+import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** Newest posts read from a group the first time it is seen. */
@@ -438,7 +438,9 @@ class ChatView implements Component, Focusable {
 		const terminalRows = tui.terminal.rows > 0 ? tui.terminal.rows : 24;
 		const rows = terminalRows;
 
-		const sessions = recipientsFor({ kind: "all" }, feed.tracker.peers())
+		// The top bar is the folder's roster, not the send targets: a session that exited is still
+		// listed (as ○), even though a 全体 or group send leaves it out.
+		const sessions = roster(feed.tracker.peers())
 			.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
 			.map((r) => {
 				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");

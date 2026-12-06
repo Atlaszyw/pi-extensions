@@ -10,7 +10,7 @@ import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom
 import type { Peer, PeerState } from "../extensions/intercom/peers.ts";
 import { claimMessage, listInbox } from "../extensions/intercom/store.ts";
 import type { Message, Registration } from "../extensions/intercom/store.ts";
-import { isStale, outcomeText, parseMentions, recipientsFor, sendAsUser } from "../extensions/intercom/usermsg.ts";
+import { isStale, outcomeText, parseMentions, recipientsFor, roster, sendAsUser } from "../extensions/intercom/usermsg.ts";
 
 const temps: string[] = [];
 after(() => {
@@ -70,6 +70,27 @@ const base = { host: "n1", now: () => new Date("2026-12-06T10:00:00.000Z") };
 test("recipientsFor keeps sessions without caps and marks them legacy", () => {
 	const r = recipientsFor({ kind: "all" }, [peer("a"), peer("b", { caps: undefined }), peer("c", { caps: ["log"] })]);
 	assert.deepEqual(r.map((x) => [x.id, x.legacy]), [["a", false], ["b", true], ["c", true]]);
+});
+
+test("roster lists every session for the top bar, exited ones included", () => {
+	// The window's top bar shows the folder, not the send targets: an exited session is still
+	// listed (its mark is ○), it is just not sent to by an "all" or group send.
+	const peers = [
+		peer("alice"),
+		peer("bob", {}, "exited"),
+		peer("carol", { caps: undefined }, "silent"),
+	];
+	assert.deepEqual(
+		roster(peers).map((x) => [x.label, x.state, x.legacy]),
+		[
+			["alice", "online", false],
+			["bob", "exited", false],
+			["carol", "silent", true],
+		],
+	);
+	// Same roster, same order as the peers; delivery is what filters.
+	assert.deepEqual(roster(peers).map((x) => x.id), peers.map((p) => p.reg.id));
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers).map((x) => x.id), ["alice", "carol"]);
 });
 
 test("recipientsFor: all is every session, group is its members, direct is one id", () => {

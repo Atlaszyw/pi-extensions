@@ -28,26 +28,40 @@ export interface Recipient {
 	legacy: boolean;
 }
 
-/**
- * Who a send reaches. "全体" and a group mean the sessions that are currently working: a session
- * that exited normally is left out (it would carry the instruction into a resume that may never
- * happen), while a silent one stays — a stuck node or NFS lag can look like a silent session, and
- * skipping a live session would lose the message. A direct send still reaches an exited session.
- */
-export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
-	const picked = peers.filter((p) => {
-		if (target.kind === "direct") return p.reg.id === target.id;
-		if (p.state === "exited") return false;
-		if (target.kind === "all") return true;
-		return p.reg.groups?.includes(target.group) ?? false;
-	});
-	return picked.map((p) => ({
+/** One session as the window lists it: label, state, and whether it predates the chat window. */
+function toRecipient(p: Peer): Recipient {
+	return {
 		id: p.reg.id,
 		label: displayName(p.reg),
 		state: p.state,
 		tcp: p.reg.tcp,
 		legacy: !(p.reg.caps?.includes("user-msg") && p.reg.caps.includes("log")),
-	}));
+	};
+}
+
+/** The whole roster, in tracker order: what the window's top bar lists, exited sessions included. */
+export function roster(peers: Peer[]): Recipient[] {
+	return peers.map(toRecipient);
+}
+
+/** Whether this target names this session at all, before anything about its state is applied. */
+function inTarget(target: Target, p: Peer): boolean {
+	if (target.kind === "direct") return p.reg.id === target.id;
+	if (target.kind === "all") return true;
+	return p.reg.groups?.includes(target.group) ?? false;
+}
+
+/**
+ * Who a send reaches. "全体" and a group mean the sessions that are currently working: a session
+ * that exited normally is left out (it would carry the instruction into a resume that may never
+ * happen), while a silent one stays — a stuck node or NFS lag can look like a silent session, and
+ * skipping a live session would lose the message. A direct send still reaches an exited session.
+ * The window's top bar does not use this: it lists the whole roster (see `roster`).
+ */
+export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
+	return peers
+		.filter((p) => inTarget(target, p) && (target.kind === "direct" || p.state !== "exited"))
+		.map(toRecipient);
 }
 
 /**
@@ -56,9 +70,7 @@ export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
  */
 export function skippedFor(target: Target, peers: Peer[]): string[] {
 	if (target.kind === "direct") return [];
-	return peers
-		.filter((p) => p.state === "exited" && (target.kind === "all" || (p.reg.groups?.includes(target.group) ?? false)))
-		.map((p) => displayName(p.reg));
+	return peers.filter((p) => p.state === "exited" && inTarget(target, p)).map((p) => displayName(p.reg));
 }
 
 const ALL_WORDS = ["所有人", "all", "everyone"];
