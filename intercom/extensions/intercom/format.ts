@@ -78,7 +78,11 @@ export function peerLine(peer: Peer, _selfId: string, nowMs: number = Date.now()
 	if (reg.mode === "print") details.push("batch");
 	if (reg.model) details.push(reg.model);
 	const beat = peer.state === "silent" ? ` · no heartbeat for ${duration(nowMs - peer.lastChangeMs)}` : "";
-	return `• ${displayName(reg)} (${reg.id.slice(0, 8)}) — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
+	const shown = displayName(reg);
+	// An unnamed session is shown by its id prefix already; repeating it in parentheses is noise.
+	const prefix = reg.id.slice(0, 8);
+	const label = shown === prefix ? shown : `${shown} (${prefix})`;
+	return `• ${label} — ${details.join(" · ")} [${stateTag(peer.state)}]${beat}`;
 }
 
 export function listText(
@@ -105,7 +109,7 @@ export function listText(
 }
 
 export function sendResult(kind: "doorbell" | "mailbox" | "offline", target: string): string {
-	if (kind === "doorbell") return `Message delivered to ${target} through the doorbell; it is in that session's inbox.`;
+	if (kind === "doorbell") return `Message delivered to ${target} right away.`;
 	if (kind === "mailbox") {
 		return `Message written to the inbox of ${target}; that session picks it up within a few seconds (tens of seconds when the folder is on a shared filesystem).`;
 	}

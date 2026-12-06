@@ -92,7 +92,9 @@ test("an unnamed session is shown and addressed by the same id prefix", () => {
 
 	// The row shows the id prefix, not the host name (which may change when a session resumes
 	// on another node), and that prefix is exactly the address the injected message offers.
-	assert.ok(row.startsWith("• bbbbbbbb ("), row);
+	assert.ok(row.startsWith("• bbbbbbbb — "), row);
+	// The shown name already is the id prefix: no "(bbbbbbbb)" repeating it.
+	assert.ok(!row.includes("(bbbbbbbb)"), row);
 	// Not the old host-prefixed fallback, which changes when a session resumes on another node.
 	assert.doesNotMatch(row, /migrated-host-bbbbbb/);
 	assert.ok(sent.includes('address: bbbbbbbb'));
@@ -144,7 +146,10 @@ test("peerLine shows the id prefix, host, job, model and state", () => {
 });
 
 test("sendResult wording per path", () => {
-	assert.match(sendResult("doorbell", "b"), /delivered/);
+	const rung = sendResult("doorbell", "b");
+	assert.match(rung, /delivered/);
+	// The doorbell path hands the message over and removes the inbox file: do not say it is there.
+	assert.doesNotMatch(rung, /inbox/);
 	const mailbox = sendResult("mailbox", "b");
 	assert.match(mailbox, /inbox/);
 	assert.match(mailbox, /seconds/);

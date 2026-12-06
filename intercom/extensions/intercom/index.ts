@@ -654,7 +654,9 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		pausedPeers: new Set(),
 		catchTimers: new Map(),
 		deadGrace: new DeadPeerGrace(t.heartbeatMs * 3),
-		localFs: rootResult.localFs,
+		// Only an LSF job can have peers on other nodes; on a workstation the local-disk warning
+		// is noise, so it is kept (for the startup notice and the list) only inside a job.
+		localFs: env.LSB_JOBID ? rootResult.localFs : undefined,
 		stopped: false,
 		ticking: false,
 		regQueue: Promise.resolve(),
@@ -715,7 +717,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 	}, t.heartbeatMs);
 	s.heartbeat.unref?.();
 
-	if (s.localFs && s.reg.job) {
+	if (s.localFs) {
 		notify(
 			ctx,
 			`intercom folder is on local disk (${s.localFs.fsType} at ${s.localFs.mount}); ` +

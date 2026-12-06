@@ -477,7 +477,7 @@ test("doorbell delivers without polling", async () => {
 		await a.prompt("SEND_TO b now");
 		const result = a.toolResults().at(-1);
 		assert.equal(result.isError, false, result.text);
-		assert.match(result.text, /doorbell/);
+		assert.equal(result.details?.delivery, "doorbell", JSON.stringify(result.details));
 		await eventually(() => sentToB(b), 2000, "the doorbell delivery");
 	} finally {
 		await a.stop();
