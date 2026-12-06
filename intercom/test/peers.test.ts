@@ -259,7 +259,7 @@ test("resolveTarget: duplicated names prefer the online session, otherwise it is
 	const ambiguous = resolveTarget([online, second, exited], "dup", "self");
 	assert.equal(ambiguous.ok, false);
 	if (!ambiguous.ok) {
-			assert.match(ambiguous.error, /00000001/);
+		assert.match(ambiguous.error, /00000001/);
 		assert.match(ambiguous.error, /00000003/);
 	}
 });

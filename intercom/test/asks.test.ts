@@ -118,6 +118,80 @@ test("pick: current, then the single pending one, else to disambiguates", () => 
 	assert.equal(pending.list().length, 0);
 });
 
+test("reply finds an asker by the short id the injected message offers", () => {
+	// A UUIDv7: the list and the `address:` line show its random end, and that is what comes back.
+	const pending = new PendingAsks();
+	pending.add(
+		msg({
+			id: "ask-1",
+			kind: "ask",
+			text: "are you there",
+			from: { id: "01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c", host: "node1" },
+		}),
+		1_000,
+	);
+	const byShort = pending.pick("2f3a4b5c", undefined);
+	assert.equal(byShort.ok, true, byShort.ok ? "" : byShort.error);
+	assert.equal(byShort.ok ? byShort.ask.id : "", "ask-1");
+
+	// Four characters are enough, from either end.
+	assert.equal(pending.pick("4b5c", undefined).ok, true);
+	assert.equal(pending.pick("01a2", undefined).ok, true);
+	// Three are not: the same minimum as everywhere else.
+	const tooShort = pending.pick("b5c", undefined);
+	assert.equal(tooShort.ok, false);
+	if (!tooShort.ok) assert.match(tooShort.error, /no pending ask/);
+
+	// The name and the full id keep working.
+	assert.equal(pending.pick("01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c", undefined).ok, true);
+	assert.equal(pending.pick("node1", undefined).ok, false, "the host is not an address");
+});
+
+test("reply with two asks waiting picks the one whose id ends that way", () => {
+	const pending = new PendingAsks();
+	// Both started in the same minute: same timestamp prefix, different random ends.
+	pending.add(
+		msg({
+			id: "ask-1",
+			kind: "ask",
+			text: "first question",
+			from: { id: "01a24b88-9c1d-7e3f-8a4b-0d1e2f3a4b5c", name: undefined, host: "node1" },
+		}),
+		1_000,
+	);
+	pending.add(
+		msg({
+			id: "ask-2",
+			kind: "ask",
+			text: "second question",
+			from: { id: "01a24b88-51aa-7e3f-8a4b-9c7d6e5f4a3b", name: undefined, host: "node2" },
+		}),
+		2_000,
+	);
+
+	const second = pending.pick("6e5f4a3b", undefined);
+	assert.equal(second.ok, true, second.ok ? "" : second.error);
+	assert.equal(second.ok ? second.ask.id : "", "ask-2");
+
+	const first = pending.pick("4b5c", undefined);
+	assert.equal(first.ok, true, first.ok ? "" : first.error);
+	assert.equal(first.ok ? first.ask.id : "", "ask-1");
+
+	// A prefix still works, as long as it is long enough to tell the two apart.
+	const byPrefix = pending.pick("01a24b88-9c", undefined);
+	assert.equal(byPrefix.ok, true, byPrefix.ok ? "" : byPrefix.error);
+	assert.equal(byPrefix.ok ? byPrefix.ask.id : "", "ask-1");
+
+	// The part both share is ambiguous, and the error lists them.
+	const shared = pending.pick("01a2", undefined);
+	assert.equal(shared.ok, false);
+	if (!shared.ok) {
+		assert.match(shared.error, /several pending asks/);
+		assert.match(shared.error, /2f3a4b5c/);
+		assert.match(shared.error, /6e5f4a3b/);
+	}
+});
+
 test("pending asks are listed oldest first", () => {
 	const pending = new PendingAsks();
 	pending.add(msg({ id: "late", kind: "ask", text: "later" }), 5_000);

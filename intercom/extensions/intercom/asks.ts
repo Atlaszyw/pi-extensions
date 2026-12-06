@@ -1,4 +1,4 @@
-import { shortId } from "./peers.ts";
+import { idMatches, shortId } from "./peers.ts";
 import type { Message } from "./store.ts";
 
 /**
@@ -108,10 +108,14 @@ export interface InboundAsk {
 	preview: string;
 }
 
+/**
+ * An ask is answered with the same address a list shows: the sender's name, its full id, or part
+ * of its id — the start, or the end without dashes (`intercom reply` after an `address:` line).
+ */
 function matchesSender(ask: InboundAsk, to: string): boolean {
 	if (ask.from.id === to) return true;
 	if (ask.from.name?.toLowerCase() === to.toLowerCase()) return true;
-	return ask.from.id.startsWith(to);
+	return idMatches(ask.from.id, to);
 }
 
 function describeAsks(asks: InboundAsk[]): string {

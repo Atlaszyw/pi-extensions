@@ -181,13 +181,14 @@ function nameMatches(peer: Peer, needle: string): boolean {
 	return peer.reg.name !== undefined && peer.reg.name.toLowerCase() === needle.toLowerCase();
 }
 
-function prefixMatches(peer: Peer, needle: string): boolean {
-	return needle.length >= MIN_PREFIX && peer.reg.id.startsWith(needle);
-}
-
-/** Like a prefix, from the other end: the tail of the id, compared without its dashes. */
-function suffixMatches(peer: Peer, needle: string): boolean {
-	return needle.length >= MIN_PREFIX && peer.reg.id.replace(/-/g, "").endsWith(needle);
+/**
+ * Whether `needle` names the session with this id by part of it: at least MIN_PREFIX characters
+ * from the start of the id, or from its end with the dashes removed — the last form is what a
+ * list shows for an unnamed session, and what a reply is told to send back.
+ */
+export function idMatches(id: string, needle: string): boolean {
+	if (needle.length < MIN_PREFIX) return false;
+	return id.startsWith(needle) || id.replace(/-/g, "").endsWith(needle);
 }
 
 /**
@@ -215,14 +216,14 @@ export function resolveTarget(peers: Peer[], to: string, selfId: string): Resolv
 
 	// An id is addressed by its start or by its end, and a needle that matches one session each
 	// way is ambiguous rather than a guess.
-	const byPart = pick(others.filter((p) => prefixMatches(p, needle) || suffixMatches(p, needle)));
+	const byPart = pick(others.filter((p) => idMatches(p.reg.id, needle)));
 	if (byPart.kind === "one") return { ok: true, peer: byPart.peer };
 	if (byPart.kind === "many") return { ok: false, error: ambiguous(needle, byPart.peers) };
 
 	if (needle.length < MIN_PREFIX) {
 		return { ok: false, error: `"${needle}" is too short: an id prefix or suffix needs at least ${MIN_PREFIX} characters` };
 	}
-	if (self && (prefixMatches(self, needle) || suffixMatches(self, needle))) return yourself();
+	if (self && idMatches(self.reg.id, needle)) return yourself();
 
 	return { ok: false, error: `no session matches "${needle}"; use intercom list to see ids` };
 }
