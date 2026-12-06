@@ -60,7 +60,7 @@ const server = createServer((req, res) => {
 		const body = JSON.parse(raw || "{}");
 		const last = body.messages?.at(-1) ?? {};
 		const lastText = textOf(last.content);
-		requests.push({ role: last.role, last: lastText });
+		requests.push({ role: last.role, last: lastText, tools: body.tools?.length ?? 0 });
 		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
 		const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 };
 		const reply = (text) =>
@@ -78,6 +78,17 @@ const server = createServer((req, res) => {
 				"[DONE]",
 			]);
 
+		if (last.role === "user" && lastText.includes("SLOWLLM")) {
+			const timer = setTimeout(() => reply("ACK-SLOW"), 2500);
+			res.on("close", () => clearTimeout(timer));
+			return;
+		}
+		if (last.role === "user" && !body.tools?.length) {
+			// A summarisation request (compaction): slow, so the compacting window is wide.
+			const timer = setTimeout(() => reply("SUMMARY"), 1500);
+			res.on("close", () => clearTimeout(timer));
+			return;
+		}
 		if (last.role === "tool") {
 			// The reply to an ask arrives as the ask tool's result. Echo it so a print-mode run
 			// prints the answer on stdout.
@@ -210,10 +221,11 @@ function inboxMessages(cwd, id) {
 }
 
 function startPi(opts) {
-	const { cwd, sessionDir, env = {}, extraArgs = [], print = undefined } = opts;
+	const { cwd, sessionDir, env = {}, extraArgs = [], preArgs = [], print = undefined } = opts;
 	const args = [
 		...(print === undefined ? ["--mode", "rpc"] : []),
 		...(print === undefined ? [] : ["-p", print]),
+		...preArgs,
 		"--offline",
 		"--no-mcp",
 		"--agent-dir",
@@ -950,6 +962,84 @@ test("a steered message dropped by clear_queue comes back", async () => {
 		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "exactly once");
 		assert.equal(b.settledCount() - settledBefore, 1, "exactly one turn: the one it was steered into");
 		await eventually(() => !existsSync(inboxB) || readdirSync(inboxB).length === 0, 10000, "b's inbox to be empty");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+/** b's inbox directory for the running process. */
+const inboxOf = (cwd, pi) => join(intercomRoot(cwd), "inbox", registrationOf(cwd, pi.pid).id);
+
+const injectedHello = (pi) => pi.injected().filter((m) => m.text.includes("hello-b")).length;
+
+test("a slow agent_settled in another extension does not cause a double delivery", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	// The other extension is loaded first and holds agent_settled open for 4 s.
+	const b = startPi({
+		cwd,
+		sessionDir: join(cwd, ".sessions-b"),
+		env,
+		preArgs: ["-e", join(ROOT, "test", "fixtures", "slow-settle.ts")],
+	});
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const bDir = join(cwd, ".sessions-b");
+
+		const settled = b.prompt("a plain turn for b");
+		// b's turn has ended and the other extension is still inside agent_settled.
+		await sleep(700);
+		await a.prompt("SEND_TO b now");
+		await settled;
+
+		await eventually(() => recordedIntercom(bDir, "hello-b").length >= 1, 15000, "the message to reach the record");
+		await sleep(3000);
+		assert.equal(recordedIntercom(bDir, "hello-b").length, 1, "recorded exactly once");
+		assert.equal(injectedHello(b), 1, "injected exactly once");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("mail waits in the inbox while pi compacts", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const bDir = join(cwd, ".sessions-b");
+		const inboxB = inboxOf(cwd, b);
+
+		// Compaction keeps the last 20000 tokens, so the session needs more history than that
+		// before there is anything to summarize. Three large prompts are enough, and the mock
+		// answers them instantly.
+		const filler = "x".repeat(35000);
+		for (const n of ["one", "two", "three", "four", "five"]) await b.prompt(`LIST_PEERS ${filler} ${n}`);
+
+		const compacting = b.send({ type: "compact" });
+		await eventually(() => b.events.some((m) => m.type === "compaction_start"), 15000, "compaction to start");
+
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await sleep(300);
+		// Still compacting: the message must still be in the inbox, untouched.
+		const stillCompacting = !b.events.some((m) => m.type === "compaction_end");
+		assert.ok(stillCompacting, "the compaction window closed too early to test this");
+		assert.ok(
+			existsSync(inboxB) && readdirSync(inboxB).some((n) => n.endsWith(".json")),
+			`the message should wait in the inbox, found ${existsSync(inboxB) ? JSON.stringify(readdirSync(inboxB)) : "no inbox"}`,
+		);
+
+		await compacting;
+		await eventually(() => recordedIntercom(bDir, "hello-b").length === 1, 15000, "delivery after compaction");
 	} finally {
 		await a.stop();
 		await b.stop();
