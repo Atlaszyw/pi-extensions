@@ -34,6 +34,7 @@ import {
 	rootDir,
 	safeId,
 	unclaimMessage,
+	validateMessage,
 	validateRegistration,
 	withTimeout,
 	writeMessage,
@@ -346,4 +347,25 @@ test("validateRegistration keeps a string-array groups field and drops a malform
 	assert.ok(bad, "the registration itself is still valid");
 	assert.equal(bad.groups, undefined);
 	assert.equal(validateRegistration({ ...reg("c"), groups: ["ok", 3] })?.groups, undefined);
+});
+
+const baseMsg = { v: 1, id: "m1", kind: "send", from: { id: "a", host: "h" }, to: "b", text: "t", sentAt: "2026-12-06T10:00:00.000Z" };
+
+test("validateMessage keeps valid user-message fields and drops malformed ones", () => {
+	const good = { ...baseMsg, origin: "user", audience: "group", group: "design", groupKey: "k", mentions: ["bob"] };
+	assert.deepEqual(validateMessage(good), good);
+	const bad = validateMessage({ ...baseMsg, origin: "admin", audience: 3, group: 1, groupKey: 2, mentions: ["ok", 1] });
+	assert.deepEqual(bad, baseMsg);
+	assert.equal(validateMessage({ ...baseMsg, audience: "direct" })?.audience, "direct");
+	assert.equal(validateMessage({ ...baseMsg, audience: "everyone" })?.audience, undefined);
+});
+
+test("validateRegistration keeps a string-array caps field and drops a malformed one", () => {
+	const reg = {
+		v: 1, id: "a", cwd: "/x", host: "h", pid: 1, mode: "interactive", status: "idle",
+		startedAt: "s", beat: 1, owner: "o", tcp: null,
+	};
+	assert.deepEqual(validateRegistration({ ...reg, caps: ["user-chat"] })?.caps, ["user-chat"]);
+	assert.deepEqual(validateRegistration({ ...reg, caps: ["a", 1] }), reg);
+	assert.deepEqual(validateRegistration({ ...reg, caps: "a", groups: [1] }), reg);
 });

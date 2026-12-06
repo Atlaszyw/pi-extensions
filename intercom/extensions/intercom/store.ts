@@ -45,6 +45,8 @@ export interface Registration {
 	gen?: number;
 	/** Groups this session has joined (normalized names). */
 	groups?: string[];
+	/** Capabilities this session advertises (for example that it answers the user chat window). */
+	caps?: string[];
 	tcp: { port: number; addrs: string[] } | null;
 }
 
@@ -57,6 +59,12 @@ export interface Message {
 	text: string;
 	replyTo?: string;
 	sentAt: string;
+	/** "user" marks a message the human typed in the chat window. */
+	origin?: "user";
+	audience?: "all" | "group" | "direct";
+	group?: string;
+	groupKey?: string;
+	mentions?: string[];
 }
 
 export const LIMITS = {
@@ -278,6 +286,10 @@ function optionalString(value: unknown): boolean {
 	return value === undefined || typeof value === "string";
 }
 
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
 export function validateRegistration(x: unknown): Registration | undefined {
 	if (!isRecord(x)) return undefined;
 	if (x.v !== 1) return undefined;
@@ -293,11 +305,10 @@ export function validateRegistration(x: unknown): Registration | undefined {
 		if (typeof x.tcp.port !== "number") return undefined;
 		if (!Array.isArray(x.tcp.addrs) || !x.tcp.addrs.every((a) => typeof a === "string")) return undefined;
 	}
-	if (x.groups !== undefined && !(Array.isArray(x.groups) && x.groups.every((g) => typeof g === "string"))) {
-		const { groups: _dropped, ...rest } = x;
-		return rest as unknown as Registration;
-	}
-	return x as unknown as Registration;
+	const out: Record<string, unknown> = { ...x };
+	if (x.groups !== undefined && !isStringArray(x.groups)) delete out.groups;
+	if (x.caps !== undefined && !isStringArray(x.caps)) delete out.caps;
+	return out as unknown as Registration;
 }
 
 export function validateMessage(x: unknown): Message | undefined {
@@ -310,7 +321,13 @@ export function validateMessage(x: unknown): Message | undefined {
 	if (!optionalString(x.from.name) || !optionalString(x.from.job)) return undefined;
 	if (typeof x.to !== "string" || typeof x.text !== "string") return undefined;
 	if (!optionalString(x.replyTo) || typeof x.sentAt !== "string") return undefined;
-	return x as unknown as Message;
+	const out: Record<string, unknown> = { ...x };
+	if (x.origin !== undefined && x.origin !== "user") delete out.origin;
+	if (x.audience !== undefined && x.audience !== "all" && x.audience !== "group" && x.audience !== "direct") delete out.audience;
+	if (!optionalString(x.group)) delete out.group;
+	if (!optionalString(x.groupKey)) delete out.groupKey;
+	if (x.mentions !== undefined && !isStringArray(x.mentions)) delete out.mentions;
+	return out as unknown as Message;
 }
 
 export async function writeRegistration(root: string, reg: Registration): Promise<void> {

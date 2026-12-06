@@ -204,3 +204,11 @@ test("pauses after 12 wakes without user input; typing resumes and resets the co
 	for (let i = 0; i < 11; i += 1) assert.equal(s.wakeSent().justPaused, false);
 	assert.equal(s.wakeSent().justPaused, true);
 });
+
+test("a post with origin user never becomes unread", () => {
+	const book = new GroupBook("me");
+	book.join("design", []);
+	book.addMessage("design", "k1", { ...post("u1", "20261206T100000000Z"), origin: "user" }, 0);
+	assert.deepEqual(book.unread(), []);
+	assert.deepEqual(book.toRead("design", ["k1"]), []);
+});

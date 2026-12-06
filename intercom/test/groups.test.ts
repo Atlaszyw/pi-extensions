@@ -12,6 +12,8 @@ import {
 	listGroupKeys,
 	listGroups,
 	normalizeGroupName,
+	postKey,
+	validateGroupMessage,
 	readGroupMessage,
 	writeGroupMessage,
 	type GroupMessage,
@@ -144,4 +146,18 @@ test("cleanupGroup drops week-old messages and 10-minute-old tmp files, and remo
 	assert.deepEqual(readdirSync(dir), []);
 	await cleanupGroup(root, "design", now, { keepDir: false });
 	assert.equal(existsSync(dir), false);
+});
+
+const basePost = { v: 1, id: "p1", kind: "group", group: "design", from: { id: "a", host: "h" }, text: "t", sentAt: "2026-12-06T10:00:00.000Z" };
+
+test("validateGroupMessage keeps origin user and mentions, drops malformed ones", () => {
+	const good = { ...basePost, origin: "user", mentions: ["bob"] };
+	assert.deepEqual(validateGroupMessage(good), good);
+	assert.deepEqual(validateGroupMessage({ ...basePost, origin: "admin", mentions: ["a", 2] }), basePost);
+});
+
+test("postKey matches groupKey for the same sentAt and id", () => {
+	const msg = basePost as GroupMessage;
+	assert.equal(postKey(msg.sentAt, msg.id), groupKey(msg));
+	assert.equal(postKey("2026-12-06T10:00:00.000Z", "a/b"), groupKey({ ...msg, id: "a/b" }));
 });

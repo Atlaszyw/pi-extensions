@@ -72,7 +72,7 @@ export class GroupBook {
 	addMessage(group: string, key: string, msg: GroupMessage, nowMs: number): void {
 		const state = this.groups.get(group);
 		if (!state) return;
-		if (msg.from.id === this.selfId) {
+		if (msg.from.id === this.selfId || msg.origin === "user") {
 			state.seen.add(key);
 			return;
 		}

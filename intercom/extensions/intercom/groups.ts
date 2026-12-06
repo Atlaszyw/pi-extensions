@@ -31,6 +31,9 @@ export interface GroupMessage {
 	from: Message["from"];
 	text: string;
 	sentAt: string;
+	/** "user" marks a post the human typed in the chat window. */
+	origin?: "user";
+	mentions?: string[];
 }
 
 const DIR_MODE = 0o700;
@@ -71,12 +74,21 @@ export function validateGroupMessage(x: unknown): GroupMessage | undefined {
 	if (typeof x.from.id !== "string" || typeof x.from.host !== "string") return undefined;
 	if (!optionalString(x.from.name) || !optionalString(x.from.job)) return undefined;
 	if (typeof x.text !== "string" || typeof x.sentAt !== "string") return undefined;
-	return x as unknown as GroupMessage;
+	const out: Record<string, unknown> = { ...x };
+	if (x.origin !== undefined && x.origin !== "user") delete out.origin;
+	if (x.mentions !== undefined && !(Array.isArray(x.mentions) && x.mentions.every((m) => typeof m === "string"))) {
+		delete out.mentions;
+	}
+	return out as unknown as GroupMessage;
 }
 
 /** Sorts by time first; the id keeps two posts of the same millisecond apart. */
+export function postKey(sentAt: string, id: string): string {
+	return `${sentAt.replace(/[-:.]/g, "")}-${safeId(id)}`;
+}
+
 export function groupKey(msg: GroupMessage): string {
-	return `${msg.sentAt.replace(/[-:.]/g, "")}-${safeId(msg.id)}`;
+	return postKey(msg.sentAt, msg.id);
 }
 
 export async function ensureGroup(root: string, group: string): Promise<void> {
