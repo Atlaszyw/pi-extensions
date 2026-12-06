@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+	digestText,
+	groupJoinText,
+	groupListText,
+	groupPostText,
+	groupReadText,
+	groupStatusSuffix,
 	inboundContent,
 	listText,
 	peerLine,
@@ -9,6 +15,8 @@ import {
 	sendResult,
 	statusText,
 } from "../extensions/intercom/format.ts";
+import type { GroupMessage } from "../extensions/intercom/groups.ts";
+import type { Unread } from "../extensions/intercom/digest.ts";
 import type { Peer } from "../extensions/intercom/peers.ts";
 import type { Registration } from "../extensions/intercom/store.ts";
 import type { Message } from "../extensions/intercom/store.ts";
@@ -190,4 +198,113 @@ test("pendingText and statusText", () => {
 		total: 1,
 	});
 	assert.match(noBell, /off/);
+});
+
+function gmsg(group: string, id: string, text: string, patch: Partial<GroupMessage> = {}): Unread {
+	const msg: GroupMessage = {
+		v: 1,
+		id,
+		kind: "group",
+		group,
+		from: { id: "abcdef1234567890", name: "planner", host: "node1" },
+		text,
+		sentAt: "2026-12-06T10:15:30.123Z",
+		...patch,
+	};
+	return { group, key: `${group}/${id}`, msg, arrivedAt: 0 };
+}
+
+test("digestText heads with per-group counts and the broadcast rules", () => {
+	const { text } = digestText([gmsg("team-x", "1", "a"), gmsg("design", "2", "b"), gmsg("design", "3", "c")]);
+	const first = text.split("\n")[0];
+	assert.ok(
+		first.startsWith(
+			"Group chat: 2 new in #design, 1 new in #team-x. These are broadcasts to every member of the group, not messages addressed to you.",
+		),
+	);
+	assert.match(text, /Do not acknowledge/);
+	assert.match(text, /confirm with its sender through intercom send/);
+});
+
+test("digestText groups posts and shows [HH:MM name], unnamed senders by id prefix", () => {
+	const { text, summary } = digestText([
+		gmsg("design", "1", "hello\nsecond line"),
+		gmsg("design", "2", "anon", { from: { id: "abcdef1234567890", host: "n" } }),
+	]);
+	assert.ok(text.includes("\n#design\n[10:15 planner] hello\nsecond line"));
+	assert.ok(text.includes("[10:15 abcdef12] anon"));
+	assert.equal(summary, "#design 2 new — planner: hello");
+});
+
+test("digestText truncates one post past 4096 characters", () => {
+	const { text } = digestText([gmsg("design", "1", "x".repeat(5000))]);
+	assert.ok(text.includes("x".repeat(4096) + " … (truncated; intercom_group read #design with history to see all of it)"));
+	assert.ok(!text.includes("x".repeat(4097)));
+});
+
+test("digestText omits the oldest past 32768 characters but marks every message seen", () => {
+	const items = Array.from({ length: 20 }, (_, i) => gmsg("design", String(i).padStart(2, "0"), "y".repeat(3000)));
+	const { text, seen } = digestText(items);
+	assert.ok(text.length <= 32768);
+	assert.match(text, /\(\d+ earlier posts omitted; use intercom_group\(\{ action: "read", group: "design", history: 20 \}\) to see them\)/);
+	assert.equal(seen.design.length, 20);
+});
+
+test("groupStatusSuffix lists groups with unread and marks a pause", () => {
+	assert.equal(groupStatusSuffix(new Map(), false), "");
+	assert.equal(groupStatusSuffix(new Map([["design", 3]]), false), " · #design 3");
+	assert.equal(groupStatusSuffix(new Map([["design", 3]]), true), " · #design 3 paused");
+	assert.equal(
+		groupStatusSuffix(
+			new Map([
+				["design", 3],
+				["team-x", 1],
+			]),
+			false,
+		),
+		" · #design 3 · #team-x 1",
+	);
+});
+
+test("peerLine lists the groups a peer joined", () => {
+	assert.ok(peerLine(peer("online", { groups: ["a", "b"] }), "self").endsWith(" · groups: #a #b"));
+	assert.ok(!peerLine(peer("online", { groups: [] }), "self").includes("groups:"));
+});
+
+test("group list, join, post, and read text", () => {
+	assert.equal(groupListText([]), "no groups in this folder yet; create one with intercom_group join.");
+	const list = groupListText([
+		{
+			name: "design",
+			joined: true,
+			messages: 12,
+			unread: 3,
+			members: [
+				{ label: "planner", state: "online" },
+				{ label: "exec-a", state: "exited" },
+			],
+		},
+		{ name: "solo", joined: false, messages: 0, unread: 0, members: [] },
+	]);
+	assert.ok(list.includes("• #design — 12 posts · joined · 3 unread — members: planner (online), exec-a (exited)"));
+	assert.ok(list.includes("• #solo — 0 posts — members: none"));
+	assert.equal(
+		groupJoinText("design", 4, false),
+		'Joined #design. It has 4 earlier posts; read them with intercom_group({ action: "read", group: "design", history: 20 }).',
+	);
+	assert.ok(groupJoinText("design", 1, false).includes("It has 1 earlier post;"));
+	assert.equal(groupJoinText("design", 0, false), "Joined #design.");
+	assert.equal(groupJoinText("design", 4, true), "Already a member of #design.");
+	const members = [
+		{ label: "planner", state: "online" as const },
+		{ label: "exec-b", state: "exited" as const },
+	];
+	assert.equal(
+		groupPostText("design", members, false),
+		"Posted to #design (members: planner online, exec-b exited). Members see group posts when they are idle, usually within minutes; use intercom send for anything a session must see now.",
+	);
+	assert.ok(groupPostText("design", [], true).startsWith("Joined #design. Posted to #design (no other members yet)."));
+	assert.equal(groupReadText([], 0), "no new posts.");
+	const read = groupReadText([gmsg("design", "1", "full text").msg], 2);
+	assert.equal(read, "#design [10:15 planner] full text\n(2 older posts not shown)");
 });
