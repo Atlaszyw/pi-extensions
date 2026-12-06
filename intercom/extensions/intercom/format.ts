@@ -375,8 +375,9 @@ export function groupUnreadText(posts: ReadPost[]): { text: string; shown: numbe
 	return { text: out.join("\n"), shown: fit.to, left };
 }
 
-export function groupStatusSuffix(counts: Map<string, number>, paused: boolean): string {
+/** Unread counts for the status line; a pause, or else an Esc hold, is marked after them. */
+export function groupStatusSuffix(counts: Map<string, number>, paused: boolean, held = false): string {
 	const parts = [...counts].filter(([, n]) => n > 0).map(([g, n]) => ` · #${g} ${n}`);
 	if (parts.length === 0) return "";
-	return `${parts.join("")}${paused ? " paused" : ""}`;
+	return `${parts.join("")}${paused ? " paused" : held ? " held" : ""}`;
 }

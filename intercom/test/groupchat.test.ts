@@ -1,6 +1,6 @@
 /** Unit test of the group chat runtime against a temp folder (plain node, no pi): node --test test/groupchat.test.ts */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -224,6 +224,76 @@ test("read: history needs a group, before needs history", async () => {
 		assert.equal(noHistory.isError, true);
 		assert.equal(noHistory.text, "before needs history");
 		assert.equal(f.records.filter((r) => r.data.op === "seen").length, 0);
+	} finally {
+		f.done();
+	}
+});
+
+test("a group entry that cannot be read three polls in a row is skipped with one warning", async () => {
+	const f = fixture();
+	try {
+		await f.chat.join("design");
+		// A directory where a post file should be: reading it throws every time.
+		const stuck = join(f.root, "groups", "design", "20261206T100000000Z-stuck.json");
+		mkdirSync(stuck);
+		await f.chat.poll();
+		await f.chat.poll();
+		assert.equal(f.errors.length, 2);
+		assert.equal(f.notices.length, 0);
+		await f.chat.poll();
+		assert.equal(f.errors.length, 2);
+		assert.deepEqual(
+			f.notices.map((n) => n.text),
+			["intercom skipped an unreadable group post in #design (20261206T100000000Z-stuck)"],
+		);
+		for (let i = 0; i < 5; i++) await f.chat.poll();
+		assert.equal(f.errors.length, 2, "no more retries");
+		assert.equal(f.notices.length, 1, "warned once");
+	} finally {
+		f.done();
+	}
+});
+
+test("a failure count starts over when the entry goes missing", async () => {
+	const f = fixture();
+	try {
+		await f.chat.join("design");
+		const stuck = join(f.root, "groups", "design", "20261206T100000000Z-flaky.json");
+		mkdirSync(stuck);
+		await f.chat.poll();
+		await f.chat.poll();
+		rmSync(stuck, { recursive: true });
+		await f.chat.poll();
+		mkdirSync(stuck);
+		await f.chat.poll();
+		await f.chat.poll();
+		assert.equal(f.errors.length, 4);
+		assert.equal(f.notices.length, 0, "two failures after the reset are not three in a row");
+		await f.chat.poll();
+		assert.equal(f.notices.length, 1);
+	} finally {
+		f.done();
+	}
+});
+
+test("the status suffix says held while an Esc hold keeps digests back", async () => {
+	const f = fixture();
+	try {
+		await f.chat.join("design");
+		await f.post("design", "hello");
+		await f.chat.poll();
+		assert.equal(f.chat.statusSuffix(), " · #design 1");
+		const before = f.refreshes();
+		f.chat.settled(true);
+		assert.equal(f.chat.statusSuffix(), " · #design 1 held");
+		assert.ok(f.refreshes() > before, "the status line is redrawn");
+		const held = f.refreshes();
+		f.chat.userTyped();
+		assert.equal(f.chat.statusSuffix(), " · #design 1");
+		assert.ok(f.refreshes() > held, "and redrawn again when the hold ends");
+		f.chat.settled(true);
+		f.chat.settled(false);
+		assert.equal(f.chat.statusSuffix(), " · #design 1");
 	} finally {
 		f.done();
 	}

@@ -52,6 +52,8 @@ export const GROUP_STATE_ENTRY = "intercom-group-state";
 /** Stat-ing every post of every group on NFS is heavy; once per this period is enough for a 7-day retention. */
 const CLEANUP_EVERY_MS = 10 * 60_000;
 const READ_DEFAULT = 20;
+/** Reading an entry failed this many polls in a row (a directory, no permission): stop trying. */
+const READ_FAILURES_MAX = 3;
 
 export interface GroupHost {
 	pi: ExtensionAPI;
@@ -121,9 +123,11 @@ export class GroupChat {
 	private lastCleanupAt = Number.NEGATIVE_INFINITY;
 	/**
 	 * The last run ended with Esc: no digest starts a turn until the user types or a later run
-	 * settles normally. Unread posts keep counting; the status line does not change.
+	 * settles normally. Unread posts keep counting; the status line marks them "held".
 	 */
 	private afterAbort = false;
+	/** Consecutive failed reads per group and key; a success or a vanished file clears the count. */
+	private readonly failures = new Map<string, Map<string, number>>();
 
 	constructor(host: GroupHost, opts: { pollMs: number; timing: DigestTiming; now?: () => number }) {
 		this.host = host;
@@ -164,7 +168,8 @@ export class GroupChat {
 			if (this.host.stopped()) return;
 			const norm = normalizeGroupName(input);
 			if (!norm.ok) {
-				this.host.notify(`intercom skipped a PI_INTERCOM_GROUPS entry: ${norm.error}`, "warning");
+				// "error": a print run has no UI, and only errors reach its stderr.
+				this.host.notify(`intercom skipped a PI_INTERCOM_GROUPS entry: ${norm.error}`, "error");
 				continue;
 			}
 			if (this.book.isJoined(norm.name)) continue;
@@ -244,16 +249,19 @@ export class GroupChat {
 	 * is the moment posts that piled up during the turn go out.
 	 */
 	settled(aborted: boolean): void {
+		const changed = this.afterAbort !== aborted;
 		this.afterAbort = aborted;
+		if (changed) this.host.refreshStatus();
 		this.deliverIfDue();
 	}
 
 	/** The user typed something: group wakes count from zero again, and a pause or an Esc hold ends. */
 	userTyped(): void {
+		const wasHeld = this.afterAbort;
 		this.afterAbort = false;
 		const wasPaused = this.scheduler.isPaused();
 		this.scheduler.userTyped();
-		if (wasPaused) this.host.refreshStatus();
+		if (wasPaused || wasHeld) this.host.refreshStatus();
 	}
 
 	/**
@@ -279,7 +287,7 @@ export class GroupChat {
 	}
 
 	statusSuffix(): string {
-		return groupStatusSuffix(this.book.counts(), this.scheduler.isPaused());
+		return groupStatusSuffix(this.book.counts(), this.scheduler.isPaused(), this.afterAbort);
 	}
 
 	async list(): Promise<GroupResult> {
@@ -328,6 +336,7 @@ export class GroupChat {
 		if (!this.book.isJoined(group)) return failure("leave", `Not a member of #${group}, so there is nothing to leave.`);
 		this.ensureRunning();
 		this.book.leave(group);
+		this.failures.delete(group);
 		this.record({ v: 1, sid: this.host.selfId, op: "leave", group });
 		await this.host.saveGroups(this.joined());
 		this.host.refreshStatus();
@@ -503,7 +512,9 @@ export class GroupChat {
 
 	/**
 	 * Read the posts of `groups` this session has not looked at yet into the book. True when
-	 * an unread count changed. A transient read error leaves the key for the next poll.
+	 * an unread count changed. A transient read error leaves the key for the next poll; an entry
+	 * that fails READ_FAILURES_MAX polls in a row is marked bad like a broken file, so a directory
+	 * or an unreadable file in the group does not warn on every poll for ever.
 	 */
 	private async scan(groups: string[]): Promise<boolean> {
 		const before = this.countsKey();
@@ -517,16 +528,25 @@ export class GroupChat {
 				this.host.reportError(error);
 				continue;
 			}
+			const failures = this.failures.get(group);
+			if (failures) {
+				const listed = new Set(keys);
+				for (const key of failures.keys()) if (!listed.has(key)) failures.delete(key);
+			}
 			for (const key of this.book.toRead(group, keys)) {
 				let got: GroupMessage | "missing" | "bad";
 				try {
 					got = await readGroupMessage(root, group, key);
 				} catch (error) {
-					// ESTALE, EIO, a directory where a file should be: not a bad post. The key is
-					// neither seen nor bad, so the next poll reads it again.
-					this.host.reportError(error);
-					continue;
+					// ESTALE, EIO, a directory where a file should be. Once is not a bad post: the
+					// key is neither seen nor bad, so the next poll reads it again.
+					if (this.failedAgain(group, key) < READ_FAILURES_MAX) {
+						this.host.reportError(error);
+						continue;
+					}
+					got = "bad";
 				}
+				this.failures.get(group)?.delete(key);
 				if (got === "missing") continue;
 				if (got === "bad") {
 					if (this.book.markBad(group, key)) {
@@ -554,6 +574,15 @@ export class GroupChat {
 		this.book.join(group, keys);
 		this.record({ v: 1, sid: this.host.selfId, op: "join", group, seen: keys });
 		return keys.length;
+	}
+
+	/** Count one more failed read of `key` in a row; returns the count. */
+	private failedAgain(group: string, key: string): number {
+		const counts = this.failures.get(group) ?? new Map<string, number>();
+		this.failures.set(group, counts);
+		const n = (counts.get(key) ?? 0) + 1;
+		counts.set(key, n);
+		return n;
 	}
 
 	private record(record: GroupRecord): void {

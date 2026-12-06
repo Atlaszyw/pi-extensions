@@ -371,10 +371,13 @@ test("groupUnreadText keeps the oldest posts that fit and says what is left per 
 	assert.equal(groupUnreadText([]).text, "no new posts.");
 });
 
-test("groupStatusSuffix lists groups with unread and marks a pause", () => {
+test("groupStatusSuffix lists groups with unread and marks a pause or an Esc hold", () => {
 	assert.equal(groupStatusSuffix(new Map(), false), "");
 	assert.equal(groupStatusSuffix(new Map([["design", 3]]), false), " · #design 3");
 	assert.equal(groupStatusSuffix(new Map([["design", 3]]), true), " · #design 3 paused");
+	assert.equal(groupStatusSuffix(new Map([["design", 3]]), false, true), " · #design 3 held");
+	assert.equal(groupStatusSuffix(new Map([["design", 3]]), true, true), " · #design 3 paused");
+	assert.equal(groupStatusSuffix(new Map(), false, true), "");
 	assert.equal(
 		groupStatusSuffix(
 			new Map([
