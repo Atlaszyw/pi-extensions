@@ -167,3 +167,20 @@ test("a dead target only fails the ask after the grace period", () => {
 	t = 4400;
 	assert.equal(grace.expired("peer-c"), true);
 });
+
+test("a new ask starts a fresh grace period", () => {
+	// The grace map keeps the peer's first sighting, so an ask that ended while the peer was
+	// silent would otherwise hand the next ask a grace period that has already expired.
+	let t = 0;
+	const grace = new DeadPeerGrace(1500, () => t);
+	assert.equal(grace.expired("peer-b"), false);
+	t = 2000;
+	assert.equal(grace.expired("peer-b"), true);
+
+	grace.clear("peer-b"); // a new ask begins
+	assert.equal(grace.expired("peer-b"), false, "the clock restarts with the new ask");
+	t = 3400;
+	assert.equal(grace.expired("peer-b"), false);
+	t = 3500;
+	assert.equal(grace.expired("peer-b"), true);
+});

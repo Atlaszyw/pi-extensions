@@ -718,6 +718,9 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 	}
 
 	const askId = randomUUID();
+	// A grace period belongs to one ask: an earlier ask that ended while the peer looked gone
+	// must not shorten this one.
+	s.deadGrace.clear(resolved.peer.reg.id);
 	// Register the waiter before the message can come back: the reply may beat the return of send.
 	const wait = s.waiter.start(askId, resolved.peer.reg.id, askTimeoutMs(), signal);
 	refreshStatus(s);
