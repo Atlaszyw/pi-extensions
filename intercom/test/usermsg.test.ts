@@ -204,3 +204,18 @@ test("outcomeText names delivered, mailbox and offline sessions", () => {
 	);
 	assert.equal(outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [] }, t), "已放进 dave 的收件箱，几秒到几十秒内收到");
 });
+
+test("group mentions only match the group's members", async () => {
+	const root = tmp();
+	const peers = [peer("alice", { groups: ["design"] }), peer("carol")];
+	await sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "@carol hi" });
+	const [m1] = await inboxOf(root, "alice");
+	assert.equal("mentions" in m1!, false);
+	const key = (await listGroupKeys(root, "design"))[0]!;
+	const post = await readGroupMessage(root, "design", key);
+	assert.ok(typeof post === "object");
+	assert.equal("mentions" in post, false);
+	await sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "@alice hi", now: () => new Date("2026-12-06T10:01:00.000Z") });
+	const [m2] = await inboxOf(root, "alice");
+	assert.deepEqual(m2?.mentions, ["alice"]);
+});

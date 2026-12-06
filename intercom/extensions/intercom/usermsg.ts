@@ -112,7 +112,7 @@ export async function sendAsUser(opts: {
 
 	const sentAt = (opts.now ?? (() => new Date()))().toISOString();
 	const from: Message["from"] = { id: USER_ID, name: USER_ID, host: opts.host, ...(opts.job ? { job: opts.job } : {}) };
-	const names = peers.map((p) => displayName(p.reg));
+	const names = recipients.map((r) => r.label);
 	const mentions = target.kind === "direct" ? [] : parseMentions(text, names);
 	const mentionField = mentions.length > 0 ? { mentions } : {};
 
