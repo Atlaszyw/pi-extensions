@@ -6,8 +6,10 @@ import { hostname } from "node:os";
 import { Type } from "typebox";
 
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
+import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import { inboundContent, listText, pendingText, sendResult, statusText } from "./format.ts";
+import { GroupChat, type GroupHost } from "./groupchat.ts";
 import { PeerTracker, displayName, resolveTarget, scanPeers, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
 import { holdsRegistration } from "./ownership.ts";
@@ -42,6 +44,8 @@ const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
 const ASK_RESTORE_MS = 24 * 3600_000;
 const ERROR_NOTIFY_MS = 60_000;
+/** A wake sent this recently whose turn has not started yet still counts as in flight. */
+const WAKE_IN_FLIGHT_MS = 10_000;
 const OWNER_KEY = Symbol.for("pi-intercom-lite.process");
 
 /**
@@ -96,6 +100,14 @@ interface State {
 	continuedFor: Set<string>;
 	/** Messages released after a dropped steer: deliver them later without waking the session. */
 	quiet: Set<string>;
+	/** Group polling, digests and actions; built once the session record has been replayed. */
+	groups?: GroupChat;
+	/**
+	 * When this session last asked pi for a turn (a point-to-point wake, a catch-up, a group
+	 * digest); cleared by agent_start. pi can still report idle between the request and the
+	 * turn's start, and a group digest must not ride along in a turn woken for something else.
+	 */
+	wakeAt?: number;
 	stopped: boolean;
 	lastErrorAt: number;
 }
@@ -119,6 +131,23 @@ function wakeMax(env: NodeJS.ProcessEnv = process.env): number {
 
 function pollMs(env: NodeJS.ProcessEnv = process.env): number {
 	return numberEnv(env, "PI_INTERCOM_POLL_MS", 2000);
+}
+
+function groupTiming(env: NodeJS.ProcessEnv = process.env): DigestTiming {
+	return {
+		quietMs: numberEnv(env, "PI_INTERCOM_GROUP_QUIET_MS", GROUP_DIGEST.quietMs),
+		maxWaitMs: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAIT_MS", GROUP_DIGEST.maxWaitMs),
+		wakeGapMs: numberEnv(env, "PI_INTERCOM_GROUP_WAKE_MS", GROUP_DIGEST.wakeGapMs),
+		maxWakes: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAKES", GROUP_DIGEST.maxWakes),
+	};
+}
+
+/** PI_INTERCOM_GROUPS: comma-separated group names joined when the pi process starts. */
+function startupGroups(env: NodeJS.ProcessEnv = process.env): string[] {
+	return (env.PI_INTERCOM_GROUPS ?? "")
+		.split(",")
+		.map((name) => name.trim())
+		.filter((name) => name.length > 0);
 }
 
 /** One owner string per process: a restarted or reloaded session gets a new one. */
@@ -177,7 +206,7 @@ function refreshStatus(s: State): void {
 			return;
 		}
 		const online = s.tracker.peers().filter((peer) => peer.reg.id !== s.selfId && peer.state === "online").length;
-		s.ctx.ui.setStatus(STATUS_KEY, `✉ ${online}`);
+		s.ctx.ui.setStatus(STATUS_KEY, `✉ ${online}${s.groups?.statusSuffix() ?? ""}`);
 	} catch {
 		// Status is decoration; a vanished UI must not break delivery.
 	}
@@ -308,6 +337,7 @@ async function catchUpWake(s: State, peerId: string): Promise<void> {
 	const peer = s.tracker.get(peerId);
 	const who = peer ? displayName(peer.reg) : peerId.slice(0, 8);
 	s.held.delete(peerId);
+	s.wakeAt = Date.now();
 	s.pi.sendMessage(
 		{
 			customType: "intercom-wake",
@@ -384,6 +414,8 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// Registered before the send: pi may record the message before sendMessage returns, and the
 	// settle path must find the id here.
 	if (busy) s.deferred.add(msg.id);
+	// Set before the send, so an agent_start that pi fires inside it clears the mark again.
+	if (!busy && wake) s.wakeAt = Date.now();
 	s.pi.sendMessage(
 		{
 			customType: MESSAGE_TYPE,
@@ -538,6 +570,13 @@ async function heartbeatRound(s: State): Promise<void> {
 		reportError(s, error);
 	}
 	await s.receiver.reclaimStale();
+	if (s.groups) {
+		try {
+			await s.groups.cleanup(Date.now());
+		} catch (error) {
+			reportError(s, error);
+		}
+	}
 	for (const id of s.tracker.staleIds()) {
 		try {
 			await removeStaleSession(s.root, id, Date.now());
@@ -574,6 +613,7 @@ async function stopRuntime(s: State): Promise<void> {
 	s.heartbeat = undefined;
 	clearCatchTimers(s);
 	s.receiver.stop();
+	s.groups?.stop();
 	if (s.bell) {
 		const bell = s.bell;
 		s.bell = undefined;
@@ -583,7 +623,68 @@ async function stopRuntime(s: State): Promise<void> {
 	if (s.session.current === s) s.session.current = undefined;
 }
 
-async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Session): Promise<void> {
+/**
+ * Every known session for the group runtime. This session's own entry carries its live
+ * registration: the tracked one is only as new as the last scan, so it would miss a join
+ * made since.
+ */
+function groupPeers(s: State): Peer[] {
+	let self = false;
+	const peers = s.tracker.peers().map((peer): Peer => {
+		if (peer.reg.id !== s.selfId) return peer;
+		self = true;
+		return { ...peer, reg: s.reg, state: "online" };
+	});
+	if (!self) peers.push({ reg: s.reg, state: "online", lastChangeMs: Date.now() });
+	return peers;
+}
+
+/** What the group runtime may use of this session; every callback works on `s`, never on a successor. */
+function groupHost(s: State): GroupHost {
+	return {
+		pi: s.pi,
+		ctx: s.ctx,
+		root: s.root,
+		selfId: s.selfId,
+		print: s.reg.mode === "print",
+		// Same idle notion as point-to-point delivery, plus: no wake of ours still on its way to
+		// a turn. Checked in this order so a replaced session never touches its stale ctx.
+		idle: () =>
+			!s.stopped &&
+			!s.running &&
+			s.ctx.isIdle() &&
+			!(s.wakeAt !== undefined && Date.now() - s.wakeAt < WAKE_IN_FLIGHT_MS),
+		noteWake: () => {
+			s.wakeAt = Date.now();
+		},
+		stopped: () => s.stopped,
+		from: () => selfFrom(s),
+		peers: () => groupPeers(s),
+		// Straight onto this state's queue: writeReg would patch whatever session is current,
+		// which after a /new is not this one. The write checks ownership like any later write.
+		saveGroups: (groups) => (s.stopped ? Promise.resolve() : enqueueRegistration(s, () => writeRegNow(s, { groups }, false))),
+		refreshStatus: () => {
+			if (!s.stopped) refreshStatus(s);
+		},
+		notify: (text, level) => notify(s.ctx, text, level),
+		reportError: (error) => reportError(s, error),
+	};
+}
+
+function sessionEntries(ctx: ExtensionContext): unknown[] {
+	try {
+		return ctx.sessionManager.getEntries();
+	} catch {
+		return [];
+	}
+}
+
+async function startRuntime(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	session: Session,
+	reason: "startup" | "reload" | "new" | "resume" | "fork",
+): Promise<void> {
 	const env = process.env;
 	const rootResult = await openRoot(ctx.cwd, env);
 	if (!rootResult.ok) {
@@ -691,6 +792,10 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 	});
 
 	restoreFromHistory(s);
+	s.groups = new GroupChat(groupHost(s), { pollMs: pollMs(env), timing: groupTiming(env) });
+	s.groups.restore(sessionEntries(ctx));
+	// Part of the takeover write below, so peers see the restored groups from the first beat.
+	s.reg.groups = s.groups.joined();
 
 	if (env.PI_INTERCOM_TCP !== "0") {
 		const bell = await startDoorbell({
@@ -711,7 +816,12 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 	// Fill the roster before the first tool call can ask for it; the first heartbeat is one
 	// full period away otherwise.
 	await refreshPeers(s);
+	// Only once the registration is ours: joining writes it without takeover, and a write
+	// before the takeover would find the old owner there and stop this runtime.
+	if (reason === "startup") await s.groups.joinMany(startupGroups(env));
+	if (s.stopped) return;
 	s.receiver.start();
+	s.groups.start();
 	s.heartbeat = setInterval(() => {
 		void heartbeatTick(s);
 	}, t.heartbeatMs);
@@ -992,17 +1102,19 @@ function install(pi: ExtensionAPI, session: Session): void {
 export default function intercomExtension(pi: ExtensionAPI): void {
 	const session: Session = {};
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		if (session.current) await stopRuntime(session.current);
 		if (!isEnabled()) return;
 		install(pi, session);
-		await startRuntime(pi, ctx, session);
+		await startRuntime(pi, ctx, session, event.reason);
 	});
 
 	pi.on("agent_start", () => {
 		const s = session.current;
 		if (!s || s.stopped) return;
 		s.running = true;
+		// The turn a wake asked for has started.
+		s.wakeAt = undefined;
 		// Whatever was held is part of this turn's context now, so no catch-up is owed.
 		s.held.clear();
 		clearCatchTimers(s);
@@ -1029,6 +1141,9 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
 		}
 		void writeReg(session, { status: "idle" });
+		// Group posts that piled up during the turn go out now if their batch is ready; a turn
+		// requested here starts after every settled handler has run.
+		s.groups?.deliverIfDue();
 	});
 
 	// A message that only reached the record at the very end of the run was never seen by the
@@ -1062,6 +1177,13 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		if (!s || s.stopped) return;
 		s.limiter.resetForUser();
 		s.pausedPeers.clear();
+		s.groups?.userTyped();
+	});
+
+	// Typing while a turn runs is steered into it and fires no before_agent_start, but it still
+	// shows the user is here: group wakes count from zero again. Never changes the input.
+	pi.on("input", (event) => {
+		if (event.source !== "extension") session.current?.groups?.userTyped();
 	});
 
 	pi.on("model_select", (event) => {

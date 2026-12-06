@@ -1,0 +1,455 @@
+/**
+ * Group chat runtime: polls the groups this session joined, hands an idle session one
+ * batched digest, and carries out the group actions (list, join, leave, post, read).
+ *
+ * It knows pi only through `GroupHost`, which index.ts builds from its session state. Pi's
+ * packages are imported as types only, so node erases them and nothing here loads pi.
+ */
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+
+import {
+	DigestScheduler,
+	GroupBook,
+	applyDigestDetails,
+	applyRecord,
+	type DigestDetails,
+	type DigestTiming,
+	type GroupRecord,
+} from "./digest.ts";
+import {
+	digestText,
+	groupJoinText,
+	groupListText,
+	groupPostText,
+	groupReadText,
+	groupStatusSuffix,
+	type GroupSummary,
+} from "./format.ts";
+import {
+	cleanupGroup,
+	ensureGroup,
+	listGroupKeys,
+	listGroups,
+	normalizeGroupName,
+	readGroupMessage,
+	writeGroupMessage,
+	type GroupMessage,
+} from "./groups.ts";
+import { displayName, type Peer } from "./peers.ts";
+import type { Message } from "./store.ts";
+
+/** customType of the digest message (a custom_message in the session record). */
+export const GROUP_MESSAGE_TYPE = "intercom-group";
+/** customType of the join / leave / seen records (custom entries in the session record). */
+export const GROUP_STATE_ENTRY = "intercom-group-state";
+
+/** Stat-ing every post of every group on NFS is heavy; once per this period is enough for a 7-day retention. */
+const CLEANUP_EVERY_MS = 10 * 60_000;
+const READ_DEFAULT = 20;
+const READ_MAX = 50;
+
+export interface GroupHost {
+	pi: ExtensionAPI;
+	ctx: ExtensionContext;
+	root: string;
+	selfId: string;
+	/** Print and JSON runs neither poll groups nor get a digest; they can still post and read. */
+	print: boolean;
+	/** Not running, pi idle, and no wake sent in the last 10 s that has not started its turn yet. */
+	idle(): boolean;
+	/** Record that a turn was just requested with triggerTurn. */
+	noteWake(): void;
+	stopped(): boolean;
+	from(): Message["from"];
+	/** Every known session, this one included with its current registration. */
+	peers(): Peer[];
+	/** Write `groups` into this session's registration. */
+	saveGroups(groups: string[]): Promise<void>;
+	refreshStatus(): void;
+	notify(text: string, level?: "info" | "warning" | "error"): void;
+	reportError(error: unknown): void;
+}
+
+export interface GroupResult {
+	text: string;
+	details: Record<string, unknown>;
+	isError?: boolean;
+}
+
+function failure(action: string, text: string): GroupResult {
+	return { text, details: { action, error: true }, isError: true };
+}
+
+function memberOf(peer: Peer, group: string): boolean {
+	return peer.reg.groups?.includes(group) ?? false;
+}
+
+export class GroupChat {
+	private readonly host: GroupHost;
+	private readonly pollMs: number;
+	private readonly timing: DigestTiming;
+	private readonly clock: () => number;
+	private readonly book: GroupBook;
+	private readonly scheduler: DigestScheduler;
+	private timer: NodeJS.Timeout | undefined;
+	/** True while a poll is in flight: a stuck NFS read must not pile polls up. */
+	private polling = false;
+	private lastCleanupAt = Number.NEGATIVE_INFINITY;
+
+	constructor(host: GroupHost, opts: { pollMs: number; timing: DigestTiming; now?: () => number }) {
+		this.host = host;
+		this.pollMs = opts.pollMs;
+		this.timing = opts.timing;
+		this.clock = opts.now ?? Date.now;
+		this.book = new GroupBook(host.selfId);
+		this.scheduler = new DigestScheduler(opts.timing, this.clock);
+	}
+
+	/** Replay the session record, in order: joins, leaves, reads, and delivered digests. */
+	restore(entries: unknown[]): void {
+		for (const raw of entries) {
+			if (!raw || typeof raw !== "object") continue;
+			const entry = raw as { type?: unknown; customType?: unknown; data?: unknown; details?: unknown };
+			if (entry.type === "custom" && entry.customType === GROUP_STATE_ENTRY) {
+				applyRecord(this.book, entry.data, this.host.selfId);
+			} else if (entry.type === "custom_message" && entry.customType === GROUP_MESSAGE_TYPE) {
+				applyDigestDetails(this.book, entry.details, this.host.selfId);
+			}
+		}
+	}
+
+	joined(): string[] {
+		return this.book.joined();
+	}
+
+	/** PI_INTERCOM_GROUPS at startup: join each, skip (and say so) a name that is not valid. */
+	async joinMany(names: string[]): Promise<void> {
+		let changed = false;
+		for (const input of names) {
+			if (this.host.stopped()) return;
+			const norm = normalizeGroupName(input);
+			if (!norm.ok) {
+				this.host.notify(`intercom skipped a PI_INTERCOM_GROUPS entry: ${norm.error}`, "warning");
+				continue;
+			}
+			if (this.book.isJoined(norm.name)) continue;
+			try {
+				if ((await this.enter(norm.name)) !== undefined) changed = true;
+			} catch (error) {
+				this.host.reportError(error);
+			}
+		}
+		if (changed && !this.host.stopped()) await this.host.saveGroups(this.joined());
+	}
+
+	start(): void {
+		if (this.host.print) return;
+		this.stop();
+		this.timer = setInterval(() => {
+			void this.poll();
+		}, this.pollMs);
+		this.timer.unref?.();
+	}
+
+	stop(): void {
+		if (this.timer) clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	async poll(): Promise<void> {
+		if (this.polling || this.host.stopped()) return;
+		this.polling = true;
+		try {
+			if (await this.scan(this.book.joined())) this.host.refreshStatus();
+			this.deliverIfDue();
+		} catch (error) {
+			this.host.reportError(error);
+		} finally {
+			this.polling = false;
+		}
+	}
+
+	/**
+	 * Send one digest of every unread post when the session is idle and the scheduler says it
+	 * is time. Synchronous from the idle check to sendMessage: an await in between would let a
+	 * turn start (or a point-to-point wake go out) after the check.
+	 */
+	deliverIfDue(): void {
+		const host = this.host;
+		if (host.stopped() || host.print || !host.idle()) return;
+		const unread = this.book.unread();
+		if (!this.scheduler.decide(unread.map((u) => u.arrivedAt)).due) return;
+
+		const { text, seen, summary } = digestText(unread);
+		for (const [group, keys] of Object.entries(seen)) this.book.markSeen(group, keys);
+		host.noteWake();
+		const details: DigestDetails = { v: 1, sid: host.selfId, seen, summary };
+		try {
+			host.pi.sendMessage(
+				{ customType: GROUP_MESSAGE_TYPE, content: text, display: true, details },
+				{ triggerTurn: true },
+			);
+		} catch (error) {
+			host.reportError(error);
+			return;
+		}
+		if (this.scheduler.wakeSent().justPaused) {
+			host.notify(
+				`group chat woke this session ${this.timing.maxWakes} times without you typing; ` +
+					"group wakes are paused until you type something",
+				"warning",
+			);
+		}
+		host.refreshStatus();
+	}
+
+	/** The user typed something: group wakes count from zero again and a pause ends. */
+	userTyped(): void {
+		const wasPaused = this.scheduler.isPaused();
+		this.scheduler.userTyped();
+		if (wasPaused) this.host.refreshStatus();
+	}
+
+	/**
+	 * Drop old posts and stale temp files in every group of the folder, not only the joined
+	 * ones: otherwise a group nobody is in any more would never be cleaned. An empty directory
+	 * is kept while this session or any registration still lists the group.
+	 */
+	async cleanup(nowMs: number): Promise<void> {
+		if (nowMs - this.lastCleanupAt < CLEANUP_EVERY_MS) return;
+		this.lastCleanupAt = nowMs;
+		const root = this.host.root;
+		const listed = new Set<string>();
+		for (const peer of this.host.peers()) for (const group of peer.reg.groups ?? []) listed.add(group);
+		for (const group of await listGroups(root)) {
+			if (this.host.stopped()) return;
+			try {
+				await cleanupGroup(root, group, nowMs, { keepDir: this.book.isJoined(group) || listed.has(group) });
+				if (this.book.isJoined(group)) this.book.prune(group, await listGroupKeys(root, group));
+			} catch (error) {
+				this.host.reportError(error);
+			}
+		}
+	}
+
+	statusSuffix(): string {
+		return groupStatusSuffix(this.book.counts(), this.scheduler.isPaused());
+	}
+
+	async list(): Promise<GroupResult> {
+		const root = this.host.root;
+		const names = new Set(await listGroups(root));
+		// A joined group whose empty directory another session just removed is still a group.
+		for (const group of this.book.joined()) names.add(group);
+		const counts = this.book.counts();
+		const peers = this.host.peers();
+		const groups: GroupSummary[] = [];
+		for (const name of [...names].sort()) {
+			const joined = this.book.isJoined(name);
+			groups.push({
+				name,
+				joined,
+				messages: (await listGroupKeys(root, name)).length,
+				unread: joined ? (counts.get(name) ?? 0) : 0,
+				members: peers.filter((peer) => memberOf(peer, name)).map((peer) => ({ label: displayName(peer.reg), state: peer.state })),
+			});
+		}
+		return {
+			text: groupListText(groups),
+			details: {
+				action: "list",
+				groups: groups.map((g) => ({ name: g.name, joined: g.joined, messages: g.messages, unread: g.unread })),
+			},
+		};
+	}
+
+	async join(input: string): Promise<GroupResult> {
+		const norm = normalizeGroupName(input);
+		if (!norm.ok) return failure("join", norm.error);
+		const group = norm.name;
+		const already = { text: groupJoinText(group, 0, true), details: { action: "join", group, already: true } };
+		if (this.book.isJoined(group)) return already;
+		const history = await this.enter(group);
+		if (history === undefined) return already;
+		await this.host.saveGroups(this.joined());
+		return { text: groupJoinText(group, history, false), details: { action: "join", group, history } };
+	}
+
+	async leave(input: string): Promise<GroupResult> {
+		const norm = normalizeGroupName(input);
+		if (!norm.ok) return failure("leave", norm.error);
+		const group = norm.name;
+		if (!this.book.isJoined(group)) return failure("leave", `Not a member of #${group}, so there is nothing to leave.`);
+		this.ensureRunning();
+		this.book.leave(group);
+		this.record({ v: 1, sid: this.host.selfId, op: "leave", group });
+		await this.host.saveGroups(this.joined());
+		this.host.refreshStatus();
+		return { text: `Left #${group}.`, details: { action: "leave", group } };
+	}
+
+	async post(input: string, text: string): Promise<GroupResult> {
+		const norm = normalizeGroupName(input);
+		if (!norm.ok) return failure("post", norm.error);
+		if (!text.trim()) return failure("post", "post needs a message.");
+		const group = norm.name;
+		let autoJoined = false;
+		if (!this.book.isJoined(group)) {
+			const joined = await this.join(group);
+			if (joined.isError) return joined;
+			autoJoined = joined.details.already !== true;
+		}
+		this.ensureRunning();
+		const msg: GroupMessage = {
+			v: 1,
+			id: randomUUID(),
+			kind: "group",
+			group,
+			from: this.host.from(),
+			text,
+			sentAt: new Date().toISOString(),
+		};
+		const key = await writeGroupMessage(this.host.root, msg);
+		this.book.markSeen(group, [key]);
+		const members = this.host
+			.peers()
+			.filter((peer) => peer.reg.id !== this.host.selfId && memberOf(peer, group))
+			.map((peer) => ({ label: displayName(peer.reg), state: peer.state }));
+		return {
+			text: groupPostText(group, members, autoJoined),
+			details: { action: "post", group, messageId: msg.id, key, autoJoined },
+		};
+	}
+
+	/**
+	 * With a group and `history` (or a group this session is not in): the last `history`
+	 * posts, read or not. With a joined group: its unread posts. Without a group: the unread
+	 * posts of every joined group. What a joined group returns is recorded as seen.
+	 */
+	async read(input: string | undefined, history: number | undefined): Promise<GroupResult> {
+		const root = this.host.root;
+		let items: { group: string; key: string; msg: GroupMessage }[];
+		let more = 0;
+		let group: string | undefined;
+
+		if (input !== undefined && input.trim() !== "") {
+			const norm = normalizeGroupName(input);
+			if (!norm.ok) return failure("read", norm.error);
+			group = norm.name;
+		}
+
+		if (group !== undefined && (history !== undefined || !this.book.isJoined(group))) {
+			const want = Number.isFinite(history) ? Math.min(Math.max(Math.floor(history as number), 1), READ_MAX) : READ_DEFAULT;
+			const keys = await listGroupKeys(root, group);
+			const picked = keys.slice(-want);
+			more = keys.length - picked.length;
+			items = [];
+			for (const key of picked) {
+				let got: GroupMessage | "missing" | "bad";
+				try {
+					got = await readGroupMessage(root, group, key);
+				} catch (error) {
+					// A transient read error (ESTALE, EIO) skips the post this time; it is not bad.
+					this.host.reportError(error);
+					continue;
+				}
+				if (got === "missing" || got === "bad") continue;
+				items.push({ group, key, msg: got });
+			}
+		} else {
+			const groups = group !== undefined ? [group] : this.book.joined();
+			// Pick up what arrived since the last poll; a batch session does not poll at all.
+			await this.scan(groups);
+			items = this.book.unread(group);
+		}
+
+		const byGroup = new Map<string, string[]>();
+		for (const item of items) {
+			if (!this.book.isJoined(item.group)) continue;
+			const keys = byGroup.get(item.group) ?? [];
+			keys.push(item.key);
+			byGroup.set(item.group, keys);
+		}
+		if (byGroup.size > 0) this.ensureRunning();
+		for (const [name, keys] of byGroup) {
+			this.book.markSeen(name, keys);
+			this.record({ v: 1, sid: this.host.selfId, op: "seen", group: name, keys });
+		}
+		if (byGroup.size > 0) this.host.refreshStatus();
+
+		return {
+			text: groupReadText(items.map((item) => item.msg), more),
+			details: { action: "read", ...(group !== undefined ? { group } : {}), count: items.length, more },
+		};
+	}
+
+	/**
+	 * Read the posts of `groups` this session has not looked at yet into the book. True when
+	 * an unread count changed. A transient read error leaves the key for the next poll.
+	 */
+	private async scan(groups: string[]): Promise<boolean> {
+		const before = this.countsKey();
+		const root = this.host.root;
+		for (const group of groups) {
+			if (this.host.stopped()) break;
+			let keys: string[];
+			try {
+				keys = await listGroupKeys(root, group);
+			} catch (error) {
+				this.host.reportError(error);
+				continue;
+			}
+			for (const key of this.book.toRead(group, keys)) {
+				let got: GroupMessage | "missing" | "bad";
+				try {
+					got = await readGroupMessage(root, group, key);
+				} catch (error) {
+					// ESTALE, EIO, a directory where a file should be: not a bad post. The key is
+					// neither seen nor bad, so the next poll reads it again.
+					this.host.reportError(error);
+					continue;
+				}
+				if (got === "missing") continue;
+				if (got === "bad") {
+					if (this.book.markBad(group, key)) {
+						this.host.notify(`intercom skipped an unreadable group post in #${group} (${key})`, "warning");
+					}
+					continue;
+				}
+				this.book.addMessage(group, key, got, this.clock());
+			}
+		}
+		return this.countsKey() !== before;
+	}
+
+	/**
+	 * Join `group` in the book and the session record, without writing the registration.
+	 * Returns how many posts the group already had (they count as seen), or undefined when
+	 * another call joined it while this one waited on the filesystem.
+	 */
+	private async enter(group: string): Promise<number | undefined> {
+		const root = this.host.root;
+		await ensureGroup(root, group);
+		const keys = await listGroupKeys(root, group);
+		this.ensureRunning();
+		if (this.book.isJoined(group)) return undefined;
+		this.book.join(group, keys);
+		this.record({ v: 1, sid: this.host.selfId, op: "join", group, seen: keys });
+		return keys.length;
+	}
+
+	private record(record: GroupRecord): void {
+		this.host.pi.appendEntry(GROUP_STATE_ENTRY, record);
+	}
+
+	/** A replaced session's pi object throws when used; say plainly that intercom stopped. */
+	private ensureRunning(): void {
+		if (this.host.stopped()) throw new Error("intercom is not running in this session");
+	}
+
+	private countsKey(): string {
+		return [...this.book.counts()].map(([group, n]) => `${group}:${n}`).join(",");
+	}
+}
