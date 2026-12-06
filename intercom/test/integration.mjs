@@ -1045,3 +1045,45 @@ test("mail waits in the inbox while pi compacts", async () => {
 		await b.stop();
 	}
 });
+test("an old process cannot push out the one that took over", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+		const held = registrationOf(cwd, b.pid);
+		const regPath = join(intercomRoot(cwd), "sessions", `${held.id}.json`);
+		const overwrite = (patch) => writeFileSync(regPath, JSON.stringify({ ...registrationOf(cwd, b.pid), ...patch }));
+
+		// A stale write from an older process: its own owner, one generation behind.
+		overwrite({ owner: "0000000000000000", gen: (held.gen ?? 0) - 1, status: "busy" });
+		await eventually(() => {
+			const reg = registrationOf(cwd, b.pid);
+			return reg !== undefined && reg.owner === held.owner && (reg.gen ?? 0) >= (held.gen ?? 0);
+		}, 15000, "the holder to take the registration back");
+
+		// The holder still owns the session, and still receives mail.
+		await a.prompt("SEND_TO b now");
+		await eventually(() => injectedHello(b) === 1, 10000, "the holder to keep receiving");
+
+		// A write that claims to be five generations newer: the holder yields instead of flapping.
+		overwrite({ owner: "ffffffffffffffff", gen: (held.gen ?? 0) + 5 });
+		await eventually(
+			() =>
+				b.events.some(
+					(m) => m.type === "extension_ui_request" && m.method === "notify" && /now open on/.test(m.message ?? ""),
+				),
+			15000,
+			"the holder to yield",
+		);
+		await a.prompt("SEND_TO b now");
+		await sleep(2000);
+		assert.equal(injectedHello(b), 1, "a session that yielded receives nothing more");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
