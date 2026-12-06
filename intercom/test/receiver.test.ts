@@ -221,14 +221,18 @@ test("our own leftover claim is taken back after reclaimMs unless it is in use",
 test("our own claim is kept while it is being delivered or is deferred", async () => {
 	const root = tmp();
 	let t = 0;
+	const owner = newOwner();
 	const dir = join(root, "inbox", "target");
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "m1.json"), JSON.stringify(msg("m1", "2026-12-06T00:00:01.000Z")));
 	writeFileSync(join(dir, "m2.json"), JSON.stringify(msg("m2", "2026-12-06T00:00:02.000Z")));
+	// A third claim of our own that nothing is handling: the control for the two above.
+	writeFileSync(join(dir, `.claimed-${owner}-m3`), JSON.stringify(msg("m3", "2026-12-06T00:00:03.000Z")));
 
 	let release;
-	const h2 = harness(root, {
+	const h = harness(root, {
 		now: () => t,
+		owner,
 		deliver: async (m) => {
 			if (m.id === "m1") {
 				await new Promise<void>((resolve) => {
@@ -239,13 +243,17 @@ test("our own claim is kept while it is being delivered or is deferred", async (
 			return "deferred";
 		},
 	});
-	const polling = h2.receiver.pollOnce();
+	const polling = h.receiver.pollOnce();
 	await new Promise((r) => setTimeout(r, 50));
-	// m1 is being delivered, m2 is deferred: both keep their claim past the reclaim window.
+	// First look only records when each claim was first seen; by itself it never takes one back,
+	// so the reclaim below is what has to respect processing and deferred.
+	await h.receiver.reclaimStale();
+
 	t = 500_000;
-	await h2.receiver.reclaimStale();
-	const claimedNow = readdirSync(dir).filter((n) => n.startsWith(".claimed-"));
-	assert.equal(claimedNow.length, 2, JSON.stringify(readdirSync(dir)));
+	await h.receiver.reclaimStale();
+	const claimed = readdirSync(dir).filter((n) => n.startsWith(".claimed-"));
+	assert.deepEqual(claimed.sort(), [`.claimed-${owner}-m1`, `.claimed-${owner}-m2`], JSON.stringify(readdirSync(dir)));
+	assert.deepEqual((await listInbox(root, "target")).ready, ["m3"], "the idle claim is taken back");
 
 	release?.();
 	await polling;
