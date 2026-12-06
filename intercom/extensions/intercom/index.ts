@@ -92,6 +92,8 @@ interface State {
 	running: boolean;
 	/** Messages pi has to record before their inbox file may be settled. */
 	deferred: Set<string>;
+	/** Messages already granted one extra round at the settle boundary. */
+	continuedFor: Set<string>;
 	/** Messages released after a dropped steer: deliver them later without waking the session. */
 	quiet: Set<string>;
 	stopped: boolean;
@@ -658,6 +660,7 @@ async function startRuntime(pi: ExtensionAPI, ctx: ExtensionContext, session: Se
 		regQueue: Promise.resolve(),
 		running: false,
 		deferred: new Set(),
+		continuedFor: new Set(),
 		quiet: new Set(),
 		lastErrorAt: 0,
 	};
@@ -1034,8 +1037,19 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		if (!s || s.stopped) return;
 		const branch = ctx.sessionManager.getBranch();
 		const last = branch[branch.length - 1] as { type?: unknown; customType?: unknown } | undefined;
-		if (last?.type !== "custom_message" || last.customType !== MESSAGE_TYPE) return;
-		return { continue: true };
+		if (last?.type === "custom_message" && last.customType === MESSAGE_TYPE) return { continue: true };
+		// A message that arrived after the last turn_end is still waiting in pi's pending queue
+		// when this boundary runs (pi emits the boundary first and flushes afterwards), so the
+		// record does not show it yet. Ask for one more round: the flush happens before the
+		// request, so the model sees it. One ask per message is enough — after the flush it is in
+		// the record — and asking again for the same id would loop.
+		const recorded = recordedMessageIds(ctx);
+		for (const msgId of s.deferred) {
+			if (recorded.has(msgId) || s.continuedFor.has(msgId)) continue;
+			s.continuedFor.add(msgId);
+			return { continue: true };
+		}
+		return;
 	});
 
 	// Only a run the user started counts as "you typed something": pi reports it as
