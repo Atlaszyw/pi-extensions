@@ -54,12 +54,28 @@ function compare(a: Entry, b: Entry): number {
 	return a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
 }
 
+/** Lines the entry at this index takes at the current width, its delivery notes included; at least 1. */
+export type Measure = (index: number) => number;
+
+/** The viewport starts at entries[first], with its first `skip` lines above the top edge. */
+export interface ViewWindow {
+	first: number;
+	skip: number;
+}
+
+/**
+ * The window's entries and where the reader is in them. The place is kept by line, not by entry:
+ * either following the bottom, or stopped with a given line of a given entry (by key) on the top
+ * row, so entries arriving below or loaded above never move what is on screen. How many lines an
+ * entry takes depends on the width and on the delivery notes under it, so every call that needs
+ * it is handed a `Measure`.
+ */
 export class Timeline {
 	private list: Entry[] = [];
 	private keys = new Set<string>();
 	private max: number;
-	/** Entries below the last visible one; 0 follows the bottom. */
-	private off = 0;
+	/** The entry and line on the top row while scrolled away from the bottom; undefined follows the bottom. */
+	private pos: { key: string; line: number } | undefined;
 	private unseen = 0;
 
 	constructor(opts: { max?: number } = {}) {
@@ -67,9 +83,9 @@ export class Timeline {
 	}
 
 	add(entries: Entry[]): number {
-		const anchor = this.off > 0 ? this.list[this.list.length - 1 - this.off] : undefined;
+		// While scrolled away, what sorts after the newest entry so far is news below the view.
+		const newest = this.pos ? this.list[this.list.length - 1] : undefined;
 		let added = 0;
-		let below = 0;
 		for (const e of entries) {
 			if (this.keys.has(e.key)) continue;
 			this.keys.add(e.key);
@@ -77,15 +93,12 @@ export class Timeline {
 			while (i > 0 && compare(this.list[i - 1], e) > 0) i--;
 			this.list.splice(i, 0, e);
 			added++;
-			if (anchor && compare(e, anchor) > 0) below++;
+			if (newest && compare(e, newest) > 0) this.unseen++;
 		}
-		this.off += below;
-		this.unseen += below;
 		while (this.list.length > this.max) {
 			const old = this.list.shift();
 			if (old) this.keys.delete(old.key);
 		}
-		this.off = Math.min(this.off, Math.max(0, this.list.length - 1));
 		return added;
 	}
 
@@ -93,30 +106,117 @@ export class Timeline {
 		return this.list;
 	}
 
-	offset(): number {
-		return this.off;
-	}
-
 	atBottom(): boolean {
-		return this.off === 0;
-	}
-
-	scrollUp(n: number): void {
-		this.off = Math.min(this.off + Math.max(0, n), Math.max(0, this.list.length - 1));
-	}
-
-	scrollDown(n: number): void {
-		this.off = Math.max(0, this.off - Math.max(0, n));
-		if (this.off === 0) this.unseen = 0;
+		return this.pos === undefined;
 	}
 
 	toBottom(): void {
-		this.off = 0;
+		this.pos = undefined;
 		this.unseen = 0;
 	}
 
 	unseenBelow(): number {
 		return this.unseen;
+	}
+
+	/**
+	 * Where the viewport starts for a viewport `height` rows tall. A stopped view whose remaining
+	 * lines fit goes back to following the bottom; a line past the end of its entry is clamped,
+	 * and an entry that fell off the timeline is replaced by the oldest one.
+	 */
+	window(height: number, measure: Measure): ViewWindow {
+		const at = this.anchor(measure);
+		if (at && this.linesFrom(at, measure, height) > height) return at;
+		this.toBottom();
+		return this.bottom(height, measure);
+	}
+
+	/**
+	 * Moves the view `delta` lines (negative = up) in a viewport `height` rows tall. True when an
+	 * upward move was cut short at the first line of the oldest entry: the caller may load more.
+	 */
+	scrollBy(delta: number, height: number, measure: Measure): boolean {
+		if (delta < 0) {
+			let at = this.anchor(measure);
+			if (!at) {
+				// Everything fits on one screen: the top is already in view, and there is nothing to stop at.
+				if (this.linesFrom({ first: 0, skip: 0 }, measure, height) <= height) return true;
+				at = this.bottom(height, measure);
+			}
+			let { first, skip } = at;
+			let left = -delta;
+			while (left > 0) {
+				if (skip > 0) {
+					const step = Math.min(skip, left);
+					skip -= step;
+					left -= step;
+				} else if (first > 0) {
+					first--;
+					skip = Math.max(1, measure(first));
+				} else {
+					break;
+				}
+			}
+			this.pos = { key: this.list[first].key, line: skip };
+			return left > 0;
+		}
+		const at = this.anchor(measure);
+		if (!at || delta === 0) return false;
+		let { first, skip } = at;
+		let left = delta;
+		while (left > 0) {
+			const rest = Math.max(1, measure(first)) - 1 - skip;
+			if (rest > 0) {
+				const step = Math.min(rest, left);
+				skip += step;
+				left -= step;
+			} else if (first < this.list.length - 1) {
+				first++;
+				skip = 0;
+				left--;
+			} else {
+				break;
+			}
+		}
+		this.pos = { key: this.list[first].key, line: skip };
+		if (this.linesFrom({ first, skip }, measure, height) <= height) this.toBottom();
+		return false;
+	}
+
+	/** The stopped position as indexes, normalized; undefined while following the bottom. */
+	private anchor(measure: Measure): ViewWindow | undefined {
+		if (!this.pos) return undefined;
+		if (this.list.length === 0) {
+			this.toBottom();
+			return undefined;
+		}
+		const key = this.pos.key;
+		const first = this.list.findIndex((e) => e.key === key);
+		if (first < 0) {
+			this.pos = { key: this.list[0].key, line: 0 };
+			return { first: 0, skip: 0 };
+		}
+		const skip = Math.min(this.pos.line, Math.max(1, measure(first)) - 1);
+		this.pos.line = skip;
+		return { first, skip };
+	}
+
+	/** Lines from a position to the end, counted only until they pass `limit`. */
+	private linesFrom(at: ViewWindow, measure: Measure, limit: number): number {
+		let lines = -at.skip;
+		for (let i = at.first; i < this.list.length && lines <= limit; i++) lines += Math.max(1, measure(i));
+		return lines;
+	}
+
+	/** The window that puts the last line of the last entry on the bottom row. */
+	private bottom(height: number, measure: Measure): ViewWindow {
+		let used = 0;
+		for (let i = this.list.length - 1; i >= 0; i--) {
+			const lines = Math.max(1, measure(i));
+			if (used + lines >= height) return { first: i, skip: used + lines - height };
+			used += lines;
+		}
+		return { first: 0, skip: 0 };
 	}
 }
 

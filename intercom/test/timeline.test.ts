@@ -56,35 +56,105 @@ test("Timeline merges, dedupes and orders by sentAt then key", () => {
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:1", "a:first", "l:2", "l:3"]);
 });
 
-test("Timeline counts new entries below while scrolled up and clears at the bottom", () => {
+test("Timeline follows the bottom and a long entry can be read from its first line", () => {
+	const t = new Timeline();
+	t.add([entry(1), entry(2)]);
+	const m = (i: number) => (i === 1 ? 20 : 3); // entry 2 is 20 lines tall
+	assert.ok(t.atBottom());
+	assert.deepEqual(t.window(6, m), { first: 1, skip: 14 });
+	assert.equal(t.scrollBy(-14, 6, m), false);
+	assert.deepEqual(t.window(6, m), { first: 1, skip: 0 });
+	assert.equal(t.scrollBy(-3, 6, m), false);
+	assert.deepEqual(t.window(6, m), { first: 0, skip: 0 });
+	assert.equal(t.scrollBy(-1, 6, m), true);
+	assert.deepEqual(t.window(6, m), { first: 0, skip: 0 });
+	assert.ok(!t.atBottom());
+});
+
+test("a scrolled view stays put when entries arrive above or below", () => {
+	const t = new Timeline();
+	t.add([entry(10), entry(11), entry(12), entry(13)]);
+	const m = () => 3;
+	t.add([entry(14)]);
+	assert.equal(t.unseenBelow(), 0, "nothing is unseen while following");
+	assert.equal(t.scrollBy(-1, 6, m), false);
+	assert.deepEqual(t.window(6, m), { first: 2, skip: 2 });
+	t.add([entry(15), entry(16)]);
+	t.add([entry(1)]); // older, lands at index 0
+	const w = t.window(6, m);
+	assert.equal(t.entries()[w.first].key, "l:12");
+	assert.equal(w.skip, 2);
+	assert.equal(t.unseenBelow(), 2);
+	assert.equal(t.atBottom(), false);
+});
+
+test("scrolling down to the last line follows the bottom again and clears unseen", () => {
 	const t = new Timeline();
 	t.add([entry(1), entry(2), entry(3), entry(4)]);
-	assert.ok(t.atBottom());
+	const m = () => 3;
+	t.scrollBy(-4, 6, m);
 	t.add([entry(5)]);
-	assert.equal(t.unseenBelow(), 0);
-
-	t.scrollUp(2);
-	assert.equal(t.offset(), 2);
-	assert.ok(!t.atBottom());
-	t.add([entry(6), entry(7)]);
-	assert.equal(t.unseenBelow(), 2);
-	assert.equal(t.offset(), 4);
-	// A late arrival that sorts before the visible end changes nothing.
-	t.add([entry(0)]);
-	assert.equal(t.unseenBelow(), 2);
-	assert.equal(t.offset(), 4);
-	t.scrollDown(1);
-	assert.equal(t.unseenBelow(), 2);
-	t.scrollDown(10);
+	assert.equal(t.unseenBelow(), 1);
+	assert.equal(t.scrollBy(3, 6, m), false);
+	assert.equal(t.atBottom(), false, "still lines below");
+	t.scrollBy(100, 6, m);
 	assert.ok(t.atBottom());
 	assert.equal(t.unseenBelow(), 0);
+	assert.deepEqual(t.window(6, m), { first: 3, skip: 0 });
+	assert.equal(t.scrollBy(5, 6, m), false, "down while following does nothing");
+	assert.ok(t.atBottom());
 
-	t.scrollUp(100);
-	assert.equal(t.offset(), t.entries().length - 1);
-	t.add([entry(8)]);
-	assert.equal(t.unseenBelow(), 1);
+	t.scrollBy(-2, 6, m);
+	t.add([entry(6)]);
 	t.toBottom();
-	assert.equal(t.offset(), 0);
+	assert.ok(t.atBottom());
+	assert.equal(t.unseenBelow(), 0);
+});
+
+test("a timeline shorter than the viewport reports the top without leaving the bottom", () => {
+	const t = new Timeline();
+	t.add([entry(1)]);
+	const m = () => 2;
+	assert.equal(t.scrollBy(-1, 6, m), true);
+	assert.ok(t.atBottom());
+	assert.equal(t.unseenBelow(), 0);
+	assert.deepEqual(t.window(6, m), { first: 0, skip: 0 });
+	assert.equal(new Timeline().scrollBy(-1, 6, m), true, "an empty timeline is at its top too");
+});
+
+test("the anchor line is clamped when its entry gets shorter", () => {
+	const t = new Timeline();
+	t.add([entry(1), entry(2), entry(3)]);
+	const tall = () => 10;
+	t.scrollBy(-100, 6, tall);
+	t.scrollBy(5, 6, tall);
+	assert.deepEqual(t.window(6, tall), { first: 0, skip: 5 });
+	assert.deepEqual(t.window(4, () => 3), { first: 0, skip: 2 });
+});
+
+test("a stopped view whose entry fell off the timeline restarts at the oldest entry", () => {
+	const t = new Timeline({ max: 3 });
+	t.add([entry(1), entry(2), entry(3)]);
+	const m = () => 5;
+	assert.deepEqual(t.window(4, m), { first: 2, skip: 1 });
+	assert.equal(t.scrollBy(-100, 4, m), true);
+	assert.deepEqual(t.window(4, m), { first: 0, skip: 0 });
+	t.add([entry(4), entry(5)]);
+	assert.deepEqual(t.entries().map((e) => e.key), ["l:3", "l:4", "l:5"]);
+	assert.deepEqual(t.window(4, m), { first: 0, skip: 0 });
+	assert.equal(t.atBottom(), false);
+	assert.equal(t.unseenBelow(), 2);
+});
+
+test("a stopped view switches to following when what is left below fits", () => {
+	const t = new Timeline();
+	t.add([entry(1), entry(2), entry(3)]);
+	t.scrollBy(-12, 6, () => 10);
+	assert.equal(t.atBottom(), false);
+	t.add([entry(4)]);
+	assert.equal(t.unseenBelow(), 1);
+	assert.deepEqual(t.window(6, () => 1), { first: 0, skip: 0 });
+	assert.ok(t.atBottom());
 	assert.equal(t.unseenBelow(), 0);
 });
 
@@ -92,10 +162,8 @@ test("Timeline drops the oldest entries past its limit", () => {
 	const t = new Timeline({ max: 3 });
 	t.add([entry(1), entry(2), entry(3), entry(4), entry(5)]);
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:3", "l:4", "l:5"]);
-	t.scrollUp(1);
 	t.add([entry(6)]);
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:4", "l:5", "l:6"]);
-	assert.equal(t.offset(), 2);
 });
 
 test("targetsFor lists 全体, groups, then sessions, each sorted", () => {
