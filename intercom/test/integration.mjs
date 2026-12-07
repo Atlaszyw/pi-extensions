@@ -46,6 +46,8 @@ const SCRIPT = {
 	POST_TWO: ["intercom_group", { action: "post", group: "design", message: "GROUP-TWO" }],
 	POST_THREE: ["intercom_group", { action: "post", group: "design", message: "GROUP-THREE" }],
 	READ_HISTORY: ["intercom_group", { action: "read", group: "design", history: 10 }],
+	RENAME_REVIEWER: ["intercom", { action: "rename", name: "reviewer" }],
+	RENAME_TO_B: ["intercom", { action: "rename", name: "B" }],
 };
 
 /** The `address: <x>` in an injected message head is the way back to its sender. */
@@ -1871,5 +1873,60 @@ test("chat: PgUp pages to the start of a post taller than the window", async () 
 		await eventually(() => chat.screen().includes("TOP-OF-LONG"), 5000, "PgUp to bring the start of the long post into view");
 	} finally {
 		await chat.quit();
+	}
+});
+
+// ---------------------------------------------------------------- rename
+
+test("rename: a session renames itself and the others see the new name", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await waitUntilListed(a, "b");
+
+		await a.prompt("RENAME_TO_B now");
+		const refused = a.toolResults().at(-1);
+		assert.equal(refused.name, "intercom");
+		assert.equal(refused.isError, true, "b is taken by a running session");
+		assert.match(refused.text, /already/);
+		assert.equal(registrationOf(cwd, a.pid)?.name, "a");
+
+		await a.prompt("RENAME_REVIEWER now");
+		const renamed = a.toolResults().at(-1);
+		assert.equal(renamed.isError, false, renamed.text);
+		assert.match(renamed.text, /reviewer/);
+		await eventually(() => registrationOf(cwd, a.pid)?.name === "reviewer", 8000, "a's registration to carry the new name");
+		await waitUntilListed(b, "reviewer");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("rename: the system prompt tells a session its intercom name", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	try {
+		await eventually(() => registrationOf(cwd, a.pid), 15000, "a's registration");
+		const n0 = requests.length;
+		await a.prompt("hello there");
+		assert.ok(
+			requests.slice(n0).some((r) => r.all.includes("has no intercom name yet")),
+			"an unnamed session is told so",
+		);
+
+		await a.prompt("RENAME_REVIEWER now");
+		assert.equal(a.toolResults().at(-1)?.isError, false);
+		const n1 = requests.length;
+		await a.prompt("hello again");
+		assert.ok(
+			requests.slice(n1).some((r) => r.all.includes('named "reviewer"')),
+			"the next run is told the new name",
+		);
+	} finally {
+		await a.stop();
 	}
 });

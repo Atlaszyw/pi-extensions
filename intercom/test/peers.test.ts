@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import {
+	checkName,
 	displayName,
+	NAME_MAX,
 	PeerTracker,
 	type Peer,
 	type PeerState,
@@ -345,4 +347,48 @@ test("resolveTarget never resolves to this session", () => {
 	const twinResult = resolveTarget([self, twin], "me", self.reg.id);
 	assert.equal(twinResult.ok, true);
 	if (twinResult.ok) assert.equal(twinResult.peer.reg.id, twin.reg.id);
+});
+
+test("checkName trims and accepts a short role name", () => {
+	assert.deepEqual(checkName("  reviewer ", [], "me"), { ok: true, name: "reviewer" });
+	assert.equal(NAME_MAX, 32);
+	assert.deepEqual(checkName("小明".repeat(16), [], "me"), { ok: true, name: "小明".repeat(16) });
+	assert.deepEqual(checkName("sim-runner_2", [], "me"), { ok: true, name: "sim-runner_2" });
+});
+
+test("checkName refuses empty, spaced, control, overlong, #/@ and reserved names", () => {
+	const bad = ["", "   ", "two words", "a\tb", "x\u0007", "a".repeat(33), "#design", "@bob", "全体", "ALL", "Everyone", "所有人", "user", "你"];
+	for (const name of bad) assert.equal(checkName(name, [], "me").ok, false, JSON.stringify(name));
+	const long = checkName("a".repeat(33), [], "me");
+	assert.ok(!long.ok && /32/.test(long.error), "the limit is named");
+	const reserved = checkName("Everyone", [], "me");
+	assert.ok(!reserved.ok && /reserved/.test(reserved.error));
+});
+
+test("checkName refuses another running session's name, but not an exited one's", () => {
+	const id = "bbbbbbbb-0000-4000-8000-00000000000b";
+	for (const state of ["online", "silent"] as const) {
+		const r = checkName("Bob", [peer(id, { name: "bob" }, state)], "me");
+		assert.equal(r.ok, false, state);
+		if (!r.ok) {
+			assert.match(r.error, /already/);
+			assert.ok(r.error.includes(shortId(id)), "the error names the other session's short id");
+		}
+	}
+	assert.deepEqual(checkName("Bob", [peer(id, { name: "bob" }, "exited")], "me"), { ok: true, name: "Bob" });
+});
+
+test("checkName accepts the session's own name in another case", () => {
+	assert.deepEqual(checkName("reviewer", [peer("me", { name: "Reviewer" })], "me"), { ok: true, name: "reviewer" });
+});
+
+test("checkName refuses a name that addresses another session by id", () => {
+	const other = peer("0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001", { name: "carol" }, "exited");
+	// Names match case-insensitively, so an upper-case copy of an id would take its messages too.
+	for (const name of ["ffff0001", "0193", "0193aaaa", "FFFF0001"]) {
+		const r = checkName(name, [other], "me");
+		assert.equal(r.ok, false, name);
+		if (!r.ok) assert.match(r.error, /\bid\b/);
+	}
+	assert.deepEqual(checkName("abc", [other], "me"), { ok: true, name: "abc" });
 });

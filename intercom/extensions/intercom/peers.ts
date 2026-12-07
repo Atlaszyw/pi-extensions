@@ -191,6 +191,44 @@ export function idMatches(id: string, needle: string): boolean {
 	return id.startsWith(needle) || id.replace(/-/g, "").endsWith(needle);
 }
 
+/** Longest session name `checkName` accepts, in characters (code points). */
+export const NAME_MAX = 32;
+/** Words that mean everyone in an @-mention (usermsg.ts), so no session can be called one. */
+export const ALL_WORDS = ["所有人", "all", "everyone"];
+/** What the chat window calls the user and everyone, plus the @-everyone words. */
+const RESERVED_NAMES = ["全体", "你", "user", ...ALL_WORDS];
+
+/**
+ * A name this session may take (trimmed), or why not. Sessions find each other by id; a name is
+ * a label for people, so it must not be mistaken for anything else: a group (#), a mention (@),
+ * the user or everyone in the chat window, another running session (the window's Tab and @ tell
+ * sessions apart by name), or part of another session's id — `resolveTarget` tries names first
+ * and without case, so such a name would take that session's messages.
+ */
+export function checkName(input: string, peers: Peer[], selfId: string): { ok: true; name: string } | { ok: false; error: string } {
+	const name = input.trim();
+	if (name === "") return { ok: false, error: "a session name cannot be empty" };
+	if (/[\s\p{Cc}]/u.test(name)) {
+		return { ok: false, error: "a session name cannot contain spaces or control characters; use one word such as reviewer or sim-runner" };
+	}
+	if ([...name].length > NAME_MAX) return { ok: false, error: `a session name is at most ${NAME_MAX} characters` };
+	if (name.startsWith("#") || name.startsWith("@")) {
+		return { ok: false, error: "a session name cannot start with # (a group) or @ (a mention)" };
+	}
+	const lower = name.toLowerCase();
+	if (RESERVED_NAMES.some((word) => word.toLowerCase() === lower)) {
+		return { ok: false, error: `"${name}" is reserved: the chat window uses it for the user or for everyone` };
+	}
+	const others = peers.filter((p) => p.reg.id !== selfId);
+	const taken = others.find((p) => p.state !== "exited" && p.reg.name?.toLowerCase() === lower);
+	if (taken) return { ok: false, error: `"${name}" is already the name of session ${shortId(taken.reg.id)}` };
+	const byId = others.find((p) => idMatches(p.reg.id, lower));
+	if (byId) {
+		return { ok: false, error: `"${name}" would be mistaken for the id of session ${displayName(byId.reg)} (${shortId(byId.reg.id)})` };
+	}
+	return { ok: true, name };
+}
+
 /**
  * Resolve a target name, full id, or part of an id — the start or the end of it (design §6).
  * Named matches are tried before id parts, and online sessions before the rest, so a leftover

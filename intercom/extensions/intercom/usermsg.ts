@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { GROUP_LIMITS, normalizeGroupName, postKey, writeGroupMessage } from "./groups.ts";
 import type { GroupMessage } from "./groups.ts";
 import { writeLogCopyBounded } from "./log.ts";
-import { displayName } from "./peers.ts";
+import { ALL_WORDS, displayName } from "./peers.ts";
 import type { Peer, PeerState } from "./peers.ts";
 import { LIMITS, writeMessage } from "./store.ts";
 import type { Message, Registration } from "./store.ts";
@@ -72,8 +72,6 @@ export function skippedFor(target: Target, peers: Peer[]): string[] {
 	if (target.kind === "direct") return [];
 	return peers.filter((p) => p.state === "exited" && inTarget(target, p)).map((p) => displayName(p.reg));
 }
-
-const ALL_WORDS = ["所有人", "all", "everyone"];
 
 /** Characters that continue a session name; a mention ends at anything else. */
 const NAME_CHAR = /[A-Za-z0-9_-]/;
