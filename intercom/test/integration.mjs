@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
 // Plain-node modules (no pi imports), so a test can be the chat window itself.
+import { writeGroupMessage } from "../extensions/intercom/groups.ts";
 import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom/log.ts";
 import { PeerTracker, scanPeers, timing } from "../extensions/intercom/peers.ts";
 import { rootDir } from "../extensions/intercom/store.ts";
@@ -1792,5 +1793,83 @@ test("chat: --intercom-chat without a terminal exits and registers nothing", asy
 		assert.equal(existsSync(intercomRoot(cwd)), false, "chat mode never opened the intercom root");
 	} finally {
 		await chat.stop();
+	}
+});
+
+// ---------------------------------------------------------------- chat window in a terminal
+
+/**
+ * The chat window in a real terminal: script(1) gives pi a 24×100 pty and copies everything pi
+ * draws into a file. pi's fullscreen renderer rewrites whole rows, so a line that comes into view
+ * shows up in that file in one piece. Keys and mouse events are written to script's stdin.
+ */
+function chatInTerminal(cwd) {
+	const out = join(cwd, "screen.out");
+	const args = ["--offline", "--no-mcp", "--agent-dir", agentDirFor(cwd), "--no-session", "-e", EXTENSION, "--model", "mock/main", "--intercom-chat"];
+	const quoted = args.map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(" ");
+	const child = spawn("script", ["-qfec", `stty rows 24 cols 100; exec pi ${quoted}`, out], {
+		cwd,
+		env: { ...process.env, ...baseEnv(), PI_INTERCOM_TCP: "0", TERM: "xterm-256color" },
+		stdio: ["pipe", "ignore", "ignore"],
+	});
+	live.add(child);
+	const exited = new Promise((ok) => child.on("exit", (code) => ok(code)));
+	child.on("exit", () => live.delete(child));
+	const screen = () => (existsSync(out) ? readFileSync(out, "utf8") : "");
+	const write = (data) => child.stdin.write(data);
+	const quit = async () => {
+		write("\x03");
+		const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
+		if (code === "still running") child.kill("SIGKILL");
+		assert.notEqual(code, "still running", "Ctrl+C closes the window");
+	};
+	return { screen, write, quit };
+}
+
+/** Five short posts in #design, then one 60 lines tall: TOP-OF-LONG on its first line, END-OF-LONG on its last. */
+async function seedLongPost(cwd) {
+	const root = intercomRoot(cwd);
+	const from = { id: "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001", name: "alice", host: "h" };
+	const at = Date.now() - 60_000;
+	const post = (text, ms) =>
+		writeGroupMessage(root, { v: 1, id: randomUUID(), kind: "group", group: "design", from, text, sentAt: new Date(at + ms).toISOString() });
+	for (let i = 1; i <= 5; i++) await post(`SHORT-${i}`, i * 1000);
+	const lines = ["TOP-OF-LONG", ...Array.from({ length: 58 }, (_, i) => `long line ${i + 1}`), "END-OF-LONG"];
+	await post(lines.join("\n"), 10_000);
+}
+
+async function openOnLongPost() {
+	const cwd = workdir();
+	await seedLongPost(cwd);
+	const chat = chatInTerminal(cwd);
+	await eventually(() => chat.screen().includes("END-OF-LONG"), 20000, "the window to show the end of the long post");
+	assert.ok(!chat.screen().includes("TOP-OF-LONG"), "the start of the long post is above the window at first");
+	return chat;
+}
+
+test("chat: the mouse wheel scrolls to the start of a post taller than the window", async () => {
+	const chat = await openOnLongPost();
+	try {
+		// SGR wheel-up at column 10, row 5; more than enough to reach the top and run into it.
+		for (let i = 0; i < 40; i++) {
+			chat.write("\x1b[<64;10;5M");
+			await sleep(20);
+		}
+		await eventually(() => chat.screen().includes("TOP-OF-LONG"), 5000, "the wheel to bring the start of the long post into view");
+	} finally {
+		await chat.quit();
+	}
+});
+
+test("chat: PgUp pages to the start of a post taller than the window", async () => {
+	const chat = await openOnLongPost();
+	try {
+		for (let i = 0; i < 4; i++) {
+			chat.write("\x1b[5~");
+			await sleep(100);
+		}
+		await eventually(() => chat.screen().includes("TOP-OF-LONG"), 5000, "PgUp to bring the start of the long post into view");
+	} finally {
+		await chat.quit();
 	}
 });

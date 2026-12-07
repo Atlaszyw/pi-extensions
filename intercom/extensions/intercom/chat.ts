@@ -24,7 +24,16 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { Component, EditorTheme, Focusable, KeybindingsManager, OverlayOptions, TUI } from "@earendil-works/pi-tui";
+import type {
+	Component,
+	EditorTheme,
+	Focusable,
+	KeybindingsManager,
+	OverlayOptions,
+	TUI,
+	TuiMouseEvent,
+	TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
 
 import { DoorbellClient } from "./doorbell.ts";
 import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage } from "./groups.ts";
@@ -33,14 +42,17 @@ import { PeerTracker, scanPeers, timing, displayName } from "./peers.ts";
 import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
-import type { Entry } from "./timeline.ts";
+import type { Entry, Measure } from "./timeline.ts";
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** Newest posts read from a group the first time it is seen. */
 const GROUP_FIRST = 300;
-/** Most entries one PgUp at the top reads. */
+/** Most entries one load at the top reads. */
 const PAGE = 300;
+/** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
+const OLDER_QUIET_MS = 2000;
+const LOADING_OLDER = "正在加载更早的消息…";
 /** Entries kept in memory; older ones fall off. */
 const TIMELINE_MAX = 3000;
 /** Files read at once. */
@@ -57,7 +69,7 @@ const DAY_MS = 86_400_000;
 const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· PgUp/PgDn 翻页 · Ctrl+C 退出";
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · Ctrl+C 退出";
 /**
  * The window is an overlay that paints every row, not a component in pi's editor slot: in
  * fullscreen mode pi keeps a transcript row above that slot (plus a spacer row), and whatever
@@ -360,9 +372,11 @@ class ChatView implements Component, Focusable {
 	private notice: string | undefined;
 	private readonly notes: Note[] = [];
 	private loadingOlder = false;
-	/** From the last render: entries on screen, and whether the first one is fully shown. */
-	private shownEntries = 0;
-	private topShown = true;
+	/** Until then, running into the top reads nothing and shows `olderNotice` again. */
+	private olderQuietUntil = 0;
+	private olderNotice = "";
+	/** From the last render: rows the timeline had for entries (the "↓" row not counted). */
+	private bodyRows = 1;
 	private readonly lineCache = new Map<string, string[]>();
 	private cacheWidth = 0;
 
@@ -412,13 +426,9 @@ class ChatView implements Component, Focusable {
 			}
 			this.editor.setText("");
 		} else if (kb.matches(data, "tui.editor.pageUp")) {
-			if (this.topShown) {
-				void this.older();
-				return;
-			}
-			this.deps.feed.timeline.scrollUp(this.page());
+			this.scroll(-this.pageLines());
 		} else if (kb.matches(data, "tui.editor.pageDown")) {
-			this.deps.feed.timeline.scrollDown(this.page());
+			this.scroll(this.pageLines());
 		} else if (kb.matches(data, "tui.input.tab")) {
 			if (!this.complete()) this.cycle(1);
 		} else if (matchesKey(data, Key.shift("tab"))) {
@@ -427,6 +437,17 @@ class ChatView implements Component, Focusable {
 			this.editor.handleInput(data);
 		}
 		this.deps.tui.requestRender();
+	}
+
+	/**
+	 * The wheel scrolls the timeline wherever the pointer is. Taken here, it no longer falls
+	 * through to pi's own transcript behind the window; every other mouse event still goes to pi.
+	 */
+	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
+		this.notice = undefined;
+		this.scroll(event.wheelDelta);
+		return { handled: true };
 	}
 
 	render(width: number): string[] {
@@ -484,59 +505,69 @@ class ChatView implements Component, Focusable {
 		const timeline = feed.timeline;
 		const entries = timeline.entries();
 		if (entries.length === 0) {
-			this.shownEntries = 0;
-			this.topShown = true;
+			this.bodyRows = height;
 			const empty = feed.loaded ? "还没有消息。" : "加载中…";
 			const lines = [theme.fg("dim", empty), ...this.notes.flatMap((n) => noteLines(n.text, width, theme))];
 			return [...Array<string>(Math.max(0, height - lines.length)).fill(""), ...lines].slice(-height);
 		}
 
-		// Scrolled so far up that the oldest entry would leave blank rows on top: come back down.
-		while (timeline.offset() > 0) {
-			let used = 0;
-			const last = entries.length - 1 - timeline.offset();
-			for (let i = 0; i <= last && used < height; i++) used += this.blockOf(entries, i, width).length;
-			if (used >= height - 1) break;
-			timeline.scrollDown(1);
+		const measure = this.measure(width);
+		// A stopped view gives its last row to the "↓" line.
+		let rows = timeline.atBottom() ? height : Math.max(1, height - 1);
+		let view = timeline.window(rows, measure);
+		if (timeline.atBottom() && rows !== height) {
+			// What was left below fit after all: the view follows the bottom again and needs no "↓".
+			rows = height;
+			view = timeline.window(rows, measure);
 		}
-
-		const atBottom = timeline.atBottom();
-		const room = atBottom ? height : height - 1;
-		const blocks: string[][] = [];
-		let used = 0;
-		let i = entries.length - 1 - timeline.offset();
-		while (i >= 0 && used < room) {
-			const block = this.blockOf(entries, i, width);
-			blocks.unshift(block);
-			used += block.length;
-			i--;
-		}
-		this.topShown = i < 0 && used <= room;
-		this.shownEntries = blocks.length;
-		let lines = blocks.flat();
-		if (lines.length > room) lines = lines.slice(lines.length - room);
-		lines = [...Array<string>(room - lines.length).fill(""), ...lines];
-		if (!atBottom) {
+		this.bodyRows = rows;
+		const lines: string[] = [];
+		for (let i = view.first; i < entries.length && lines.length < view.skip + rows; i++) lines.push(...this.blockOf(entries, i, width));
+		const shown = lines.slice(view.skip, view.skip + rows);
+		const out = [...Array<string>(rows - shown.length).fill(""), ...shown];
+		if (!timeline.atBottom()) {
 			const unseen = timeline.unseenBelow();
-			lines.push(unseen > 0 ? theme.fg("accent", `↓ ${unseen} 条新消息`) : theme.fg("dim", "↓ 下面还有消息，PgDn 回到最新"));
+			out.push(unseen > 0 ? theme.fg("accent", `↓ ${unseen} 条新消息`) : theme.fg("dim", "↓ 下面还有消息，往下滚或按 PgDn 回到最新"));
 		}
-		return lines;
+		return out;
 	}
 
-	private page(): number {
-		return Math.max(1, this.shownEntries - 1);
+	/** Lines each entry takes at this width, its delivery lines included. */
+	private measure(width: number): Measure {
+		const entries = this.deps.feed.timeline.entries();
+		return (i) => this.blockOf(entries, i, width).length;
+	}
+
+	/** PgUp/PgDn: a screen less two lines, so the reader keeps their place. */
+	private pageLines(): number {
+		return Math.max(1, this.bodyRows - 2);
+	}
+
+	/** Moves the timeline by lines; running into the top of what is loaded reads older entries. */
+	private scroll(delta: number): void {
+		const hitTop = this.deps.feed.timeline.scrollBy(delta, this.bodyRows, this.measure(this.cacheWidth));
+		if (!hitTop) return;
+		// A wheel flick is a dozen events: one load at a time, and none for a while after the
+		// disk had nothing older, so the top of a long history does not list log/ over and over.
+		if (this.loadingOlder) this.notice = LOADING_OLDER;
+		else if (Date.now() < this.olderQuietUntil) this.notice = this.olderNotice;
+		else void this.older();
 	}
 
 	private async older(): Promise<void> {
 		if (this.loadingOlder) return;
 		this.loadingOlder = true;
-		this.notice = "正在加载更早的消息…";
+		this.notice = LOADING_OLDER;
 		this.deps.tui.requestRender();
 		try {
 			const added = await this.deps.feed.serial(() => this.deps.feed.loadOlder());
 			if (added === "full") this.notice = `时间线已有 ${TIMELINE_MAX} 条，不再往前加载`;
 			else if (added === 0) this.notice = "没有更早的消息了";
-			else this.notice = `已加载更早的 ${added} 条，PgUp 继续往上翻`;
+			else this.notice = `已加载更早的 ${added} 条，继续往上翻可以看到`;
+			if (added === "full" || added === 0) {
+				this.olderQuietUntil = Date.now() + OLDER_QUIET_MS;
+				this.olderNotice = this.notice;
+			}
 		} catch (error) {
 			this.notice = `加载更早的消息失败：${errorText(error)}`;
 		} finally {
