@@ -1905,12 +1905,14 @@ test("rename: a session renames itself and the others see the new name", async (
 	}
 });
 
-test("rename: the system prompt tells a session its intercom name", async () => {
+test("rename: the system prompt tells a session working with others its intercom name", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const b = await session(cwd, "b", env);
 	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
 	try {
 		await eventually(() => registrationOf(cwd, a.pid), 15000, "a's registration");
+		await waitUntilListed(a, "b");
 		const n0 = requests.length;
 		await a.prompt("hello there");
 		assert.ok(
@@ -1926,6 +1928,25 @@ test("rename: the system prompt tells a session its intercom name", async () => 
 			requests.slice(n1).some((r) => r.all.includes('named "reviewer"')),
 			"the next run is told the new name",
 		);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("rename: a session alone in its folder is not asked to name itself", async () => {
+	// intercom runs in every pi session; one working alone must keep pi's own naming (its first message).
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	try {
+		await eventually(() => registrationOf(cwd, a.pid), 15000, "a's registration");
+		const n0 = requests.length;
+		await a.prompt("hello there");
+		const seen = requests.slice(n0);
+		assert.ok(seen.length > 0, "the prompt reached the model");
+		assert.ok(!seen.some((r) => r.all.includes("has no intercom name yet")), "no nudge to name itself");
+		assert.ok(!seen.some((r) => r.all.includes("<intercom>")), "no intercom identity section at all");
 	} finally {
 		await a.stop();
 	}
