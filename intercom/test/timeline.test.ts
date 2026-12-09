@@ -16,7 +16,7 @@ function logMsg(over: Partial<Message> & { from: Message["from"]; to: string }):
 
 function entry(n: number, over: Partial<Entry> = {}): Entry {
 	const sentAt = `2026-12-06T10:00:${String(n).padStart(2, "0")}.000Z`;
-	return { key: `l:${n}`, sentAt, from: "a", to: "b", text: `m${n}`, fromUser: false, ...over };
+	return { key: `l:${n}`, sentAt, from: "a", to: "b", text: `m${n}`, fromUser: false, source: { kind: "log", from: "a", to: "b" }, ...over };
 }
 
 function peer(id: string, name: string | undefined, state: Peer["state"] = "online"): Peer {
@@ -29,7 +29,10 @@ test("entries from posts and log copies show who to whom, the user as 你", () =
 		text: "FYI", sentAt: "2026-12-06T10:15:00.000Z",
 	};
 	const p = entryFromPost("design", "k1", post, names);
-	assert.deepEqual(p, { key: "g:design:k1", sentAt: post.sentAt, from: "alice", to: "#design", text: "FYI", fromUser: false });
+	assert.deepEqual(p, {
+		key: "g:design:k1", sentAt: post.sentAt, from: "alice", to: "#design", text: "FYI", fromUser: false,
+		source: { kind: "post", group: "design" },
+	});
 
 	const toAll = entryFromLog("k2", logMsg({ from: { id: "user", host: "h" }, to: "*", origin: "user" }), names);
 	assert.equal(toAll.key, "l:k2");

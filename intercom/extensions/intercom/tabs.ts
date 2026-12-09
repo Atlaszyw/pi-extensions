@@ -1,0 +1,108 @@
+/**
+ * The chat window's tabs: the lobby and one per group in the roster. Which tab each entry is on,
+ * and a timeline per tab. Plain node, no pi.
+ *
+ * An entry's tab follows the roster as it is now, so it is worked out again whenever the roster
+ * (or a takeover) changes. A group's posts are on its tab; a log copy is on a group's tab when
+ * every session in it (the user does not count) sits in that group, and in the lobby otherwise.
+ */
+
+import type { Peer } from "./peers.ts";
+import type { ResolvedRoster } from "./roster.ts";
+import type { Entry } from "./timeline.ts";
+
+export type TabKey = "lobby" | `#${string}`;
+
+export const LOBBY: TabKey = "lobby";
+
+export function groupTab(group: string): TabKey {
+	return `#${group}`;
+}
+
+const V7 = /^([0-9a-f]{8})-([0-9a-f]{4})-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+/** The creation time a UUIDv7 carries in its first 48 bits (pi's session ids are v7); undefined for any other id. */
+export function uuidV7Ms(id: string): number | undefined {
+	const m = V7.exec(id);
+	return m ? Number.parseInt(`${m[1]}${m[2]}`, 16) : undefined;
+}
+
+export interface Seats {
+	/** The groups in the roster, by name. */
+	groups: readonly string[];
+	/** Each resolved member's session id → its group. */
+	groupOf: ReadonlyMap<string, string>;
+	/**
+	 * A session that was taken over after a /new → the session that took it over, and when (the
+	 * new session's id carries its creation time; Infinity when it carries none).
+	 */
+	takeovers: ReadonlyMap<string, { id: string; atMs: number }>;
+}
+
+/**
+ * The seats as the window sees them now. Takeovers come from the registrations' links, not from
+ * the roster's redirects: once the window has folded the roster to name the new session, the old
+ * id is no longer passed on the way to it, yet its messages from before the takeover still belong
+ * to the seat.
+ */
+export function seatsFrom(resolved: ResolvedRoster, peers: Peer[]): Seats {
+	const groupOf = new Map<string, string>();
+	for (const g of resolved.groups) for (const id of g.members) groupOf.set(id, g.name);
+	const claims = new Map<string, Set<string>>();
+	const claim = (oldId: string, newId: string) => {
+		if (oldId === newId) return;
+		const set = claims.get(oldId) ?? new Set<string>();
+		set.add(newId);
+		claims.set(oldId, set);
+	};
+	for (const p of peers) {
+		if (p.reg.predecessor) claim(p.reg.predecessor.id, p.reg.id);
+		if (p.reg.successor) claim(p.reg.id, p.reg.successor.id);
+	}
+	const takeovers = new Map<string, { id: string; atMs: number }>();
+	for (const [oldId, ids] of claims) {
+		// More than one claimant (an odd case): the newest id, as the roster settles it.
+		const id = [...ids].sort().at(-1)!;
+		takeovers.set(oldId, { id, atMs: uuidV7Ms(id) ?? Number.POSITIVE_INFINITY });
+	}
+	return { groups: resolved.groups.map((g) => g.name).sort(), groupOf, takeovers };
+}
+
+/** Equal for two seats exactly when every entry lands on the same tab under both. */
+export function seatsKey(seats: Seats): string {
+	const byKey = <V>(m: ReadonlyMap<string, V>) => [...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+	return JSON.stringify([seats.groups, byKey(seats.groupOf), byKey(seats.takeovers).map(([k, t]) => [k, t.id])]);
+}
+
+/** Longest takeover chain followed; a loop stops sooner. */
+const MAX_HOPS = 8;
+
+/** The session that holds `id`'s seat for a message sent at `atMs`. */
+function seatAt(id: string, atMs: number, takeovers: Seats["takeovers"]): string {
+	let current = id;
+	const visited = new Set([id]);
+	for (let hop = 0; hop < MAX_HOPS; hop++) {
+		const next = takeovers.get(current);
+		// Only what was sent before the takeover moves on: after it, the old session speaks for itself.
+		if (!next || !(atMs < next.atMs) || visited.has(next.id)) break;
+		current = next.id;
+		visited.add(current);
+	}
+	return current;
+}
+
+/** The tab an entry is on; undefined for a post of a group the roster no longer has. */
+export function tabOf(entry: Entry, seats: Seats): TabKey | undefined {
+	const src = entry.source;
+	if (src.kind === "post") return seats.groups.includes(src.group) ? groupTab(src.group) : undefined;
+	if (src.to === "*") return LOBBY;
+	const at = Date.parse(entry.sentAt);
+	const ids = src.from !== undefined ? [src.from, src.to] : [src.to];
+	let group: string | undefined;
+	for (const id of ids) {
+		const g = seats.groupOf.get(seatAt(id, at, seats.takeovers));
+		if (g === undefined || (group !== undefined && g !== group)) return LOBBY;
+		group = g;
+	}
+	return group !== undefined ? groupTab(group) : LOBBY;
+}

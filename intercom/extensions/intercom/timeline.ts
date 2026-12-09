@@ -5,6 +5,12 @@ import type { Peer } from "./peers.ts";
 import type { Message } from "./store.ts";
 import type { Target } from "./usermsg.ts";
 
+/**
+ * Where an entry was read from, which decides the tab it is on: a group's post, or a log copy
+ * between two sessions (`from` absent when the user sent it; `to` is a session id or "*").
+ */
+export type EntrySource = { kind: "post"; group: string } | { kind: "log"; from?: string; to: string };
+
 export interface Entry {
 	/** Group post: `g:<group>:<key>`; log copy: `l:<key>`. */
 	key: string;
@@ -17,6 +23,7 @@ export interface Entry {
 	kind?: "ask" | "reply" | "rename" | "new";
 	text: string;
 	fromUser: boolean;
+	source: EntrySource;
 }
 
 const USER = "user";
@@ -34,6 +41,7 @@ export function entryFromPost(group: string, key: string, msg: GroupMessage, nam
 		to: `#${group}`,
 		text: msg.text,
 		fromUser: msg.from.id === USER,
+		source: { kind: "post", group },
 	};
 }
 
@@ -45,6 +53,7 @@ export function entryFromLog(key: string, msg: Message, names: Map<string, strin
 		to: msg.to === "*" ? "全体" : (names.get(msg.to) ?? shortId(msg.to)),
 		text: msg.text,
 		fromUser: msg.from.id === USER,
+		source: msg.from.id === USER ? { kind: "log", to: msg.to } : { kind: "log", from: msg.from.id, to: msg.to },
 	};
 	if (msg.kind === "ask" || msg.kind === "reply") e.kind = msg.kind;
 	if (msg.kind === "control" && msg.op !== undefined) {
