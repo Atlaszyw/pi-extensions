@@ -2701,3 +2701,44 @@ test("chat: [下一步] leaves a pasted draft in the input box intact", async ()
 		await a.stop();
 	}
 });
+
+test("chat: two quick clicks on the same box toggle it twice", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const c = await session(cwd, "c", env);
+	const chat = chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("全体 / a / b / c"), 20000, "the window to list a, b and c");
+		const press = (col, row) => chat.write(`\x1b[<0;${col};${row}M`);
+		const release = (col, row) => chat.write(`\x1b[<0;${col};${row}m`);
+		const click = async (col, row, pause = 200) => {
+			press(col, row);
+			await sleep(30);
+			release(col, row);
+			await sleep(pause);
+		};
+		await click(2, 1);
+		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
+		await click(4, 3);
+		chat.write("alpha\r");
+		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
+		// a's box twice in quick succession (well inside a double-click's time): on, then off again.
+		await click(4, 3, 60);
+		await click(4, 3);
+		// b ticked, c the leader, then save.
+		await click(4, 4);
+		await click(7, 5);
+		await click(4, 2);
+		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
+		await eventually(() => existsSync(rosterPath), 5000, "roster.json");
+		const ids = JSON.parse(readFileSync(rosterPath, "utf8")).groups.alpha.members.map((m) => m.id).sort();
+		assert.deepEqual(ids, [registrationOf(cwd, b.pid).id, registrationOf(cwd, c.pid).id].sort(), "a was ticked and unticked");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+		await c.stop();
+	}
+});

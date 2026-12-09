@@ -477,10 +477,17 @@ class ChatView implements Component, Focusable {
 	}
 
 	/**
-	 * The wheel scrolls the timeline wherever the pointer is. Taken here, it no longer falls
-	 * through to pi's own transcript behind the window; every other mouse event still goes to pi.
+	 * Clicks on the [组] button and on the group panel's buttons and rows are this window's; the
+	 * wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. Every
+	 * other mouse event still goes to pi, so text selection keeps working.
 	 */
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		// A press on something clickable is ours from the start: pi then turns the release into a
+		// click for this window instead of starting a text selection (a second quick press on the
+		// same spot would otherwise select a word and swallow the click).
+		if (event.type === "press" && event.button === "left" && hitAt(this.hits, event.x, event.y) !== undefined) {
+			return { handled: true, render: false };
+		}
 		if (event.type === "click" && event.button === "left") {
 			const hit = hitAt(this.hits, event.x, event.y);
 			if (hit === undefined) return undefined;
