@@ -20,7 +20,7 @@ import {
 	userInboundContent,
 	type SenderRole,
 } from "./format.ts";
-import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from "./groupchat.ts";
+import { GROUP_MESSAGE_TYPE, GroupChat, NOT_IN_GROUP, type GroupHost, type GroupResult } from "./groupchat.ts";
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
@@ -55,6 +55,10 @@ const STATUS_KEY = "intercom";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
 const REPLY_ENTRY = "intercom-reply";
 const REPLIED_ENTRY = "intercom-replied";
+/** A control message carried out (or refused): its id, so a resume never handles it again. */
+const CONTROL_ENTRY = "intercom-control";
+/** What a session that understands group leaders' control messages advertises. */
+const LEADER_CAP = "leader-ctl";
 const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
 const ASK_RESTORE_MS = 24 * 3600_000;
@@ -376,6 +380,8 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	if (s.reg.mode === "print" && !busy) {
 		throw new Error("this batch session is not running; the message stays in its inbox");
 	}
+	// A group leader's request is carried out here, by the extension; the model never sees it.
+	if (msg.kind === "control") return handleControl(s, msg);
 	if (s.waiter.offer(msg)) {
 		s.pi.appendEntry(REPLY_ENTRY, { id: msg.id });
 		refreshStatus(s);
@@ -527,7 +533,7 @@ async function sendMessage(
 	kind: Message["kind"],
 	to: string,
 	text: string,
-	opts: { replyTo?: string; id?: string; toId?: string } = {},
+	opts: { replyTo?: string; id?: string; toId?: string; op?: Message["op"]; name?: string } = {},
 ): Promise<{ msg: Message; path: "doorbell" | "mailbox" | "offline"; target: { id: string; label: string } }> {
 	const s = session.current;
 	if (!s || s.stopped) throw new Error("intercom is not running in this session");
@@ -562,6 +568,8 @@ async function sendMessage(
 		to: targetId,
 		text,
 		...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+		...(opts.op ? { op: opts.op } : {}),
+		...(opts.name !== undefined ? { name: opts.name } : {}),
 		sentAt: new Date().toISOString(),
 	};
 	await writeMessage(s.root, msg);
@@ -576,6 +584,99 @@ async function sendMessage(
 		reportError(s, new Error(`could not keep a copy of the message for the chat window: ${copy.error}`));
 	}
 	return { msg, path, target: { id: targetId, label } };
+}
+
+/**
+ * The member a leader's rename_member / new_member names, after the checks every such request
+ * gets: this session leads a group, `input` is one of its members (by name, id, or an address it
+ * had before a /new), not this session, and running a version that understands the request.
+ */
+async function leaderTarget(
+	s: State,
+	input: string,
+): Promise<{ ok: true; peer: Peer; label: string; group: string } | { ok: false; error: string }> {
+	await refreshPeers(s);
+	await refreshRoster(s);
+	const resolved = resolvedRoster(s);
+	const mine = membershipOf(resolved, s.selfId);
+	if (!mine) return { ok: false, error: NOT_IN_GROUP };
+	if (mine.role !== "leader") {
+		const leader = mine.leaderId !== undefined ? s.tracker.get(mine.leaderId) : undefined;
+		const name = mine.leaderId === undefined ? "nobody" : leader ? displayName(leader.reg) : shortId(mine.leaderId);
+		return { ok: false, error: `Only the leader of #${mine.group} can do this; your user made ${name} the leader.` };
+	}
+	const members = new Set(mine.members);
+	const inGroup = (id: string) => members.has(resolved.redirects.get(id) ?? id);
+	const peers = s.tracker.peers();
+	const found = resolveTarget(
+		peers.filter((p) => p.reg.id === s.selfId || inGroup(p.reg.id)),
+		input,
+		s.selfId,
+	);
+	if (!found.ok) {
+		if (/yourself/.test(found.error)) return { ok: false, error: "You cannot do this to yourself; ask your user." };
+		const anywhere = resolveTarget(peers, input, s.selfId);
+		if (anywhere.ok) return { ok: false, error: `${displayName(anywhere.peer.reg)} is not a member of #${mine.group}.` };
+		return found;
+	}
+	const finalId = resolved.redirects.get(found.peer.reg.id) ?? found.peer.reg.id;
+	if (finalId === s.selfId) return { ok: false, error: "You cannot do this to yourself; ask your user." };
+	const peer = s.tracker.get(finalId);
+	if (!peer) return { ok: false, error: `${displayName(found.peer.reg)} is just starting; try again in a moment.` };
+	const label = displayName(peer.reg);
+	if (!peer.reg.caps?.includes(LEADER_CAP)) return { ok: false, error: `${label} runs an older intercom; ask your user to restart it first.` };
+	return { ok: true, peer, label, group: mine.group };
+}
+
+/** Write a control request into a member's inbox (with its log copy, like any message). */
+async function sendControl(
+	s: State,
+	peer: Peer,
+	op: "rename" | "new",
+	body: { name?: string; text?: string },
+): Promise<{ path: "doorbell" | "mailbox" | "offline" }> {
+	const sent = await sendMessage(s.session, "control", peer.reg.id, body.text ?? "", {
+		toId: peer.reg.id,
+		op,
+		...(body.name !== undefined ? { name: body.name } : {}),
+	});
+	return { path: sent.path };
+}
+
+/**
+ * A member's side of a control request: checked against the roster as it is now, then carried
+ * out by the extension. Always "done": a refused or stale request is not kept in the inbox.
+ */
+async function handleControl(s: State, msg: Message): Promise<"done"> {
+	s.pi.appendEntry(CONTROL_ENTRY, { id: msg.id });
+	// The chat window never sends these; a file claiming to be the user's is somebody else's.
+	if (msg.origin === "user" || msg.from.id === USER_ID) return "done";
+	const who = msg.from.name ?? shortId(msg.from.id);
+	const op = msg.op ?? "control";
+	await refreshRoster(s);
+	if (senderRole(s, msg.from.id)?.kind !== "leader") {
+		notify(s.ctx, `intercom ignored a ${op} request from ${who}: it is not the leader of this session's group`, "warning");
+		return "done";
+	}
+	if (isStale(msg.sentAt, Date.now())) {
+		notify(s.ctx, `intercom ignored a ${op} request from ${who}: it was sent over an hour ago`, "warning");
+		return "done";
+	}
+	if (msg.op === "rename") {
+		const checked = checkName(msg.name ?? "", s.tracker.peers(), s.selfId);
+		if (!checked.ok) {
+			notify(s.ctx, `leader ${who} asked for the name ${msg.name ?? ""}, but ${checked.error}`, "warning");
+			return "done";
+		}
+		const old = currentName(s.pi) ?? shortId(s.selfId);
+		if (old !== checked.name) {
+			s.pi.setSessionName(checked.name);
+			await writeReg(s.session, { name: checked.name });
+		}
+		notify(s.ctx, `leader ${who} renamed this session: ${old} → ${checked.name}`);
+		refreshStatus(s);
+	}
+	return "done";
 }
 
 /** Ids of intercom messages already written into this session's record. */
@@ -622,6 +723,7 @@ function restoreFromHistory(s: State): void {
 		if (entry.type !== "custom") continue;
 		const data = entry.data as { id?: unknown; replyTo?: unknown } | undefined;
 		if (entry.customType === REPLY_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
+		if (entry.customType === CONTROL_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
 		if (entry.customType === REPLIED_ENTRY && typeof data?.replyTo === "string") s.pending.answered(data.replyTo);
 	}
 }
@@ -825,7 +927,7 @@ async function startRuntime(
 		beat: 0,
 		owner,
 		tcp: null,
-		caps: ["user-msg", "log"],
+		caps: ["user-msg", "log", LEADER_CAP],
 	};
 
 	const seen = new SeenSet();
@@ -951,8 +1053,10 @@ interface ToolParams {
 }
 
 interface GroupToolParams {
-	action: "members" | "post" | "read";
+	action: "members" | "post" | "read" | "rename_member";
 	message?: string;
+	member?: string;
+	name?: string;
 	history?: number;
 	before?: string;
 }
@@ -973,6 +1077,20 @@ async function refreshPeers(s: State): Promise<void> {
 	} catch (error) {
 		reportError(s, error);
 	}
+}
+
+/** A leader renames one of its members: checked here, carried out by the member's extension. */
+async function renameMember(s: State, member: string, input: string): Promise<GroupResult> {
+	const target = await leaderTarget(s, member);
+	if (!target.ok) return { text: target.error, details: { action: "rename_member", error: true }, isError: true };
+	const checked = checkName(input, s.tracker.peers(), target.peer.reg.id);
+	if (!checked.ok) return { text: checked.error, details: { action: "rename_member", error: true }, isError: true };
+	const sent = await sendControl(s, target.peer, "rename", { name: checked.name });
+	const text =
+		target.peer.state === "online"
+			? `Asked ${target.label} to rename itself to ${checked.name}.`
+			: `Asked ${target.label} to rename itself to ${checked.name}; it is not running, so it renames itself when it resumes (within 1 hour).`;
+	return { text, details: { action: "rename_member", member: target.peer.reg.id, name: checked.name, delivery: sent.path } };
 }
 
 /**
@@ -1225,6 +1343,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 			"must see right now, use the intercom tool's send or ask. " +
 			"members: the group, its leader and members. post: broadcast a message to the group. " +
 			"read: unread posts, or with history the last N posts. " +
+			"rename_member (the group's leader only): give a member a new name. " +
 			"The post body limit is 16 KiB; write longer content into a file in the project and post its path.",
 		promptSnippet: "Broadcast to and read the group your user put this session in (members, post, read)",
 		promptGuidelines: [
@@ -1234,10 +1353,16 @@ function install(pi: ExtensionAPI, session: Session): void {
 			"Keep group posts short; write longer content into a file in the project and post its path.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["members", "post", "read"] as const, {
-				description: "members: the group and its leader. post: broadcast a message to the group. read: unread posts, or with history the latest ones.",
+			action: StringEnum(["members", "post", "read", "rename_member"] as const, {
+				description:
+					"members: the group and its leader. post: broadcast a message to the group. read: unread posts, or with history the latest ones. " +
+					"rename_member: (leader only) rename a member.",
 			}),
 			message: Type.Optional(Type.String({ description: "Post body, for post." })),
+			member: Type.Optional(Type.String({ description: "For rename_member: the member's name, id, or short id." })),
+			name: Type.Optional(
+				Type.String({ description: "For rename_member: the new name, a short role name with no spaces, at most 32 characters." }),
+			),
 			history: Type.Optional(
 				Type.Integer({
 					minimum: 1,
@@ -1271,6 +1396,11 @@ function install(pi: ExtensionAPI, session: Session): void {
 						break;
 					case "read":
 						r = await groups.read(p.history, p.before);
+						break;
+					case "rename_member":
+						if (!p.member) return need("rename_member needs member.");
+						if (!p.name) return need("rename_member needs name.");
+						r = await renameMember(s, p.member, p.name);
 						break;
 					default:
 						return need(`unknown action: ${String(p.action)}`);

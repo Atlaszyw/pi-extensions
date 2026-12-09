@@ -63,7 +63,7 @@ export interface Link {
 export interface Message {
 	v: 1;
 	id: string;
-	kind: "send" | "ask" | "reply";
+	kind: "send" | "ask" | "reply" | "control";
 	from: { id: string; name?: string; host: string; job?: string };
 	to: string;
 	text: string;
@@ -75,6 +75,10 @@ export interface Message {
 	group?: string;
 	groupKey?: string;
 	mentions?: string[];
+	/** control only: what the group leader asks of this session. */
+	op?: "rename" | "new";
+	/** control "rename" only: the new name. */
+	name?: string;
 }
 
 export const LIMITS = {
@@ -338,7 +342,11 @@ export function validateMessage(x: unknown): Message | undefined {
 	if (!isRecord(x)) return undefined;
 	if (x.v !== 1) return undefined;
 	if (typeof x.id !== "string" || x.id.length === 0) return undefined;
-	if (x.kind !== "send" && x.kind !== "ask" && x.kind !== "reply") return undefined;
+	if (x.kind !== "send" && x.kind !== "ask" && x.kind !== "reply" && x.kind !== "control") return undefined;
+	if (x.kind === "control") {
+		if (x.op !== "rename" && x.op !== "new") return undefined;
+		if (x.op === "rename" && (typeof x.name !== "string" || x.name.length === 0)) return undefined;
+	}
 	if (!isRecord(x.from)) return undefined;
 	if (typeof x.from.id !== "string" || typeof x.from.host !== "string") return undefined;
 	if (!optionalString(x.from.name) || !optionalString(x.from.job)) return undefined;
@@ -350,6 +358,12 @@ export function validateMessage(x: unknown): Message | undefined {
 	if (!optionalString(x.group)) delete out.group;
 	if (!optionalString(x.groupKey)) delete out.groupKey;
 	if (x.mentions !== undefined && !isStringArray(x.mentions)) delete out.mentions;
+	if (x.kind !== "control") {
+		delete out.op;
+		delete out.name;
+	} else if (x.op !== "rename") {
+		delete out.name;
+	}
 	return out as unknown as Message;
 }
 

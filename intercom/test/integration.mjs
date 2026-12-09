@@ -47,6 +47,8 @@ const SCRIPT = {
 	POST_THREE: ["intercom_group", { action: "post", message: "GROUP-THREE" }],
 	READ_HISTORY: ["intercom_group", { action: "read", history: 10 }],
 	MEMBERS: ["intercom_group", { action: "members" }],
+	RENAME_MEMBER_B: ["intercom_group", { action: "rename_member", member: "b", name: "tester" }],
+	RENAME_MEMBER_A: ["intercom_group", { action: "rename_member", member: "a", name: "x" }],
 	RENAME_REVIEWER: ["intercom", { action: "rename", name: "reviewer" }],
 	RENAME_TO_B: ["intercom", { action: "rename", name: "B" }],
 };
@@ -1224,6 +1226,19 @@ test("an old process cannot push out the one that took over", async () => {
 });
 
 /** Put a message from a peer that is not running into a session's inbox, the way a sender does. */
+/** A control message as a leader would write it, straight into a session's inbox. */
+function dropControl(cwd, toId, from, op, extra = {}) {
+	const dir = join(intercomRoot(cwd), "inbox", toId);
+	mkdirSync(dir, { recursive: true });
+	const id = randomUUID();
+	const msg = { v: 1, id, kind: "control", op, from, to: toId, text: "", sentAt: new Date().toISOString(), ...extra };
+	writeFileSync(join(dir, `.tmp-${id}`), JSON.stringify(msg));
+	renameSync(join(dir, `.tmp-${id}`), join(dir, `${id}.json`));
+}
+
+/** The pane notices (`notify`) a session has shown, as text. */
+const notices = (pi) => pi.events.filter((m) => m.type === "extension_ui_request" && m.method === "notify").map((m) => m.message ?? "");
+
 function dropInto(cwd, toId, text) {
 	const dir = join(intercomRoot(cwd), "inbox", toId);
 	mkdirSync(dir, { recursive: true });
@@ -2056,5 +2071,83 @@ test("leader: a member is told its leader's message is the user's instruction", 
 	} finally {
 		await a.stop();
 		await b.stop();
+	}
+});
+
+test("leader: rename_member renames a member", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+		await waitForGroupLine(a, /group #alpha \(you lead it\)/);
+		await waitForGroupLine(b, /group #alpha/);
+		await a.prompt("RENAME_MEMBER_B now");
+		const r = a.toolResults().at(-1);
+		assert.equal(r.name, "intercom_group");
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /Asked b to rename itself to tester/);
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "tester", 10000, "b to be renamed");
+		assert.ok(notices(b).some((t) => /leader a renamed this session: b → tester/.test(t)), JSON.stringify(notices(b)));
+		const root = rootDir(cwd, {});
+		const copies = [];
+		for (const day of await listLogDays(root)) {
+			for (const key of await listLogKeys(root, day)) {
+				const m = await readLogMessage(root, day, key);
+				if (m !== "missing" && m !== "bad") copies.push(m);
+			}
+		}
+		assert.ok(copies.some((m) => m.kind === "control" && m.op === "rename" && m.name === "tester"), "a log copy of the rename");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: a member cannot rename its leader", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+		await b.prompt("RENAME_MEMBER_A now");
+		const r = b.toolResults().at(-1);
+		assert.equal(r.isError, true);
+		assert.match(r.text, /Only the leader of #alpha can do this/);
+		await sleep(500);
+		assert.equal(registrationOf(cwd, a.pid)?.name, "a");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: a control message from a session that is not the leader is refused", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const c = await session(cwd, "c", env);
+	try {
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b, c] } });
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+		const bId = registrationOf(cwd, b.pid).id;
+		const from = (pi, name) => ({ id: registrationOf(cwd, pi.pid).id, name, host: "h" });
+		dropControl(cwd, bId, from(c, "c"), "rename", { name: "by-c" });
+		await eventually(() => notices(b).some((t) => /ignored a rename request from c: it is not the leader/.test(t)), 10000, "b to refuse c");
+
+		// The user makes c the leader; a's request, arriving after that, is refused the same way.
+		writeRosterFor(cwd, { alpha: { leader: c, members: [a, b, c] } }, 2);
+		await waitForGroupLine(b, /\(leader: c\)/);
+		dropControl(cwd, bId, from(a, "a"), "rename", { name: "by-a" });
+		await eventually(() => notices(b).some((t) => /ignored a rename request from a: it is not the leader/.test(t)), 10000, "b to refuse a");
+		assert.equal(registrationOf(cwd, b.pid)?.name, "b");
+	} finally {
+		await a.stop();
+		await b.stop();
+		await c.stop();
 	}
 });

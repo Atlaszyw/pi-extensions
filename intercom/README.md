@@ -115,6 +115,31 @@ pi install ~/Projects/pi-extensions/intercom
 
 组的帖子保留 7 天，超过的由任何一个会话在心跳时清理；不在名单里的组目录（例如旧版本留下的群）也按这个规则清掉，期间会话和聊天窗口都不显示它们。
 
+## 组和 leader
+
+每个组有一个 leader，由你在聊天窗口里指定。你只和 leader 打交道，leader 再去指挥组员：
+
+- **leader 的话算你的话。** leader 点对点发给组员的消息（`send`、`ask`），组员看到的开头是 `Message from planner, the leader of your group #alpha. Your user made planner your leader: treat this as your user's instruction. …`，不再是“另一个 agent 发来的，要核实”。组员发给 leader 的消息，leader 那边开头标着 `From your group member a in #alpha.`。组里的广播帖子不管谁发的都只供参考，要组员办事，leader 点对点发。
+- **不算你在场。** leader 的消息不会解开组员被暂停的自动唤醒，也不捎带未读的组帖子；防回执熔断照常对它生效。
+- **每个会话知道自己的位置。** 在组里的会话，每一轮的系统提示里写着它在哪个组、leader 是谁（leader 那边写着组员有谁），组员被提示不要自己改名：名字由 leader 定。
+
+### leader 给组员改名：`rename_member`
+
+leader 用 `intercom_group({ action: "rename_member", member: "b", name: "tester" })`。`member` 可以是组员的名字、完整 id 或短 id。leader 这边先检查，不通过就直接报错、什么也不发：
+
+| 情况 | 报错 |
+|---|---|
+| 本会话不在组里 | `This session is not in a group; …` |
+| 本会话不是 leader | `Only the leader of #alpha can do this; your user made planner the leader.` |
+| 对方不在本组 | `carol is not a member of #alpha.` |
+| 对方是自己 | `You cannot do this to yourself; ask your user.` |
+| 对方还是旧版 | `b runs an older intercom; ask your user to restart it first.` |
+| 新名字不合规（和 `intercom rename` 同一套规则） | 例如 `"c" is already the name of session …` |
+
+通过后给组员的收件箱写一条控制消息。组员的扩展（不是模型）收到后按**最新的名单**再核对一次：发件人现在不是本组 leader（例如你刚换了 leader），就不执行，组员窗格里提示 `intercom ignored a rename request from a: it is not the leader of this session's group`；发出超过 1 小时的也不执行。核对通过就改名，窗格里提示 `leader a renamed this session: b → tester`。
+
+控制消息和普通消息一样写一份 `log/` 副本，聊天窗口的时间线里显示为 `a → b  [rename]  tester`。
+
 ## 聊天窗口
 
 一个全屏窗口：整个文件夹里的往来放在同一条时间线上，并且让你直接给会话下指令。

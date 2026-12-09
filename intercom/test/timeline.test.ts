@@ -194,3 +194,14 @@ test("completeMention completes the @word at the cursor from the candidates", ()
 	assert.deepEqual(completeMention("@小", 2, ["小明", "小明明"]), { input: "@小明", cursor: 3 });
 	assert.deepEqual(completeMention("@小明", 3, ["小明", "bob"]), { input: "@小明 ", cursor: 4 });
 });
+
+test("a control copy shows its op as the kind", () => {
+	const from = { id: "aaaaaaaa-1111", host: "h" };
+	const rename = entryFromLog("k9", logMsg({ kind: "control", op: "rename", name: "tester", text: "", from, to: "bbbbbbbb-2222" }), names);
+	assert.equal(rename.kind, "rename");
+	assert.equal(rename.text, "tester");
+	assert.equal(rename.from, "alice");
+	const fresh = entryFromLog("k10", logMsg({ kind: "control", op: "new", text: "start on the tests", from, to: "bbbbbbbb-2222" }), names);
+	assert.equal(fresh.kind, "new");
+	assert.equal(fresh.text, "start on the tests");
+});

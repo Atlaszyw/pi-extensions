@@ -117,7 +117,8 @@ function clock(sentAt: string): string {
 function entryLines(e: Entry, width: number, theme: Theme): string[] {
 	const route = `${cleanLabel(e.from)} → ${cleanLabel(e.to)}`;
 	const head = e.fromUser ? theme.bold(theme.fg("accent", route)) : theme.bold(route);
-	const kind = e.kind ? ` ${theme.fg(e.kind === "ask" ? "warning" : "success", e.kind)}` : "";
+	const tone = e.kind === "ask" ? "warning" : e.kind === "reply" ? "success" : "accent";
+	const kind = e.kind ? ` ${theme.fg(tone, e.kind === "rename" || e.kind === "new" ? `[${e.kind}]` : e.kind)}` : "";
 	const text = clean(e.text);
 	const body = e.fromUser ? theme.fg("accent", text) : text;
 	const wrapped = wrapTextWithAnsi(`${head}${kind}  ${body}`, Math.max(1, width - GUTTER));

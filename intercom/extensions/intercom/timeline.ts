@@ -13,7 +13,8 @@ export interface Entry {
 	from: string;
 	/** "#design" | "全体" | a session's display name. */
 	to: string;
-	kind?: "ask" | "reply";
+	/** ask / reply, or a group leader's control request (rename, new). */
+	kind?: "ask" | "reply" | "rename" | "new";
 	text: string;
 	fromUser: boolean;
 }
@@ -46,6 +47,11 @@ export function entryFromLog(key: string, msg: Message, names: Map<string, strin
 		fromUser: msg.from.id === USER,
 	};
 	if (msg.kind === "ask" || msg.kind === "reply") e.kind = msg.kind;
+	if (msg.kind === "control" && msg.op !== undefined) {
+		e.kind = msg.op;
+		// A rename shows the new name; a start-over shows its kickoff (possibly empty).
+		if (msg.op === "rename") e.text = msg.name ?? "";
+	}
 	return e;
 }
 

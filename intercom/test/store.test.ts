@@ -390,3 +390,21 @@ test("validateRegistration drops a malformed link but keeps the registration", (
 		assert.equal(out.predecessor, undefined);
 	}
 });
+
+test("validateMessage accepts a control rename with a name and a control new with empty text", () => {
+	const rename = { ...baseMsg, kind: "control", op: "rename", name: "tester", text: "" };
+	assert.deepEqual(validateMessage(rename), rename);
+	const fresh = { ...baseMsg, kind: "control", op: "new", text: "" };
+	assert.deepEqual(validateMessage(fresh), fresh);
+});
+
+test("validateMessage rejects a control message without a valid op or a rename without a name", () => {
+	assert.equal(validateMessage({ ...baseMsg, kind: "control" }), undefined);
+	assert.equal(validateMessage({ ...baseMsg, kind: "control", op: "fork" }), undefined);
+	assert.equal(validateMessage({ ...baseMsg, kind: "control", op: "rename" }), undefined);
+	assert.equal(validateMessage({ ...baseMsg, kind: "control", op: "rename", name: "" }), undefined);
+});
+
+test("validateMessage drops op and name from a send", () => {
+	assert.deepEqual(validateMessage({ ...baseMsg, op: "rename", name: "x" }), baseMsg);
+});
