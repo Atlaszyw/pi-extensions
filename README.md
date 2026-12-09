@@ -44,7 +44,7 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
 
 ## dv-debug 的 MCP server
 
-`dv-debug/mcp/dv-debug-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、covq（覆盖率）、fsdbrc（signal.rc）、objq（类对象）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`fsdb_sva`、`cov_items`、`cov_why`、`fsdb_rc`、`obj_value`、`obj_writers` 等，共 38 个。
+`dv-debug/mcp/dv-debug-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、covq（覆盖率）、fsdbrc（signal.rc）、objq（类对象）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`fsdb_sva`、`cov_items`、`cov_why`、`fsdb_rc`、`obj_value`、`obj_writers`、`cov_remap` 等，共 39 个。
 
 - 工具参数由命令行工具自己的 argparse 定义生成，调用结果和命令行完全一致；fsdbq 的后台进程照常工作：FSDB 和设计库常驻，covq 的命令也在同一个后台里运行，两者共用一个 Verdi license，只有第一次调用需要签出（约 10 秒）。
 - timeline、errors、value、sample、changes、cov_items 的输出会自动保存：`fsdb_rc` 不传输入时直接用本会话保存的结果，`cov_delta` 用两份保存的 items 表做比较，不再需要 `| tee` 或 `> file`。

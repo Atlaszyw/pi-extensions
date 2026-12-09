@@ -92,6 +92,7 @@ DESCRIBE = {
     "obj_find": "First time (or every time with all) a class-object field equals a value (eq) or holds X/Z (x); no Verdi license needed.",
     "obj_sample": "Clock-by-clock table of class-object fields: the value just BEFORE each rising edge of clk (a 1-bit RTL clock); no Verdi license needed.",
     "obj_writers": "Where a class field changes: every class-method statement that writes it (assignments, ++/+=, queue methods), along the base classes, from the design's sources; no Verdi license needed.",
+    "cov_remap": "Waiver (.el) entries that no longer apply in this vdb, each matched to what it is now (matched, ambiguous, now_covered, gone, ...); draft writes the matched ones as an id<TAB>reason file for cov_exclude, every reason marked UNCONFIRMED until checked against the new RTL.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
 
@@ -241,7 +242,7 @@ def build_tools():
              DESCRIBE["fsdb_daemon"], dict(WRITES, idempotentHint=True)))
     for cmd, (sp, hlp) in subparsers(covq.build_parser()).items():
         name = "cov_" + cmd
-        ann = dict(WRITES, idempotentHint=False) if cmd == "exclude" else READ_ONLY
+        ann = dict(WRITES, idempotentHint=False) if cmd in ("exclude", "remap") else READ_ONLY
         saved = "items" if cmd == "items" else None  # cov_delta compares two saved items tables
         add(Tool(name, "covq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), ann, saved))
     for cmd, (sp, hlp) in subparsers(objq.build_parser()).items():

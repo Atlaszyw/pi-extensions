@@ -216,6 +216,16 @@ def _el_key(kind, text, scope, fsm_header, coveritem_header):
     if kind == "coveritem":
         q = el_quoted(text)
         return ("group", scope, q[0] if q else "", "")
+    if kind == "Condition":
+        q = el_quoted(text)
+        if len(q) >= 2:
+            expr = q[1].split()[:-2]
+            return ("cond", " ".join(expr)) if expr else None
+        return None
+    if kind == "Assert":
+        w = text.split()
+        q = el_quoted(text)
+        return ("assert", w[1], q[0]) if len(w) >= 2 and q else None
     return None
 
 
@@ -897,6 +907,117 @@ def cmd_exclude(db, a):
     emit(["excluded", str(len(new))], [])
 
 
+REMAP_HEADER = ["el_line", "result", "id", "status", "metric", "instance", "file", "line", "entry", "reason"]
+
+
+def _remap_ref_items(db, t, inst, metric):
+    """[(leaf, key, last ref line)] for one (instance, metric); ref lines are
+    generated here (they unload exclusions), so call after statuses are taken."""
+    scopes = None if inst is None else [inst]
+    out = []
+    for lf in walk(db, t, scopes, [metric]):
+        ref = ref_line(t, lf)
+        if ref is None:
+            continue
+        _, ents = parse_el("\n".join(ref) + "\n")
+        out.append((lf, ents[0].key if ents else None, ref[-1]))
+    return out
+
+
+def _remap_candidates(db, t, e, statuses, ref_cache):
+    """[(representative leaf, status)] candidate groups for one dropped entry:
+    items whose ref-line key equals e.key, grouped by the ref line's last line."""
+    scopes = scope_instances(db, e)
+    insts = scopes if (e.scope_kind == "MODULE" and scopes) else ([None] if scopes is None else scopes)
+    groups = collections.OrderedDict()
+    for inst in insts:
+        key = (inst, e.metric)
+        if key not in ref_cache:
+            ref_cache[key] = _remap_ref_items(db, t, inst, e.metric)
+        for lf, rkey, last in ref_cache[key]:
+            if rkey == e.key:
+                groups.setdefault(last, []).append(lf)
+    out = []
+    for leafs in groups.values():
+        rep = next((lf for lf in leafs if statuses.get(lf.id) == "uncovered"), leafs[0])
+        out.append((rep, statuses.get(rep.id)))
+    return out
+
+
+def cmd_remap(db, a):
+    """Match each waiver entry that excludes nothing to what it is now; --draft
+    writes the matched ones as an id<TAB>reason file (UNCONFIRMED) for exclude."""
+    shown = a.waiver
+    waiver = user_path(a.waiver)
+    if a.draft and os.path.exists(user_path(a.draft)):
+        die(EXIT_USAGE, "%s exists; give a new file" % a.draft)
+    if not os.path.isfile(waiver):
+        die(EXIT_NOT_FOUND, "no such exclusion file: %s" % a.waiver)
+    tests = select_tests(db, a.test_names)
+    if not tests:
+        die(EXIT_NOT_FOUND, "the vdb has no tests")
+    t = merge(tests)
+    entries, dropped = check_el(db, t, waiver)
+    _c(t, "load_exclude_file", waiver)
+
+    statuses = {}
+    seen = set()
+    for e, code, _ in dropped:
+        if code in ("no_instance", "no_module") or e.key is None:
+            continue
+        scopes = scope_instances(db, e)
+        skey = (tuple(scopes) if scopes is not None else None, e.metric)
+        if skey in seen:
+            continue
+        seen.add(skey)
+        for lf in walk(db, t, scopes, [e.metric]):
+            statuses[lf.id] = lf.status
+
+    ref_cache = {}
+    rows = []
+    draft = []
+    module_paired = False
+    for e, code, _ in dropped:
+        entry = el_printable(e.text)
+        reason = el_printable(e.annotation)
+        if code in ("no_instance", "no_module"):
+            rows.append([str(e.line), "no_scope", "-", "-", "-", "-", "-", "-", entry, reason])
+            continue
+        if e.key is None:
+            rows.append([str(e.line), "unsupported", "-", "-", "-", "-", "-", "-", entry, reason])
+            continue
+        candidates = _remap_candidates(db, t, e, statuses, ref_cache)
+        result = remap_result([status for _, status in candidates])
+        if e.scope_kind == "MODULE" and candidates:
+            module_paired = True
+        if candidates:
+            for rep, status in candidates:
+                rows.append([str(e.line), result, rep.id, status, e.metric, rep.instance, rep.file,
+                             str(rep.line), entry, reason])
+                if result == "matched":
+                    draft.append((rep.id, e))
+        else:
+            rows.append([str(e.line), result, "-", "-", e.metric or "-", e.scope, "-", "-", entry, reason])
+
+    note("%s: %d of %d entries still apply" % (shown, len(entries) - len(dropped), len(entries)))
+    if module_paired:
+        note("MODULE entries are matched per instance: the draft excludes them per instance")
+    dl = drop_lines(dropped)
+    if dl:
+        note("lines to drop from %s after migrating: %s" % (shown, " ".join(str(n) for n in dl)))
+
+    if a.draft:
+        with open(user_path(a.draft), "w", encoding="utf-8") as fh:
+            fh.write("id\treason\n")
+            for i, e in draft:
+                fh.write("%s\t%s\n" % (i, draft_reason(e, shown)))
+        for line in NOTES:
+            sys.stdout.write(line.replace("\t", " ") + "\n")
+        del NOTES[:]
+    else:
+        emit(REMAP_HEADER, rows)
+
+
 ASSERT_KIND = {"npiCovAssert": "assert", "npiCovCoverProperty": "cover_property",
                "npiCovCoverSequence": "cover_sequence"}
 
@@ -1112,6 +1233,11 @@ def build_parser():
     sp.add_argument("--daidir", help="simv.daidir of the compile (default: beside the vdb)")
     sp.add_argument("--exclude-ids", dest="exclude_ids", action="store_true",
                     help="only the static holes, as id<TAB>reason for exclude --ids")
+    sp = sub.add_parser("remap", help="match a waiver's stale entries to what they are now")
+    sp.add_argument("vdb")
+    sp.add_argument("waiver")
+    sp.add_argument("--tests", default=None, help="comma list or @file; default all tests")
+    sp.add_argument("--draft", help="write matched rows as id<TAB>reason for exclude")
     sp = sub.add_parser("delta", help="status changes between two items tables (no Verdi needed)")
     sp.add_argument("old")
     sp.add_argument("new")
@@ -1125,6 +1251,7 @@ def check_filters(a):
         bad = [m for m in a.metrics if m not in METRICS]
         if bad:
             die(EXIT_USAGE, "unknown metric %s (use %s)" % (", ".join(bad), ",".join(METRICS)))
+    if hasattr(a, "tests"):
         a.test_names = []
         if a.tests is not None:
             for n in parse_list(a.tests):
@@ -1132,6 +1259,7 @@ def check_filters(a):
                     a.test_names.append(n)
             if not a.test_names:
                 die(EXIT_USAGE, "--tests %s names no test" % a.tests)
+    if hasattr(a, "el"):
         a.el_paths = []
         a.els = []
         for el in a.el:
@@ -1144,7 +1272,8 @@ def check_filters(a):
 
 DB_COMMANDS = {"tests": cmd_tests, "items": cmd_items, "summary": cmd_summary,
                "hits": cmd_hits, "grade": cmd_grade, "asserts": cmd_asserts, "exclude": cmd_exclude,
-               "why": cmd_why}
+               "why": cmd_why,
+               "remap": cmd_remap}
 
 
 class _NoGuard(object):

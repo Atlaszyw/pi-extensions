@@ -234,6 +234,20 @@ class ElParse(unittest.TestCase):
         _, _, by = self._parse()
         self.assertEqual(by[32].key, ("group", "covfix::cg", "cp_b", ""))
 
+    def test_condition_key(self):
+        text = ('CHECKSUM: "1836372651 3338126360"\n'
+                'INSTANCE: covfix.u_dut\n'
+                'Condition 1 "3402830511" "(b && c) 1 -1" (1 "01")\n')
+        _, entries = covq.parse_el(text)
+        self.assertEqual(entries[0].key, ("cond", "(b && c)"))
+
+    def test_assert_key(self):
+        text = ('CHECKSUM: "3255571581"\n'
+                'INSTANCE: covfix.u_dut\n'
+                'Assert a_vac "assertion"\n')
+        _, entries = covq.parse_el(text)
+        self.assertEqual(entries[0].key, ("assert", "a_vac", "assertion"))
+
     def test_block_without_checksum(self):
         _, _, by = self._parse()
         e = by[34]

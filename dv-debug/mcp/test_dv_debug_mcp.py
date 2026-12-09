@@ -153,7 +153,7 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 38)
+        self.assertEqual(len(tools), 39)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
         # fsdbq's exit meanings are fsdbq_core's (2-4; 1 says "call" for a tool call)
         core = load("fsdbq_core", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
@@ -173,6 +173,9 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(tools["fsdb_changes"]["inputSchema"]["properties"]["rel"]["enum"], ["cyc", "time", "none"])
         self.assertTrue(tools["cov_items"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["cov_exclude"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools["cov_remap"]["annotations"]["readOnlyHint"])
+        self.assertEqual(tools["cov_remap"]["inputSchema"]["required"], ["vdb", "waiver"])
+        self.assertEqual(sorted(tools["cov_remap"]["inputSchema"]["properties"]), ["cwd", "draft", "tests", "vdb", "waiver"])
         self.assertNotIn("fsdb_rc_removed", tools)
         o = tools["obj_fields"]["inputSchema"]
         self.assertEqual(o["required"], ["fsdb", "object"])

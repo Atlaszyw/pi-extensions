@@ -46,6 +46,7 @@ is not its call.
 | Which holes can never be covered (and why), and what the others need | `why V` (filters as for `items`) |
 | Exclude the ones the design rules out | `why V --exclude-ids > ids.tsv`, check it, then `exclude V --ids ids.tsv --out flow.el` |
 | Exclude holes, with a reason each, into the flow's own file | `exclude V --ids reasons.tsv --out flow.el` |
+| Which waiver entries no longer apply, and what are they now? | `remap V W.el` (`--draft d.tsv`) |
 
 Filters for every vdb command: `--tests t1,t2` (or `@file`; default all tests, merged),
 `--scope INST` (instance subtree, repeatable), `--metric line,cond,branch,fsm,tgl,assert,group`,
@@ -94,6 +95,12 @@ a `--tests` that names no test is an error, and a repeated name counts once.
   counts as `newly_covered`.
 - `exclude`: prints `excluded N`. It writes the `.el` (accepted by `urg -elfile`) and
   `OUT.el.reasons.tsv` (`id key reason`).
+- `remap`: `el_line result id status metric instance file line entry reason`, one row per candidate
+  of each stale waiver entry. `result`: `matched` (one uncovered candidate), `ambiguous` (several
+  candidates, at least one uncovered), `now_covered` (one candidate, now covered),
+  `already_excluded` (one candidate, already excluded), `not_a_hole` (one candidate that is not a
+  hole), `no_hole` (several candidates, none uncovered), `gone` (no candidate), `no_scope` (its
+  instance/module is gone), `unsupported` (no matching key).
 
 ## Exclusions
 
@@ -116,6 +123,13 @@ numbers as sign-off numbers: go by URG, or migrate the waiver (`remap`).
 To append, call `exclude` again with the same `--out`: the existing file is loaded first, so its
 exclusions and reasons are kept. An excluded item that a later test hits stays `excluded` with
 `count` > 0 — a sign the exclusion was wrong.
+
+To migrate a stale waiver: `remap V W.el --draft d.tsv` writes the matched entries as an
+`id<TAB>reason` file, every reason `UNCONFIRMED: …`; check each against the current RTL and
+rewrite the reason; then `exclude --ids d.tsv --out <new flow>.el` (it refuses the draft while any
+reason is still `UNCONFIRMED`), and drop the old lines from the project's `.el` at the line numbers
+the note lists. Entries without a `CHECKSUM` and unrecognized entries are not in the drop list:
+URG still applies them.
 
 ## Common mistakes
 

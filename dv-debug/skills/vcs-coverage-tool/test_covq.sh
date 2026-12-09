@@ -237,6 +237,41 @@ expect_exit "stale gbk still exits 0" 0 $Q summary $V --el $T/gbk-stale.el
 notes $Q summary $V --el $T/gbk-stale.el | grep -qF "# note: $T/gbk-stale.el:$LG excluded nothing: Block" && pass || fail "stale gbk block noted"
 rm -rf $T
 
+# ---- remap: stale entries of a covfix waiver, matched against covfix2 (RTL changed)
+T=$(mktemp -d); mkdir $T/c2
+bash $D/testdata/covfix2/build.sh $T/c2 && pass || fail "covfix2 builds"
+V2=$T/c2/covfix2.vdb
+$Q items $V --holes --metric line,branch,fsm,tgl > $T/h.tsv
+{ printf 'id\treason\n'; row 'NR>1 && (($2=="line" && $3=="covfix.u_dut" && ($5==25||$5==28||$5==34||$5==42)) || ($2=="branch" && $3=="covfix.u_dut" && $5==25) || ($2=="fsm" && ($7=="states/S_ERR"||$7=="transitions/S_RUN->S_ERR")) || ($2=="tgl" && $3=="covfix.u_dut" && $6=="tied" && $7=="0 -> 1") || ($2=="line" && $3=="covfix.u_dut.g[0].u_leaf")) {print $1"\tx"}' < $T/h.tsv; } > $T/r.tsv
+expect_row "old waiver" $'excluded\t9' $Q exclude $V --ids $T/r.tsv --out $T/old0.el
+awk '/y = 2.d2;/{print "ANNOTATION: \"y=2 only in debug mode\""} {print}' $T/old0.el > $T/old.el
+R=$($Q remap $V2 $T/old.el 2>&1)
+res() { printf '%s\n' "$R" | awk -F'\t' -v e="$1" 'index($9, e) {print $2}' | sort | uniq -c | awk '{print $2"x"$1}' | tr '\n' ' '; }
+[ "$(res 'State S_ERR')" = "matchedx1 " ] && pass || fail "State S_ERR matched ($(res 'State S_ERR'))"
+[ "$(res 'S_RUN ,-,1')" = "matchedx1 " ] && pass || fail "branch arm matched"
+[ "$(res 'st <= S_ERR;')" = "gonex1 " ] && pass || fail "removed statement gone"
+[ "$(res 'st <= S_IDLE;')" = "ambiguousx3 " ] && pass || fail "repeated statement ambiguous ($(res 'st <= S_IDLE;'))"
+printf '%s\n' "$R" | awk -F'\t' 'index($9,"st <= S_IDLE;") {print $4}' | sort | tr '\n' ' ' | grep -qx 'covered covered uncovered ' && pass || fail "ambiguous rows carry status"
+[ "$(res "y = 2'd2;")" = "matchedx1 " ] && pass || fail "shifted block matched"
+printf '%s\n' "$R" | awk -F'\t' 'index($9,"y = 2") {print $10}' | grep -qx 'y=2 only in debug mode' && pass || fail "annotation carried"
+[ "$(res 'dead <= 1;')" = "now_coveredx1 " ] && pass || fail "now covered"
+[ "$(res 'Toggle 0to1 tied')" = "gonex1 " ] && pass || fail "renamed signal gone"
+printf '%s\n' "$R" | grep -qF "# note: $T/old.el: 1 of 8 entries still apply" && pass || fail "leaf entry still applies"
+printf '%s\n' "$R" | grep -qF "# note: lines to drop from $T/old.el after migrating:" && pass || fail "drop list"
+[ "$(printf '%s\n' "$R" | grep -F 'lines to drop' | awk -F': ' '{print $NF}' | wc -w)" -eq 7 ] && pass || fail "seven lines to drop"
+# draft: matched rows, UNCONFIRMED until rewritten
+expect_exit "remap --draft" 0 $Q remap $V2 $T/old.el --draft $T/d.tsv
+[ "$(tail -n +2 $T/d.tsv | wc -l)" -eq 3 ] && pass || fail "three matched rows in the draft"
+[ "$(tail -n +2 $T/d.tsv | cut -f2 | grep -c '^UNCONFIRMED: ')" -eq 3 ] && pass || fail "draft reasons UNCONFIRMED"
+expect_exit "exclude refuses an unconfirmed draft" 1 $Q exclude $V2 --ids $T/d.tsv --out $T/new.el
+[ ! -e $T/new.el ] && pass || fail "refusal writes nothing"
+sed 's/\tUNCONFIRMED: /\tchecked against covfix2: /' $T/d.tsv > $T/ok.tsv
+expect_row "confirmed draft excludes" $'excluded\t3' $Q exclude $V2 --ids $T/ok.tsv --out $T/new.el
+[ -z "$($Q summary $V2 --el $T/new.el 2>/dev/null | grep '^# note: ')" ] && pass || fail "migrated waiver applies fully"
+expect_exit "draft never overwrites" 1 $Q remap $V2 $T/old.el --draft $T/d.tsv
+expect_exit "missing waiver" 2 $Q remap $V2 $T/nosuch.el
+rm -rf $T
+
 # ---- fsdbq's background server runs covq too: one license; daemon and direct agree
 for c in "tests $V" "summary $V --tests t_a" "items $V --holes --metric line,branch" "asserts $V" "grade $V" \
          "hits $V --tests t_b" "tests /nonexistent.vdb" "items $V --metric bogus" "summary $V --tests nosuch"; do
