@@ -21,7 +21,7 @@ import { after, before, test } from "node:test";
 import { writeGroupMessage } from "../extensions/intercom/groups.ts";
 import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom/log.ts";
 import { PeerTracker, scanPeers, timing } from "../extensions/intercom/peers.ts";
-import { ROSTER_FILE, RosterCache, resolveRoster } from "../extensions/intercom/roster.ts";
+import { ROSTER_FILE, RosterCache, foldIfNeeded, resolveRoster } from "../extensions/intercom/roster.ts";
 import { rootDir } from "../extensions/intercom/store.ts";
 import { sendAsUser } from "../extensions/intercom/usermsg.ts";
 
@@ -2345,5 +2345,36 @@ test("leader: a resumed old session is out of the group", async () => {
 		await a.stop();
 		await b.stop();
 		if (resumed) await resumed.stop();
+	}
+});
+
+test("chat: the window folds a takeover into the roster", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const aId = registrationOf(cwd, a.pid).id;
+		const oldId = registrationOf(cwd, b.pid).id;
+		const created = await b.send({ type: "new_session" });
+		assert.equal(created.success, true, JSON.stringify(created));
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+
+		const root = rootDir(cwd, {});
+		const tracker = new PeerTracker(timing({ PI_INTERCOM_HEARTBEAT_MS: HEARTBEAT }));
+		await scanPeers(root, tracker);
+		assert.equal(await foldIfNeeded(root, new RosterCache(root), tracker.peers()), true);
+		const roster = JSON.parse(readFileSync(join(intercomRoot(cwd), ROSTER_FILE), "utf8"));
+		assert.equal(roster.rev, 2);
+		assert.deepEqual(roster.groups.alpha.members, [
+			{ id: aId, since: 1 },
+			{ id: fresh.id, since: 2 },
+		]);
+		assert.equal(await foldIfNeeded(root, new RosterCache(root), tracker.peers()), false);
+	} finally {
+		await a.stop();
+		await b.stop();
 	}
 });

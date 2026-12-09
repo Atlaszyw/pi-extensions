@@ -307,6 +307,27 @@ export function foldRoster(roster: Roster, resolved: ResolvedRoster): Roster | u
 	return changed ? { v: 1, rev: roster.rev, groups } : undefined;
 }
 
+/**
+ * One fold step as the chat window runs it: re-read the roster, resolve it against `peers`, and
+ * save the folded roster when any entry moved to a session that took it over. True when it saved;
+ * false when nothing moved, or the roster changed under it, or the write failed (the next round
+ * tries again).
+ */
+export async function foldIfNeeded(root: string, cache: RosterCache, peers: Peer[]): Promise<boolean> {
+	await cache.refresh();
+	const current = cache.current();
+	const folded = foldRoster(current, resolveRoster(current, peers));
+	if (!folded) return false;
+	try {
+		const saved = await saveRoster(root, folded, current.rev);
+		if (!saved.ok) return false;
+	} catch {
+		return false;
+	}
+	await cache.refresh();
+	return true;
+}
+
 /** Any session that took this one over, whatever the rev (for the panel's label). */
 export function replacedBy(peers: Peer[], id: string): string | undefined {
 	const byId = new Map(peers.map((p) => [p.reg.id, p]));

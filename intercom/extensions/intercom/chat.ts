@@ -43,7 +43,7 @@ import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry, Measure } from "./timeline.ts";
-import { RosterCache, resolveRoster, type ResolvedRoster } from "./roster.ts";
+import { RosterCache, foldIfNeeded, resolveRoster, type ResolvedRoster } from "./roster.ts";
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
@@ -188,6 +188,8 @@ class Feed {
 	readonly tracker: PeerTracker;
 	/** The groups the user formed (roster.json), as last read. */
 	readonly roster: RosterCache;
+	/** Set by the group panel while it edits, so the window does not fold the roster under it. */
+	holdFold = false;
 	private readonly root: string;
 	private readonly names = new Map<string, string>();
 	/** Timeline keys read, being read, or unreadable for good. */
@@ -235,7 +237,10 @@ class Feed {
 			// The registrations are read again next round.
 		}
 		for (const p of this.tracker.peers()) this.names.set(p.reg.id, displayName(p.reg));
-		await this.roster.refresh();
+		// The window is the roster's only writer: it keeps the ids there those of the sessions now
+		// in each seat, so takeover chains stay one step long.
+		if (this.holdFold) await this.roster.refresh();
+		else await foldIfNeeded(this.root, this.roster, this.tracker.peers()).catch(() => false);
 
 		const tasks: ReadTask[] = [];
 		const inRoster = new Set(this.groups());
