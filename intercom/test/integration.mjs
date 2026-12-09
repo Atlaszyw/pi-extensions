@@ -2546,3 +2546,24 @@ test("leader: a start-over another extension refuses leaves the member working a
 		await b.stop();
 	}
 });
+
+test("leader: mail that reaches the old inbox after the takeover still reaches the new session", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_BARE now");
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		await sleep(500);
+		// A sender whose view still predates the takeover writes to the old inbox.
+		dropInto(cwd, oldId, "LATE-FOR-B after the takeover");
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "LATE-FOR-B").length > 0, 15000, "the late message in the new session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});

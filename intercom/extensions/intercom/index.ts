@@ -26,7 +26,7 @@ import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId,
 import { Receiver, SeenSet } from "./receiver.ts";
 import { RosterCache, membershipOf, resolveRoster, type Membership, type ResolvedRoster, type Roster } from "./roster.ts";
 import { holdsRegistration } from "./ownership.ts";
-import { USER_ID, isStale } from "./usermsg.ts";
+import { STALE_MS, USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
 import { WAKE } from "./wake.ts";
 import {
@@ -144,6 +144,12 @@ interface State {
 	pendingReset?: { id: string; from: Message["from"]; text: string };
 	/** The start-over is running: from the command until pi shuts this session down. */
 	switching: boolean;
+	/**
+	 * The session this one took over, whose inbox it keeps emptying into its own for a while:
+	 * mail can reach the old inbox after the takeover (a sender that has not seen it yet, a file
+	 * NFS had not listed). Until `until`, or until the old session runs again.
+	 */
+	adoptFrom?: { id: string; until: number };
 	/**
 	 * When this session last asked pi for a turn (a point-to-point wake, a catch-up, a group
 	 * digest); cleared by agent_start. pi can still report idle between the request and the
@@ -715,6 +721,25 @@ async function handleControl(s: State, msg: Message): Promise<"done"> {
 	return "done";
 }
 
+/**
+ * Keep taking over mail that lands in the predecessor's inbox after the takeover. Stops for good
+ * when the time is up, or when the old session runs again (the user resumed it: its mail is its own).
+ */
+async function adoptLateMail(s: State): Promise<void> {
+	const from = s.adoptFrom;
+	if (!from) return;
+	const old = s.tracker.get(from.id);
+	if (Date.now() > from.until || (old !== undefined && old.state !== "exited")) {
+		s.adoptFrom = undefined;
+		return;
+	}
+	try {
+		await adoptInbox(s.root, from.id, s.selfId);
+	} catch (error) {
+		reportError(s, error);
+	}
+}
+
 /** Run the start-over command; pi dispatches it as if typed, which a tool or a receiver cannot do. */
 function requestReset(s: State): void {
 	if (s.stopped || !s.pendingReset) return;
@@ -750,6 +775,7 @@ async function takeSeat(s: State, handoff: Handoff): Promise<void> {
 	} catch (error) {
 		reportError(s, error);
 	}
+	s.adoptFrom = { id: handoff.fromId, until: Date.now() + STALE_MS };
 	notify(s.ctx, `this session took over ${handoff.name ?? shortId(handoff.fromId)} in group #${seat.group}`);
 }
 
@@ -828,6 +854,7 @@ async function heartbeatRound(s: State): Promise<void> {
 		reportError(s, error);
 	}
 	await s.receiver.reclaimStale();
+	await adoptLateMail(s);
 	if (s.groups) {
 		try {
 			await s.groups.cleanup(Date.now());
