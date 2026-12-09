@@ -2623,3 +2623,28 @@ test("leader: the request that started a member over is never carried out again 
 		await b.stop();
 	}
 });
+
+test("leader: right after the leader's own /new, its members know it at the default heartbeat", async () => {
+	const cwd = workdir();
+	// The default 20 s heartbeat: b's view of the folder is refreshed rarely.
+	const env = { PI_INTERCOM_POLL_MS: FAST_POLL, PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldA = registrationOf(cwd, a.pid).id;
+		const created = await a.send({ type: "new_session" });
+		assert.equal(created.success, true, JSON.stringify(created));
+		await eventually(() => successorOf(cwd, a.pid, oldA), 15000, "a's new session");
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => sentToB(b), 8000, "hello-b");
+		assert.match(sentToB(b).text, /the leader of your group #alpha/);
+		await a.prompt("RENAME_MEMBER_B now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => registrationOf(cwd, b.pid)?.name === "tester", 10000, "b renamed by the new leader session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});

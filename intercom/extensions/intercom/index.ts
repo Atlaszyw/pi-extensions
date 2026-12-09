@@ -396,6 +396,13 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	// A replaced or shut-down session must not inject into the session that took its place;
 	// throwing makes the receiver put the file back for the new one.
 	if (s.stopped) throw new Error("intercom is not running in this session any more");
+	// A sender this session has never seen may be a member or the leader that just took over
+	// after a /new: look once (bounded) before deciding how to word its message. Before the
+	// busy/idle reading below, which must not go stale across an await.
+	if (!(msg.origin === "user" && msg.from.id === USER_ID) && s.tracker.get(msg.from.id) === undefined) {
+		await refreshPeers(s);
+		if (s.stopped) throw new Error("intercom is not running in this session any more");
+	}
 	// pi's own notion of "a turn is running" is the pair of flags below. agent_settled sets
 	// _isAgentRunActive=false before it awaits the handlers, so during that window isIdle() is
 	// already true while our agent_start/agent_settled flag is still set. Two cases follow:
@@ -688,6 +695,8 @@ async function handleControl(s: State, msg: Message): Promise<"done"> {
 	const who = msg.from.name ?? shortId(msg.from.id);
 	const op = msg.op ?? "control";
 	await refreshRoster(s);
+	// Not recognised: the leader may have just taken over after its own /new. Look once more.
+	if (senderRole(s, msg.from.id)?.kind !== "leader") await refreshPeers(s);
 	if (senderRole(s, msg.from.id)?.kind !== "leader") {
 		notify(s.ctx, `intercom ignored a ${op} request from ${who}: it is not the leader of this session's group`, "warning");
 		return "done";
