@@ -36,41 +36,26 @@ import type {
 } from "@earendil-works/pi-tui";
 
 import { DoorbellClient } from "./doorbell.ts";
-import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage, removeGroupDir } from "./groups.ts";
+import { Feed, TIMELINE_MAX } from "./feed.ts";
+import { GROUP_LIMITS, removeGroupDir } from "./groups.ts";
 import { hitAt, lineHits, type Hit } from "./hits.ts";
 import { GroupPanel, type PanelAction, type PanelClick, type PanelLine, type PanelSegment, type PanelSession } from "./panel.ts";
-import { listLogDays, listLogKeys, logDay, readLogMessage } from "./log.ts";
-import { PeerTracker, scanPeers, timing, displayName } from "./peers.ts";
+import { PeerTracker, timing, displayName } from "./peers.ts";
 import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
-import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
-import type { Entry, Measure } from "./timeline.ts";
-import { RosterCache, foldIfNeeded, replacedBy, resolveRoster, saveRoster, type ResolvedRoster } from "./roster.ts";
+import { completeMention, targetsFor } from "./timeline.ts";
+import type { Entry, Measure, Timeline } from "./timeline.ts";
+import { replacedBy, saveRoster } from "./roster.ts";
 import { followTakeover, outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
-/** Newest posts read from a group the first time it is seen. */
-const GROUP_FIRST = 300;
-/** Most entries one load at the top reads. */
-const PAGE = 300;
 /** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
 const OLDER_QUIET_MS = 2000;
 const LOADING_OLDER = "正在加载更早的消息…";
-/** Entries kept in memory; older ones fall off. */
-const TIMELINE_MAX = 3000;
-/** Files read at once. */
-const READ_CONCURRENCY = 16;
 /** Delivery lines kept for the window. */
 const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
-const DAY_MS = 86_400_000;
-/**
- * `Feed.floors` keys: one per source, and the log never shares a key with a group — a group
- * may legally be called "log", and then the two would move each other's boundary.
- */
-const LOG_FLOOR = "l:";
-const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
 const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点顶栏的 [组] 管理组 · Ctrl+C 退出";
 /** The top bar's button that opens and closes the group panel, at its first columns. */
@@ -180,193 +165,6 @@ function offsetOf(lines: string[], cursor: { line: number; col: number }): numbe
 	let offset = 0;
 	for (let i = 0; i < cursor.line && i < lines.length; i++) offset += lines[i].length + 1;
 	return offset + cursor.col;
-}
-
-// ------------------------------------------------------------------ files → timeline
-
-interface ReadTask {
-	id: string;
-	read: () => Promise<Entry | undefined>;
-}
-
-/**
- * Everything the window knows from disk: sessions, groups and the timeline. Each source (the
- * log, or one group) has a floor: keys from it up are read as they appear, older ones only
- * when the user pages back. A file is read once; a failed read is retried on the next round.
- */
-class Feed {
-	readonly timeline = new Timeline({ max: TIMELINE_MAX });
-	readonly tracker: PeerTracker;
-	/** The groups the user formed (roster.json), as last read. */
-	readonly roster: RosterCache;
-	/** Set by the group panel while it edits, so the window does not fold the roster under it. */
-	holdFold = false;
-	private readonly root: string;
-	private readonly names = new Map<string, string>();
-	/** Timeline keys read, being read, or unreadable for good. */
-	private readonly seen = new Set<string>();
-	private readonly floors = new Map<string, string>();
-	private readonly groupKeys = new Map<string, string[]>();
-	private chain: Promise<void> = Promise.resolve();
-	loaded = false;
-
-	constructor(root: string, tracker: PeerTracker) {
-		this.root = root;
-		this.tracker = tracker;
-		this.roster = new RosterCache(root);
-	}
-
-	/** Refresh and paging touch the same floors: one at a time. */
-	serial<T>(fn: () => Promise<T>): Promise<T> {
-		const run = this.chain.then(fn);
-		this.chain = run.then(
-			() => undefined,
-			() => undefined,
-		);
-		return run;
-	}
-
-	/** The groups in the roster, by name. A post directory the roster does not have is not shown. */
-	groups(): string[] {
-		return Object.keys(this.roster.current().groups).sort();
-	}
-
-	/** The roster resolved against the sessions as last scanned. */
-	resolved(): ResolvedRoster {
-		return resolveRoster(this.roster.current(), this.tracker.peers());
-	}
-
-	/** Each group's members now: who a group send reaches. */
-	members(): GroupMembers {
-		return new Map(this.resolved().groups.map((g) => [g.name, g.members]));
-	}
-
-	async refresh(nowMs: number = Date.now()): Promise<void> {
-		try {
-			await scanPeers(this.root, this.tracker);
-		} catch {
-			// The registrations are read again next round.
-		}
-		for (const p of this.tracker.peers()) this.names.set(p.reg.id, displayName(p.reg));
-		// The window is the roster's only writer: it keeps the ids there those of the sessions now
-		// in each seat, so takeover chains stay one step long.
-		if (this.holdFold) await this.roster.refresh();
-		else await foldIfNeeded(this.root, this.roster, this.tracker.peers()).catch(() => false);
-
-		const tasks: ReadTask[] = [];
-		const inRoster = new Set(this.groups());
-		const dirs = (await listGroups(this.root).catch(() => undefined))?.filter((g) => inRoster.has(g));
-		for (const group of dirs ?? []) {
-			const keys = await listGroupKeys(this.root, group).catch(() => undefined);
-			if (!keys) continue;
-			this.groupKeys.set(group, keys);
-			let floor = this.floors.get(groupFloor(group));
-			if (floor === undefined) {
-				floor = keys.length > GROUP_FIRST ? keys[keys.length - GROUP_FIRST] : "";
-				this.floors.set(groupFloor(group), floor);
-			}
-			for (const key of keys) if (key >= floor) this.queue(tasks, `g:${group}:${key}`, () => this.readPost(group, key));
-		}
-
-		const yesterday = logDay(new Date(nowMs - DAY_MS).toISOString());
-		const listed: { day: string; key: string }[] = [];
-		for (const day of [yesterday, logDay(new Date(nowMs).toISOString())]) {
-			const keys = await listLogKeys(this.root, day).catch(() => undefined);
-			for (const key of keys ?? []) listed.push({ day, key });
-		}
-		let logFloor = this.floors.get(LOG_FLOOR);
-		if (logFloor === undefined) {
-			// Today and yesterday, unless that is more than the timeline keeps.
-			logFloor = listed.length > TIMELINE_MAX ? listed[listed.length - TIMELINE_MAX].key : yesterday.replace(/-/g, "");
-			this.floors.set(LOG_FLOOR, logFloor);
-		}
-		for (const { day, key } of listed) if (key >= logFloor) this.queue(tasks, `l:${key}`, () => this.readCopy(day, key));
-
-		this.timeline.add(await this.readAll(tasks));
-		this.loaded = true;
-	}
-
-	/** Reads up to one page of entries older than everything loaded; "full" when memory is. */
-	async loadOlder(): Promise<number | "full"> {
-		const room = TIMELINE_MAX - this.timeline.entries().length;
-		if (room <= 0) return "full";
-		const want = Math.min(PAGE, room);
-		const found: (ReadTask & { source: string; key: string })[] = [];
-
-		const logFloor = this.floors.get(LOG_FLOOR);
-		if (logFloor !== undefined) {
-			const days = (await listLogDays(this.root).catch(() => [] as string[])).filter((d) => d.replace(/-/g, "") <= logFloor.slice(0, 8));
-			let count = 0;
-			for (const day of days.reverse()) {
-				const keys = await listLogKeys(this.root, day).catch(() => undefined);
-				// A day that cannot be listed now stops the walk, so the floor never passes it.
-				if (!keys) break;
-				// Unseen keys above the floor are copies an earlier page failed to read: retry them.
-				const older = keys.filter((k) => k < logFloor || !this.seen.has(`l:${k}`));
-				for (const key of older) found.push({ source: LOG_FLOOR, key, id: `l:${key}`, read: () => this.readCopy(day, key) });
-				count += older.length;
-				if (count >= want) break;
-			}
-		}
-		for (const [group, keys] of this.groupKeys) {
-			const floor = this.floors.get(groupFloor(group));
-			if (floor === undefined) continue;
-			for (const key of keys.filter((k) => k < floor).slice(-want)) {
-				found.push({ source: groupFloor(group), key, id: `g:${group}:${key}`, read: () => this.readPost(group, key) });
-			}
-		}
-
-		// Keys of every source start with the send time, so the newest `want` across sources is
-		// a run at the top of each source: each floor moves down to the oldest key taken from it.
-		found.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0));
-		const taken = found.slice(0, want);
-		for (const t of taken) {
-			const floor = this.floors.get(t.source);
-			if (floor === undefined || t.key < floor) this.floors.set(t.source, t.key);
-		}
-		const tasks: ReadTask[] = [];
-		for (const t of taken) this.queue(tasks, t.id, t.read);
-		return this.timeline.add(await this.readAll(tasks));
-	}
-
-	private queue(tasks: ReadTask[], id: string, read: () => Promise<Entry | undefined>): void {
-		if (this.seen.has(id)) return;
-		this.seen.add(id);
-		tasks.push({ id, read });
-	}
-
-	private async readPost(group: string, key: string): Promise<Entry | undefined> {
-		const msg = await readGroupMessage(this.root, group, key);
-		// Gone (cleaned up) or unreadable for good: stays seen, never read again.
-		if (msg === "missing" || msg === "bad") return undefined;
-		return entryFromPost(group, key, msg, this.names);
-	}
-
-	private async readCopy(day: string, key: string): Promise<Entry | undefined> {
-		const msg = await readLogMessage(this.root, day, key);
-		if (msg === "missing" || msg === "bad") return undefined;
-		return entryFromLog(key, msg, this.names);
-	}
-
-	private async readAll(tasks: ReadTask[]): Promise<Entry[]> {
-		const out: Entry[] = [];
-		let next = 0;
-		const worker = async () => {
-			while (next < tasks.length) {
-				const task = tasks[next++];
-				try {
-					const entry = await task.read();
-					if (entry) out.push(entry);
-				} catch {
-					// A transient error (NFS): read it again next round.
-					this.seen.delete(task.id);
-				}
-			}
-		};
-		await Promise.all(Array.from({ length: Math.min(READ_CONCURRENCY, tasks.length) }, worker));
-		// In time order, each Timeline.add insert lands at the end instead of scanning back.
-		return out.sort((a, b) => (a.sentAt !== b.sentAt ? (a.sentAt < b.sentAt ? -1 : 1) : a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-	}
 }
 
 // ------------------------------------------------------------------ the window
@@ -593,7 +391,7 @@ class ChatView implements Component, Focusable {
 
 	private body(width: number, height: number): string[] {
 		const { theme, feed } = this.deps;
-		const timeline = feed.timeline;
+		const timeline = this.timeline();
 		const entries = timeline.entries();
 		if (entries.length === 0) {
 			this.bodyRows = height;
@@ -623,9 +421,15 @@ class ChatView implements Component, Focusable {
 		return out;
 	}
 
+	/** The timeline of the tab on screen. */
+	private timeline(): Timeline {
+		const { tabs } = this.deps.feed;
+		return tabs.timeline(tabs.current());
+	}
+
 	/** Lines each entry takes at this width, its delivery lines included. */
 	private measure(width: number): Measure {
-		const entries = this.deps.feed.timeline.entries();
+		const entries = this.timeline().entries();
 		return (i) => this.blockOf(entries, i, width).length;
 	}
 
@@ -636,7 +440,7 @@ class ChatView implements Component, Focusable {
 
 	/** Moves the timeline by lines; running into the top of what is loaded reads older entries. */
 	private scroll(delta: number): void {
-		const hitTop = this.deps.feed.timeline.scrollBy(delta, this.bodyRows, this.measure(this.cacheWidth));
+		const hitTop = this.timeline().scrollBy(delta, this.bodyRows, this.measure(this.cacheWidth));
 		if (!hitTop) return;
 		// A wheel flick is a dozen events: one load at a time, and none for a while after the
 		// disk had nothing older, so the top of a long history does not list log/ over and over.
@@ -651,11 +455,14 @@ class ChatView implements Component, Focusable {
 		this.notice = LOADING_OLDER;
 		this.deps.tui.requestRender();
 		try {
-			const added = await this.deps.feed.serial(() => this.deps.feed.loadOlder());
+			const { feed } = this.deps;
+			const tab = feed.tabs.current();
+			const added = await feed.serial(() => feed.loadOlder(tab));
 			if (added === "full") this.notice = `时间线已有 ${TIMELINE_MAX} 条，不再往前加载`;
-			else if (added === 0) this.notice = "没有更早的消息了";
-			else this.notice = `已加载更早的 ${added} 条，继续往上翻可以看到`;
-			if (added === "full" || added === 0) {
+			else if (added.read === 0) this.notice = "没有更早的消息了";
+			else if (added.here === 0) this.notice = "这一批里没有这一页的更早消息，继续往上翻再找";
+			else this.notice = `已加载更早的 ${added.here} 条，继续往上翻可以看到`;
+			if (added === "full" || added.read === 0) {
 				this.olderQuietUntil = Date.now() + OLDER_QUIET_MS;
 				this.olderNotice = this.notice;
 			}
@@ -744,7 +551,8 @@ class ChatView implements Component, Focusable {
 	// -------------------------------------------------------------- picker and input
 
 	private targets(): { label: string; target: Target }[] {
-		return targetsFor(this.deps.feed.groups(), this.deps.feed.tracker.peers(), new Set(this.deps.feed.resolved().redirects.keys()));
+		const { feed } = this.deps;
+		return targetsFor(feed.tabs.current(), feed.members(), feed.tracker.peers(), new Set(feed.resolved().redirects.keys()));
 	}
 
 	private pickerLine(width: number): string {
@@ -817,7 +625,7 @@ class ChatView implements Component, Focusable {
 		const note: Note = { sentAt: sentAt.toISOString(), text: "发送中…" };
 		this.notes.push(note);
 		if (this.notes.length > NOTE_MAX) this.notes.shift();
-		this.deps.feed.timeline.toBottom();
+		this.timeline().toBottom();
 		this.deps.send(target, text, sentAt).then(
 			(outcome) => {
 				note.text = outcomeText(outcome, target);
