@@ -1519,7 +1519,8 @@ test("group: a direct send still wakes at once, and that turn carries no digest"
 		const digestRequest = requests.findIndex((r, i) => i >= n0 && r.last.includes("Group chat:"));
 		const turn = requests
 			.slice(n0, digestRequest === -1 ? requests.length : digestRequest)
-			.filter((r) => r.all.includes("hello-b") && r.all.includes("another pi agent session") && !r.all.includes("SEND_TO"));
+			// a leads #design here, so its message comes with the leader's wording.
+			.filter((r) => r.all.includes("hello-b") && r.all.includes("the leader of your group") && !r.all.includes("SEND_TO"));
 		assert.ok(turn.length >= 1, "b's turn reached the model");
 		for (const r of turn) assert.ok(!r.all.includes("GROUP-ONE"), "that turn carries no group post");
 	} finally {
