@@ -131,6 +131,176 @@ def assert_verdict(kind, attempts, success, vacuous, failure):
     return "ok"
 
 
+EL_METRIC = {"Block": "line", "Branch": "branch", "Condition": "cond", "Toggle": "tgl",
+             "Fsm": "fsm", "State": "fsm", "Transition": "fsm", "Assert": "assert",
+             "coveritem": "group", "bins": "group"}
+
+ElEntry = collections.namedtuple(
+    "ElEntry", "line checksum scope_kind scope context text kind metric annotation key")
+
+_QUOTED_RE = re.compile(r'"([^"]*)"')
+
+
+def el_quoted(s):
+    """The contents of each "..." in one line."""
+    return _QUOTED_RE.findall(s)
+
+
+def _el_kind(line):
+    words = line.split()
+    return words[0] if words else ""
+
+
+def _el_key(kind, text, scope, fsm_header, coveritem_header):
+    """The matching key of an .el entry, or None for kinds whose key is
+    decided later (Condition/Assert) or whose line is malformed."""
+    if kind == "Block":
+        q = el_quoted(text)
+        return ("line", q[1]) if len(q) >= 2 else None
+    if kind == "Branch":
+        q = el_quoted(text)
+        return ("branch", q[1], q[-1]) if len(q) >= 3 else None
+    if kind == "Toggle":
+        w = text.split()
+        if len(w) < 3:
+            return None
+        bit = w[3] if len(w) > 3 and w[3].startswith("[") and w[3].endswith("]") else ""
+        return ("tgl", w[1], w[2], bit)
+    if kind in ("State", "Transition"):
+        if fsm_header is None:
+            return None
+        w = text.split()
+        if len(w) < 2 or len(fsm_header.split()) < 2:
+            return None
+        return ("fsm", fsm_header.split()[1], kind, w[1])
+    if kind == "Fsm":
+        w = text.split()
+        return ("fsm", w[1], "", "") if len(w) > 1 else None
+    if kind == "bins":
+        if coveritem_header is None:
+            return None
+        q = el_quoted(coveritem_header)
+        name = q[0] if q else ""
+        rest = re.match(r"\s*bins\b(.*)$", text).group(1).strip()
+        return ("group", scope, name, rest)
+    if kind == "coveritem":
+        q = el_quoted(text)
+        return ("group", scope, q[0] if q else "", "")
+    return None
+
+
+def parse_el(text):
+    """Split a VCS/URG .el exclusion file into (header, [ElEntry]).
+
+    header is the leading // comment lines, each ending with \\n. Each ElEntry
+    is one excluded object; its context holds the raw lines (checksum, scope,
+    Fsm/coveritem header, annotation) to write before it when the entry is
+    loaded alone. Trailing whitespace and \\r are stripped from every stored
+    line; leading indentation is kept."""
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines) and lines[i].startswith("//"):
+        i += 1
+    header = "".join(ln.rstrip() + "\n" for ln in lines[:i])
+
+    items = []
+    for j in range(i, len(lines)):
+        ln = lines[j].rstrip()
+        if ln:
+            items.append((j + 1, ln))
+
+    entries = []
+    scope_kind = None
+    scope = ""
+    checksum_line = None
+    scope_checksum = None
+    scope_line = None
+    fsm_header = None
+    coveritem_header = None
+    annotation_line = None
+
+    n = len(items)
+    for k in range(n):
+        lineno, line = items[k]
+        kind = _el_kind(line)
+
+        if kind == "CHECKSUM:":
+            continue
+
+        if kind in ("INSTANCE:", "MODULE:", "covergroup"):
+            prev = items[k - 1][1] if k > 0 else None
+            if prev is not None and prev.startswith("CHECKSUM:"):
+                checksum_line = prev
+                q = el_quoted(prev)
+                scope_checksum = q[0] if q else None
+            else:
+                checksum_line = None
+                scope_checksum = None
+            rest = line.split(None, 1)
+            scope = rest[1] if len(rest) > 1 else ""
+            if kind == "INSTANCE:":
+                scope_kind = "INSTANCE"
+            elif kind == "MODULE:":
+                scope_kind = "MODULE"
+            else:
+                scope_kind = "covergroup"
+            scope_line = line
+            fsm_header = None
+            coveritem_header = None
+            continue
+
+        if kind == "ANNOTATION:":
+            annotation_line = line
+            continue
+
+        if kind == "Fsm":
+            nxt = items[k + 1][1] if k + 1 < n else None
+            if nxt is not None and _el_kind(nxt) in ("State", "Transition"):
+                fsm_header = line
+                coveritem_header = None
+                continue
+            fsm_header = None
+            coveritem_header = None
+
+        if kind == "coveritem":
+            nxt = items[k + 1][1] if k + 1 < n else None
+            if nxt is not None and _el_kind(nxt) == "bins":
+                coveritem_header = line
+                fsm_header = None
+                continue
+            coveritem_header = None
+            fsm_header = None
+
+        key = _el_key(kind, line, scope, fsm_header, coveritem_header)
+        header_for_kind = None
+        if kind in ("State", "Transition"):
+            header_for_kind = fsm_header
+        elif kind == "bins":
+            header_for_kind = coveritem_header
+        context = tuple(x for x in (checksum_line, scope_line, header_for_kind, annotation_line) if x is not None)
+        entries.append(ElEntry(
+            line=lineno,
+            checksum=scope_checksum,
+            scope_kind=scope_kind,
+            scope=scope,
+            context=context,
+            text=line,
+            kind=kind,
+            metric=EL_METRIC.get(kind),
+            annotation=el_quoted(annotation_line)[0] if annotation_line else "",
+            key=key,
+        ))
+        annotation_line = None
+
+    return header, entries
+
+
+def entry_el_text(header, e):
+    """The text that loads entry e alone: the file header plus the context
+    lines (checksum, scope, Fsm/coveritem header, annotation) and the entry."""
+    return header + "\n".join(e.context + (e.text,)) + "\n"
+
+
 def delta(old_rows, new_rows):
     """[(id, change)] between two items tables (lists of dicts): newly_covered,
     lost, new_item, gone_item. Cross bins have no stable name once covered
