@@ -2567,3 +2567,59 @@ test("leader: mail that reaches the old inbox after the takeover still reaches t
 		await b.stop();
 	}
 });
+
+test("leader: with the doorbell on, new_member and an instruction right after start the member over once", async () => {
+	const cwd = workdir();
+	const env = baseEnv();
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_B now");
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "hello-b").length > 0, 15000, "hello-b in the new session");
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "KICKOFF-1").length > 0, 15000, "the kickoff in the new session");
+		await sleep(3000);
+		assert.equal(registrationsOfPid(cwd, b.pid).length, 2, "one start-over: the old session and one new one");
+		assert.equal(recordedIn(join(cwd, ".sessions-b"), oldId, "hello-b").length, 0);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: the request that started a member over is never carried out again by its new session", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_BARE now");
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		// The request itself, as if a slow delete had left its file for the takeover to adopt.
+		const root = rootDir(cwd, {});
+		let request;
+		for (const day of await listLogDays(root)) {
+			for (const key of await listLogKeys(root, day)) {
+				const m = await readLogMessage(root, day, key);
+				if (m !== "missing" && m !== "bad" && m.kind === "control" && m.op === "new") request = m;
+			}
+		}
+		assert.ok(request, "the new_member request has a log copy");
+		const dir = join(intercomRoot(cwd), "inbox", oldId);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, `.tmp-${request.id}`), JSON.stringify(request));
+		renameSync(join(dir, `.tmp-${request.id}`), join(dir, `${request.id}.json`));
+		await sleep(3000);
+		assert.equal(registrationsOfPid(cwd, b.pid).length, 2, "no second start-over");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});

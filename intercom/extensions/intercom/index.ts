@@ -75,6 +75,8 @@ interface Handoff {
 	root: string;
 	/** The old session's last good roster, for when roster.json cannot be read at the switch. */
 	roster: Roster;
+	/** Control requests the old session already handled (the one that started it over): never again. */
+	handled: string[];
 }
 const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
@@ -144,6 +146,8 @@ interface State {
 	pendingReset?: { id: string; from: Message["from"]; text: string };
 	/** The start-over is running: from the command until pi shuts this session down. */
 	switching: boolean;
+	/** The id of the control request this start-over carries out, handed to the new session. */
+	resetId?: string;
 	/**
 	 * The session this one took over, whose inbox it keeps emptying into its own for a while:
 	 * mail can reach the old inbox after the takeover (a sender that has not seen it yet, a file
@@ -758,6 +762,11 @@ async function takeSeat(s: State, handoff: Handoff): Promise<void> {
 	if (!seat) return;
 	const link = { id: handoff.fromId, rev: roster.rev };
 	s.pi.appendEntry(PREDECESSOR_ENTRY, link);
+	// The request that started the old session over may still be in the inbox this one adopts.
+	for (const id of handoff.handled) {
+		s.seen.add(id);
+		s.pi.appendEntry(CONTROL_ENTRY, { id });
+	}
 	if (handoff.name) s.pi.setSessionName(handoff.name);
 	await writeReg(s.session, { predecessor: link, ...(handoff.name ? { name: handoff.name } : {}) });
 	// The old registration is this process's too (the old session exited in it a moment ago):
@@ -1618,6 +1627,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 			// Mail keeps waiting for the new session through the whole switch: other extensions'
 			// session_before_switch handlers run before this session is shut down.
 			s.switching = true;
+			s.resetId = pending.id;
 			const root = s.root;
 			await ctx.waitForIdle();
 			// The request may have waited a whole turn: the user may have changed the leader or
@@ -1851,7 +1861,13 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// For the session /new starts next in this process: it may take this one's group seat.
 		if (event.reason === "new") {
 			const globals = globalThis as typeof globalThis & { [HANDOFF_KEY]?: Handoff };
-			globals[HANDOFF_KEY] = { fromId: s.selfId, ...(name ? { name } : {}), root: s.root, roster: s.roster.current() };
+			globals[HANDOFF_KEY] = {
+				fromId: s.selfId,
+				...(name ? { name } : {}),
+				root: s.root,
+				roster: s.roster.current(),
+				handled: s.resetId !== undefined ? [s.resetId] : [],
+			};
 		}
 	});
 }
