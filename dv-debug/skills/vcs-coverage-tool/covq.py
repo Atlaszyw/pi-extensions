@@ -910,6 +910,14 @@ def cmd_exclude(db, a):
 REMAP_HEADER = ["el_line", "result", "id", "status", "metric", "instance", "file", "line", "entry", "reason"]
 
 
+def remap_cells(e):
+    """(entry, reason) table cells for a remap row: leading/trailing whitespace
+    stripped from the entry, tabs become spaces in both, non-UTF-8 bytes made
+    printable (a tab would shift the TSV columns)."""
+    return (el_printable(e.text.strip().replace("\t", " ")),
+            el_printable(e.annotation.replace("\t", " ")))
+
+
 def _remap_ref_items(db, t, inst, metric):
     """[(leaf, key, last ref line)] for one (instance, metric); ref lines are
     generated here (they unload exclusions), so call after statuses are taken."""
@@ -925,8 +933,9 @@ def _remap_ref_items(db, t, inst, metric):
 
 
 def _remap_candidates(db, t, e, statuses, ref_cache):
-    """[(representative leaf, status)] candidate groups for one dropped entry:
-    items whose ref-line key equals e.key, grouped by the ref line's last line."""
+    """[(instance, representative leaf, status)] candidate groups for one dropped
+    entry: items whose ref-line key equals e.key, grouped by (instance, last ref
+    line) so a MODULE entry's instances stay separate."""
     scopes = scope_instances(db, e)
     insts = scopes if (e.scope_kind == "MODULE" and scopes) else ([None] if scopes is None else scopes)
     groups = collections.OrderedDict()
@@ -936,11 +945,11 @@ def _remap_candidates(db, t, e, statuses, ref_cache):
             ref_cache[key] = _remap_ref_items(db, t, inst, e.metric)
         for lf, rkey, last in ref_cache[key]:
             if rkey == e.key:
-                groups.setdefault(last, []).append(lf)
+                groups.setdefault((inst, last), []).append(lf)
     out = []
-    for leafs in groups.values():
+    for (inst, _last), leafs in groups.items():
         rep = next((lf for lf in leafs if statuses.get(lf.id) == "uncovered"), leafs[0])
-        out.append((rep, statuses.get(rep.id)))
+        out.append((inst, rep, statuses.get(rep.id)))
     return out
 
 
@@ -978,8 +987,7 @@ def cmd_remap(db, a):
     draft = []
     module_paired = False
     for e, code, _ in dropped:
-        entry = el_printable(e.text)
-        reason = el_printable(e.annotation)
+        entry, reason = remap_cells(e)
         if code in ("no_instance", "no_module"):
             rows.append([str(e.line), "no_scope", "-", "-", "-", "-", "-", "-", entry, reason])
             continue
@@ -987,17 +995,32 @@ def cmd_remap(db, a):
             rows.append([str(e.line), "unsupported", "-", "-", "-", "-", "-", "-", entry, reason])
             continue
         candidates = _remap_candidates(db, t, e, statuses, ref_cache)
-        result = remap_result([status for _, status in candidates])
-        if e.scope_kind == "MODULE" and candidates:
-            module_paired = True
-        if candidates:
-            for rep, status in candidates:
-                rows.append([str(e.line), result, rep.id, status, e.metric, rep.instance, rep.file,
-                             str(rep.line), entry, reason])
-                if result == "matched":
-                    draft.append((rep.id, e))
+        if e.scope_kind == "MODULE":
+            by_inst = collections.OrderedDict()
+            for inst, rep, status in candidates:
+                by_inst.setdefault(inst, []).append((rep, status))
+            for inst in scope_instances(db, e):
+                cands = by_inst.get(inst, [])
+                result = remap_result([status for _, status in cands])
+                if cands:
+                    module_paired = True
+                    for rep, status in cands:
+                        rows.append([str(e.line), result, rep.id, status, e.metric, rep.instance,
+                                     rep.file, str(rep.line), entry, reason])
+                        if result == "matched":
+                            draft.append((rep.id, e))
+                else:
+                    rows.append([str(e.line), result, "-", "-", e.metric or "-", inst, "-", "-", entry, reason])
         else:
-            rows.append([str(e.line), result, "-", "-", e.metric or "-", e.scope, "-", "-", entry, reason])
+            result = remap_result([status for _, _, status in candidates])
+            if candidates:
+                for inst, rep, status in candidates:
+                    rows.append([str(e.line), result, rep.id, status, e.metric, rep.instance,
+                                 rep.file, str(rep.line), entry, reason])
+                    if result == "matched":
+                        draft.append((rep.id, e))
+            else:
+                rows.append([str(e.line), result, "-", "-", e.metric or "-", e.scope, "-", "-", entry, reason])
 
     note("%s: %d of %d entries still apply" % (shown, len(entries) - len(dropped), len(entries)))
     if module_paired:
@@ -1006,16 +1029,12 @@ def cmd_remap(db, a):
     if dl:
         note("lines to drop from %s after migrating: %s" % (shown, " ".join(str(n) for n in dl)))
 
+    emit(REMAP_HEADER, rows)
     if a.draft:
         with open(user_path(a.draft), "w", encoding="utf-8") as fh:
             fh.write("id\treason\n")
             for i, e in draft:
                 fh.write("%s\t%s\n" % (i, draft_reason(e, shown)))
-        for line in NOTES:
-            sys.stdout.write(line.replace("\t", " ") + "\n")
-        del NOTES[:]
-    else:
-        emit(REMAP_HEADER, rows)
 
 
 ASSERT_KIND = {"npiCovAssert": "assert", "npiCovCoverProperty": "cover_property",

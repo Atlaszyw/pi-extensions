@@ -270,6 +270,20 @@ expect_row "confirmed draft excludes" $'excluded\t3' $Q exclude $V2 --ids $T/ok.
 [ -z "$($Q summary $V2 --el $T/new.el 2>/dev/null | grep '^# note: ')" ] && pass || fail "migrated waiver applies fully"
 expect_exit "draft never overwrites" 1 $Q remap $V2 $T/old.el --draft $T/d.tsv
 expect_exit "missing waiver" 2 $Q remap $V2 $T/nosuch.el
+# MODULE entries matched per instance, and --draft still prints the table
+sed 's/^INSTANCE: covfix.u_dut.g\[0\].u_leaf$/MODULE: covfix_leaf/' $T/old.el > $T/oldmod0.el
+awk '{l[NR]=$0} END{for(i=1;i<=NR;i++){s=l[i]; if(s ~ /^CHECKSUM/ && l[i+1]=="MODULE: covfix_leaf") sub(/"[0-9]+ /,"\"1111111111 ",s); print s}}' $T/oldmod0.el > $T/oldmod.el
+RM=$($Q remap $V2 $T/oldmod.el 2>&1)
+printf '%s\n' "$RM" | awk -F'\t' 'index($9,"q <= (~q);") {print $2"|"$6}' | sort | tr '\n' ' ' | grep -Fqx 'matched|covfix.u_dut.g[0].u_leaf now_covered|covfix.u_dut.g[1].u_leaf ' && pass || fail "module matched per instance"
+printf '%s\n' "$RM" | grep -qF 'MODULE entries are matched per instance: the draft excludes them per instance' && pass || fail "module per-instance note"
+expect_exit "module draft" 0 $Q remap $V2 $T/oldmod.el --draft $T/dmod.tsv
+G0=$(printf '%s\n' "$RM" | awk -F'\t' 'index($9,"q <= (~q);") && $2=="matched" {print $3}')
+G1=$(printf '%s\n' "$RM" | awk -F'\t' 'index($9,"q <= (~q);") && $2=="now_covered" {print $3}')
+tail -n +2 $T/dmod.tsv | cut -f1 | grep -qx "$G0" && pass || fail "module draft has the g[0] id"
+tail -n +2 $T/dmod.tsv | cut -f1 | grep -qx "$G1" && fail "module draft must not have the g[1] id" || pass
+$Q remap $V2 $T/old.el > $T/r1.txt
+$Q remap $V2 $T/old.el --draft $T/d3.tsv > $T/r2.txt
+cmp <(grep -v '^# note:' $T/r1.txt) <(grep -v '^# note:' $T/r2.txt) && pass || fail "--draft keeps the table"
 rm -rf $T
 
 # ---- fsdbq's background server runs covq too: one license; daemon and direct agree

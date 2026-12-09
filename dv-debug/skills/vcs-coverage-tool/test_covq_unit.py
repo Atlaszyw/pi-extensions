@@ -491,6 +491,13 @@ class Remap(unittest.TestCase):
                    (self.e18, "no_module", None)]
         self.assertEqual(covq.drop_lines(dropped), [18, 22])
 
+    def test_remap_cells(self):
+        _, entries = covq.parse_el(EL_SAMPLE)
+        by = {e.line: e for e in entries}
+        self.assertEqual(covq.remap_cells(by[31]), ('bins "hi"', ""))
+        e = by[22]._replace(annotation="a\tb")
+        self.assertEqual(covq.remap_cells(e), ('Block 17 "3928107587" "y = 2\'d2;"', "a b"))
+
 
 if __name__ == "__main__":
     unittest.main()
