@@ -3,8 +3,7 @@ import { test } from "node:test";
 
 import {
 	digestText,
-	groupJoinText,
-	groupListText,
+	groupMembersText,
 	groupPostText,
 	groupReadText,
 	groupStatusSuffix,
@@ -259,7 +258,7 @@ test("digestText omits the oldest past 32768 characters but marks every message 
 	const oldest = items[omitted].key;
 	assert.ok(
 		text.includes(
-			`\n#design\n(${omitted} earlier posts omitted; use intercom_group({ action: "read", group: "design", history: ${omitted}, before: "${oldest}" }) to see them)\n[10:15 planner] y`,
+			`\n#design\n(${omitted} earlier posts omitted; use intercom_group({ action: "read", history: ${omitted}, before: "${oldest}" }) to see them)\n[10:15 planner] y`,
 		),
 		text.slice(0, 1200),
 	);
@@ -273,7 +272,7 @@ test("digestText says 1 earlier post, singular", () => {
 	const { text } = digestText(items);
 	assert.ok(
 		text.includes(
-			`(1 earlier post omitted; use intercom_group({ action: "read", group: "design", history: 1, before: "${items[1].key}" }) to see them)`,
+			`(1 earlier post omitted; use intercom_group({ action: "read", history: 1, before: "${items[1].key}" }) to see them)`,
 		),
 		text.slice(0, 1200),
 	);
@@ -285,14 +284,14 @@ test("digestText: a group with every post omitted gets the read line without bef
 	const { text, seen } = digestText([...old, ...recent]);
 	assert.ok(text.length <= 32768);
 	assert.ok(
-		text.includes('\n#alpha\n(5 earlier posts omitted; use intercom_group({ action: "read", group: "alpha", history: 5 }) to see them)\n\n#beta\n'),
+		text.includes('\n#alpha\n(5 earlier posts omitted; use intercom_group({ action: "read", history: 5 }) to see them)\n\n#beta\n'),
 		text.slice(0, 1200),
 	);
 	const shown = shownIn(text, "[10:15 planner]");
 	const omittedBeta = 12 - shown;
 	assert.ok(
 		text.includes(
-			`(${omittedBeta} earlier post${omittedBeta === 1 ? "" : "s"} omitted; use intercom_group({ action: "read", group: "beta", history: ${omittedBeta}, before: "${recent[omittedBeta].key}" }) to see them)`,
+			`(${omittedBeta} earlier post${omittedBeta === 1 ? "" : "s"} omitted; use intercom_group({ action: "read", history: ${omittedBeta}, before: "${recent[omittedBeta].key}" }) to see them)`,
 		),
 	);
 	assert.equal(seen.alpha.length + seen.beta.length, 17);
@@ -310,7 +309,7 @@ test("digestText of a big backlog is linear: 2000 posts of 2 KB within the cap, 
 	// history never asks for more than read gives in one call.
 	assert.ok(
 		text.includes(
-			`(${omitted} earlier posts omitted; use intercom_group({ action: "read", group: "design", history: 50, before: "${items[omitted].key}" }) to see them)`,
+			`(${omitted} earlier posts omitted; use intercom_group({ action: "read", history: 50, before: "${items[omitted].key}" }) to see them)`,
 		),
 	);
 	assert.equal(seen.design.length, 2000);
@@ -390,44 +389,31 @@ test("groupStatusSuffix lists groups with unread and marks a pause or an Esc hol
 	);
 });
 
-test("peerLine lists the groups a peer joined", () => {
-	assert.ok(peerLine(peer("online", { groups: ["a", "b"] }), "self").endsWith(" · groups: #a #b"));
-	assert.ok(!peerLine(peer("online", { groups: [] }), "self").includes("groups:"));
+test("peerLine names the group the roster puts a peer in", () => {
+	assert.ok(peerLine(peer("online"), "self", Date.now(), { name: "alpha", leader: false }).endsWith(" · #alpha"));
+	assert.ok(peerLine(peer("online"), "self", Date.now(), { name: "alpha", leader: true }).endsWith(" · #alpha leader"));
+	// A registration that still lists groups (an older version wrote them) shows nothing.
+	assert.ok(!peerLine(peer("online", { groups: ["old"] }), "self").includes("#old"));
 });
 
-test("group list, join, post, and read text", () => {
-	assert.equal(groupListText([]), "no groups in this folder yet; create one with intercom_group join.");
-	const list = groupListText([
-		{
-			name: "design",
-			joined: true,
-			messages: 12,
-			unread: 3,
-			members: [
-				{ label: "planner", state: "online" },
-				{ label: "exec-a", state: "exited" },
-			],
-		},
-		{ name: "solo", joined: false, messages: 0, unread: 0, members: [] },
+test("groupMembersText marks the leader and this session", () => {
+	const text = groupMembersText("alpha", [
+		{ label: "planner", id: "0193aaaa-bbbb-7ccc-8ddd-eeee11112222", state: "online", leader: true, self: false },
+		{ label: "a", id: "0193aaaa-bbbb-7ccc-8ddd-eeee33334444", state: "exited", leader: false, self: true },
 	]);
-	assert.ok(list.includes("• #design — 12 posts · joined · 3 unread — members: planner (online), exec-a (exited)"));
-	assert.ok(list.includes("• #solo — 0 posts — members: none"));
-	assert.equal(
-		groupJoinText("design", 4, false),
-		'Joined #design. It has 4 earlier posts; read them with intercom_group({ action: "read", group: "design", history: 20 }).',
-	);
-	assert.ok(groupJoinText("design", 1, false).includes("It has 1 earlier post;"));
-	assert.equal(groupJoinText("design", 0, false), "Joined #design.");
-	assert.equal(groupJoinText("design", 4, true), "Already a member of #design.");
+	assert.equal(text, "#alpha\n★ planner (11112222) online\n  a (33334444) exited (you)");
+});
+
+test("group members, post, and read text", () => {
 	const members = [
 		{ label: "planner", state: "online" as const },
 		{ label: "exec-b", state: "exited" as const },
 	];
 	assert.equal(
-		groupPostText("design", members, false),
+		groupPostText("design", members),
 		"Posted to #design (members: planner online, exec-b exited). Members see group posts when they are idle, usually within minutes; use intercom send for anything a session must see now.",
 	);
-	assert.ok(groupPostText("design", [], true).startsWith("Joined #design. Posted to #design (no other members yet)."));
+	assert.ok(groupPostText("design", []).startsWith("Posted to #design (no other members yet)."));
 	const read = groupReadText([{ ...gmsg("design", "1", "full text"), key: "k2" }], ["k0", "k1", "k2"]);
 	assert.equal(read.text, '#design [10:15 planner] full text\n(2 older posts not shown; read again with before: "k2")');
 });

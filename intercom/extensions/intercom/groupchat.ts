@@ -1,6 +1,7 @@
 /**
- * Group chat runtime: polls the groups this session joined, hands an idle session one
- * batched digest, and carries out the group actions (list, join, leave, post, read).
+ * Group chat runtime: follows the roster into the one group the user put this session in, polls
+ * it, hands an idle session one batched digest, and carries out the group actions (members, post,
+ * read). Sessions never join or leave a group themselves: the user forms groups in the chat window.
  *
  * It knows pi only through `GroupHost`, which index.ts builds from its session state. Pi's
  * packages are imported as types only, so node erases them and nothing here loads pi.
@@ -21,13 +22,11 @@ import {
 import {
 	READ_MAX_HISTORY,
 	digestText,
-	groupJoinText,
-	groupListText,
+	groupMembersText,
 	groupPostText,
 	groupReadText,
 	groupStatusSuffix,
 	groupUnreadText,
-	type GroupSummary,
 	type ReadPost,
 } from "./format.ts";
 import {
@@ -42,7 +41,8 @@ import {
 	type GroupMessage,
 } from "./groups.ts";
 import { cleanupLog } from "./log.ts";
-import { displayName, type Peer } from "./peers.ts";
+import { displayName, shortId, type Peer, type PeerState } from "./peers.ts";
+import type { Membership } from "./roster.ts";
 import type { Message } from "./store.ts";
 
 /** customType of the digest message (a custom_message in the session record). */
@@ -55,6 +55,8 @@ const CLEANUP_EVERY_MS = 10 * 60_000;
 const READ_DEFAULT = 20;
 /** Reading an entry failed this many polls in a row (a directory, no permission): stop trying. */
 const READ_FAILURES_MAX = 3;
+/** What every group action says to a session the roster puts in no group. */
+export const NOT_IN_GROUP = "This session is not in a group; your user forms groups in the intercom chat window.";
 
 export interface GroupHost {
 	pi: ExtensionAPI;
@@ -70,8 +72,12 @@ export interface GroupHost {
 	from(): Message["from"];
 	/** Every known session, this one included with its current registration. */
 	peers(): Peer[];
-	/** Write `groups` into this session's registration. */
-	saveGroups(groups: string[]): Promise<void>;
+	/** Re-read roster.json (bounded); "invalid" keeps the last good roster. A timeout counts as "ok" (nothing changed). */
+	refreshRoster(): Promise<"ok" | "missing" | "invalid">;
+	/** This session's place in the roster as resolved now. */
+	membership(): Membership | undefined;
+	/** Group names in the roster, for cleanup. */
+	rosterGroups(): string[];
 	refreshStatus(): void;
 	notify(text: string, level?: "info" | "warning" | "error"): void;
 	reportError(error: unknown): void;
@@ -85,10 +91,6 @@ export interface GroupResult {
 
 function failure(action: string, text: string): GroupResult {
 	return { text, details: { action, error: true }, isError: true };
-}
-
-function memberOf(peer: Peer, group: string): boolean {
-	return peer.reg.groups?.includes(group) ?? false;
 }
 
 /**
@@ -128,6 +130,8 @@ export class GroupChat {
 	private afterAbort = false;
 	/** Consecutive failed reads per group and key; a success or a vanished file clears the count. */
 	private readonly failures = new Map<string, Map<string, number>>();
+	/** The last roster read: a broken file warns once, when it turns broken. */
+	private rosterState: "ok" | "missing" | "invalid" = "ok";
 
 	constructor(host: GroupHost, opts: { pollMs: number; timing: DigestTiming; now?: () => number }) {
 		this.host = host;
@@ -157,29 +161,29 @@ export class GroupChat {
 		}
 	}
 
-	joined(): string[] {
-		return this.book.joined();
+	/** The group this session is in (the roster's, once a poll has followed it). */
+	current(): string | undefined {
+		return this.book.joined()[0];
 	}
 
-	/** PI_INTERCOM_GROUPS at startup: join each, skip (and say so) a name that is not valid. */
-	async joinMany(names: string[]): Promise<void> {
+	/**
+	 * Follow the roster: leave every other group this session was in, and enter `group` (its
+	 * existing posts count as seen, as when the user adds a session to a group with history).
+	 */
+	async sync(group: string | undefined): Promise<void> {
 		let changed = false;
-		for (const input of names) {
-			if (this.host.stopped()) return;
-			const norm = normalizeGroupName(input);
-			if (!norm.ok) {
-				// "error": a print run has no UI, and only errors reach its stderr.
-				this.host.notify(`intercom skipped a PI_INTERCOM_GROUPS entry: ${norm.error}`, "error");
-				continue;
-			}
-			if (this.book.isJoined(norm.name)) continue;
-			try {
-				if ((await this.enter(norm.name)) !== undefined) changed = true;
-			} catch (error) {
-				this.host.reportError(error);
-			}
+		for (const old of this.book.joined()) {
+			if (old === group) continue;
+			this.ensureRunning();
+			this.book.leave(old);
+			this.failures.delete(old);
+			this.record({ v: 1, sid: this.host.selfId, op: "leave", group: old });
+			changed = true;
 		}
-		if (changed && !this.host.stopped()) await this.host.saveGroups(this.joined());
+		if (group !== undefined && !this.book.isJoined(group)) {
+			if ((await this.enter(group)) !== undefined) changed = true;
+		}
+		if (changed) this.host.refreshStatus();
 	}
 
 	start(): void {
@@ -200,6 +204,12 @@ export class GroupChat {
 		if (this.polling || this.host.stopped()) return;
 		this.polling = true;
 		try {
+			const state = await this.host.refreshRoster();
+			if (state === "invalid" && this.rosterState !== "invalid") {
+				this.host.notify("intercom could not read roster.json; keeping the last good roster", "warning");
+			}
+			this.rosterState = state;
+			await this.sync(this.host.membership()?.group);
 			if (await this.scan(this.book.joined())) this.host.refreshStatus();
 			this.deliverIfDue();
 		} catch (error) {
@@ -294,16 +304,15 @@ export class GroupChat {
 	}
 
 	/**
-	 * Drop old posts and stale temp files in every group of the folder, not only the joined
-	 * ones: otherwise a group nobody is in any more would never be cleaned. An empty directory
-	 * is kept while this session or any registration still lists the group.
+	 * Drop old posts and stale temp files in every group of the folder, not only this session's:
+	 * otherwise a group nobody is in any more would never be cleaned. An empty directory is kept
+	 * while the roster still has the group.
 	 */
 	async cleanup(nowMs: number): Promise<void> {
 		if (nowMs - this.lastCleanupAt < CLEANUP_EVERY_MS) return;
 		this.lastCleanupAt = nowMs;
 		const root = this.host.root;
-		const listed = new Set<string>();
-		for (const peer of this.host.peers()) for (const group of peer.reg.groups ?? []) listed.add(group);
+		const listed = new Set(this.host.rosterGroups());
 		for (const group of await listGroups(root)) {
 			if (this.host.stopped()) return;
 			try {
@@ -324,65 +333,30 @@ export class GroupChat {
 		return groupStatusSuffix(this.book.counts(), this.scheduler.isPaused(), this.afterAbort);
 	}
 
-	async list(): Promise<GroupResult> {
-		const root = this.host.root;
-		const names = new Set(await listGroups(root));
-		// A joined group whose empty directory another session just removed is still a group.
-		for (const group of this.book.joined()) names.add(group);
-		const counts = this.book.counts();
-		const peers = this.host.peers();
-		const groups: GroupSummary[] = [];
-		for (const name of [...names].sort()) {
-			const joined = this.book.isJoined(name);
-			groups.push({
-				name,
-				joined,
-				messages: (await listGroupKeys(root, name)).length,
-				unread: joined ? (counts.get(name) ?? 0) : 0,
-				members: peers.filter((peer) => memberOf(peer, name)).map((peer) => ({ label: displayName(peer.reg), state: peer.state })),
-			});
-		}
+	/** The members of this session's group as the roster resolves them, the leader starred. */
+	async members(): Promise<GroupResult> {
+		const membership = this.host.membership();
+		if (!membership) return failure("members", NOT_IN_GROUP);
+		const peers = new Map(this.host.peers().map((p) => [p.reg.id, p]));
+		const members = membership.members.map((id) => {
+			const peer = peers.get(id);
+			const state: PeerState = peer?.state ?? "silent";
+			return {
+				label: peer ? displayName(peer.reg) : shortId(id),
+				id,
+				state,
+				leader: id === membership.leaderId,
+				self: id === this.host.selfId,
+			};
+		});
 		return {
-			text: groupListText(groups),
-			details: {
-				action: "list",
-				groups: groups.map((g) => ({ name: g.name, joined: g.joined, messages: g.messages, unread: g.unread })),
-			},
+			text: groupMembersText(membership.group, members),
+			details: { action: "members", group: membership.group, members: members.map((m) => ({ id: m.id, state: m.state, leader: m.leader })) },
 		};
 	}
 
-	async join(input: string): Promise<GroupResult> {
-		const norm = normalizeGroupName(input);
-		if (!norm.ok) return failure("join", norm.error);
-		const group = norm.name;
-		const already = { text: groupJoinText(group, 0, true), details: { action: "join", group, already: true } };
-		if (this.book.isJoined(group)) return already;
-		const history = await this.enter(group);
-		if (history === undefined) return already;
-		await this.host.saveGroups(this.joined());
-		return { text: groupJoinText(group, history, false), details: { action: "join", group, history } };
-	}
-
-	async leave(input: string): Promise<GroupResult> {
-		const norm = normalizeGroupName(input);
-		if (!norm.ok) return failure("leave", norm.error);
-		const group = norm.name;
-		if (!this.book.isJoined(group)) return failure("leave", `Not a member of #${group}, so there is nothing to leave.`);
-		this.ensureRunning();
-		this.book.leave(group);
-		this.failures.delete(group);
-		this.record({ v: 1, sid: this.host.selfId, op: "leave", group });
-		await this.host.saveGroups(this.joined());
-		this.host.refreshStatus();
-		return { text: `Left #${group}.`, details: { action: "leave", group } };
-	}
-
-	async post(input: string, text: string): Promise<GroupResult> {
-		const norm = normalizeGroupName(input);
-		if (!norm.ok) return failure("post", norm.error);
+	async post(text: string): Promise<GroupResult> {
 		if (!text.trim()) return failure("post", "post needs a message.");
-		// Checked before the auto-join: an oversized post must leave no trace. Same text as
-		// writeGroupMessage, which still enforces the limit itself.
 		const bytes = Buffer.byteLength(text, "utf8");
 		if (bytes > GROUP_LIMITS.textBytes) {
 			return failure(
@@ -390,13 +364,8 @@ export class GroupChat {
 				`group message is ${bytes} bytes; the limit is ${GROUP_LIMITS.textBytes} bytes (16 KiB). Write long text into a file in the project and post its path.`,
 			);
 		}
-		const group = norm.name;
-		let autoJoined = false;
-		if (!this.book.isJoined(group)) {
-			const joined = await this.join(group);
-			if (joined.isError) return joined;
-			autoJoined = joined.details.already !== true;
-		}
+		const group = this.current();
+		if (group === undefined) return failure("post", NOT_IN_GROUP);
 		this.ensureRunning();
 		const msg: GroupMessage = {
 			v: 1,
@@ -409,46 +378,39 @@ export class GroupChat {
 		};
 		const key = await writeGroupMessage(this.host.root, msg);
 		this.book.markSeen(group, [key]);
+		const ids = new Set(this.host.membership()?.members ?? []);
 		const members = this.host
 			.peers()
-			.filter((peer) => peer.reg.id !== this.host.selfId && memberOf(peer, group))
+			.filter((peer) => peer.reg.id !== this.host.selfId && ids.has(peer.reg.id))
 			.map((peer) => ({ label: displayName(peer.reg), state: peer.state }));
 		return {
-			text: groupPostText(group, members, autoJoined),
-			details: { action: "post", group, messageId: msg.id, key, autoJoined },
+			text: groupPostText(group, members),
+			details: { action: "post", group, messageId: msg.id, key },
 		};
 	}
 
 	/**
-	 * With a group and `history` (or a group this session is not in): the latest posts, read or
-	 * not, the newest first to fit the read budget; `before` pages back from a key the last read
-	 * named. With a joined group: its unread posts. Without a group: the unread posts of every
-	 * joined group. Unread posts are returned oldest first, as many as fit, and only what is
-	 * returned is marked and recorded as seen, so the rest comes with the next read.
+	 * With `history`: the latest posts of this session's group, read or not, the newest first to
+	 * fit the read budget; `before` pages back from a key the last read named. Without it: the
+	 * unread posts, oldest first, as many as fit; only what is returned is marked and recorded
+	 * as seen, so the rest comes with the next read.
 	 */
-	async read(input: string | undefined, history: number | undefined, before?: string): Promise<GroupResult> {
-		let group: string | undefined;
-		if (input !== undefined && input.trim() !== "") {
-			const norm = normalizeGroupName(input);
-			if (!norm.ok) return failure("read", norm.error);
-			group = norm.name;
-		}
+	async read(history?: number, before?: string): Promise<GroupResult> {
 		const from = before !== undefined && before !== "" ? before : undefined;
-		if (history !== undefined && group === undefined) return failure("read", "history needs group");
 		if (from !== undefined && history === undefined) return failure("read", "before needs history");
+		const group = this.current();
+		if (group === undefined) return failure("read", NOT_IN_GROUP);
 
 		let text: string;
 		let items: ReadPost[];
 		let more: number;
 		let oldest: string | undefined;
-		if (group !== undefined && (history !== undefined || !this.book.isJoined(group))) {
-			const want = Number.isFinite(history)
-				? Math.min(Math.max(Math.floor(history as number), 1), READ_MAX_HISTORY)
-				: READ_DEFAULT;
+		if (history !== undefined) {
+			const want = Number.isFinite(history) ? Math.min(Math.max(Math.floor(history), 1), READ_MAX_HISTORY) : READ_DEFAULT;
 			({ text, items, more, oldestKey: oldest } = await this.latest(group, want, from));
 		} else {
 			// Pick up what arrived since the last poll; a batch session does not poll at all.
-			await this.scan(group !== undefined ? [group] : this.book.joined());
+			await this.scan([group]);
 			const unread = this.book.unread(group);
 			const out = groupUnreadText(unread);
 			text = out.text;
@@ -456,25 +418,19 @@ export class GroupChat {
 			more = out.left;
 		}
 
-		const byGroup = new Map<string, string[]>();
-		for (const item of items) {
-			if (!this.book.isJoined(item.group)) continue;
-			const keys = byGroup.get(item.group) ?? [];
-			keys.push(item.key);
-			byGroup.set(item.group, keys);
+		const keys = items.filter((item) => item.group === group).map((item) => item.key);
+		if (keys.length > 0) {
+			this.ensureRunning();
+			this.book.markSeen(group, keys);
+			this.record({ v: 1, sid: this.host.selfId, op: "seen", group, keys });
+			this.host.refreshStatus();
 		}
-		if (byGroup.size > 0) this.ensureRunning();
-		for (const [name, keys] of byGroup) {
-			this.book.markSeen(name, keys);
-			this.record({ v: 1, sid: this.host.selfId, op: "seen", group: name, keys });
-		}
-		if (byGroup.size > 0) this.host.refreshStatus();
 
 		return {
 			text,
 			details: {
 				action: "read",
-				...(group !== undefined ? { group } : {}),
+				group,
 				count: items.length,
 				more,
 				...(oldest !== undefined && more > 0 ? { oldest } : {}),
@@ -510,38 +466,6 @@ export class GroupChat {
 		}
 		const out = groupReadText(posts, keys);
 		return { text: out.text, items: posts.slice(posts.length - out.shown), more: out.more, oldestKey: out.oldestKey };
-	}
-
-	/**
-	 * The `/intercom group` subcommands. `say` gets the text of the matching tool result.
-	 * `read` shows the latest posts to the person only: it marks nothing seen and appends no
-	 * record, because a person having looked is not the model having looked.
-	 */
-	async command(args: string, say: (text: string, level?: "info" | "warning" | "error") => void): Promise<void> {
-		const usage = "usage: /intercom group [join <group> | leave <group> | post <group> <message> | read <group>]";
-		const show = (r: GroupResult) => say(r.text, r.isError ? "error" : "info");
-		// Cut off one word at a time: a post keeps its own spacing and newlines.
-		const split = (text: string): [string, string] => {
-			const edge = text.search(/\s/);
-			return edge === -1 ? [text, ""] : [text.slice(0, edge), text.slice(edge + 1)];
-		};
-		const trimmed = args.trim();
-		try {
-			if (!trimmed) return show(await this.list());
-			const [sub, rest] = split(trimmed);
-			const [group, text] = split(rest.trimStart());
-			if (sub === "join" && group) return show(await this.join(group));
-			if (sub === "leave" && group) return show(await this.leave(group));
-			if (sub === "post" && group && text.trim()) return show(await this.post(group, text));
-			if (sub === "read" && group) {
-				const norm = normalizeGroupName(group);
-				if (!norm.ok) return say(norm.error, "error");
-				return say((await this.latest(norm.name, READ_DEFAULT)).text);
-			}
-			say(usage, "warning");
-		} catch (error) {
-			say(error instanceof Error ? error.message : String(error), "error");
-		}
 	}
 
 	/**

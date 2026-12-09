@@ -21,6 +21,7 @@ import { after, before, test } from "node:test";
 import { writeGroupMessage } from "../extensions/intercom/groups.ts";
 import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom/log.ts";
 import { PeerTracker, scanPeers, timing } from "../extensions/intercom/peers.ts";
+import { ROSTER_FILE, RosterCache, resolveRoster } from "../extensions/intercom/roster.ts";
 import { rootDir } from "../extensions/intercom/store.ts";
 import { sendAsUser } from "../extensions/intercom/usermsg.ts";
 
@@ -41,11 +42,11 @@ const SCRIPT = {
 	PING_B: ["intercom", { action: "send", to: "b", message: "PING again" }],
 	ASK_B: ["intercom", { action: "ask", to: "b", message: "PLEASE_REPLY" }],
 	LIST_PEERS: ["intercom", { action: "list" }],
-	JOIN_DESIGN: ["intercom_group", { action: "join", group: "design" }],
-	POST_ONE: ["intercom_group", { action: "post", group: "design", message: "GROUP-ONE" }],
-	POST_TWO: ["intercom_group", { action: "post", group: "design", message: "GROUP-TWO" }],
-	POST_THREE: ["intercom_group", { action: "post", group: "design", message: "GROUP-THREE" }],
-	READ_HISTORY: ["intercom_group", { action: "read", group: "design", history: 10 }],
+	POST_ONE: ["intercom_group", { action: "post", message: "GROUP-ONE" }],
+	POST_TWO: ["intercom_group", { action: "post", message: "GROUP-TWO" }],
+	POST_THREE: ["intercom_group", { action: "post", message: "GROUP-THREE" }],
+	READ_HISTORY: ["intercom_group", { action: "read", history: 10 }],
+	MEMBERS: ["intercom_group", { action: "members" }],
 	RENAME_REVIEWER: ["intercom", { action: "rename", name: "reviewer" }],
 	RENAME_TO_B: ["intercom", { action: "rename", name: "B" }],
 };
@@ -485,7 +486,53 @@ async function sendAsChat(cwd, target, text, opts = {}) {
 	const root = rootDir(cwd, {});
 	const tracker = new PeerTracker(timing({ PI_INTERCOM_HEARTBEAT_MS: HEARTBEAT }));
 	await scanPeers(root, tracker);
-	return sendAsUser({ root, peers: tracker.peers(), target, text, host: "chat-window", ...opts });
+	const cache = new RosterCache(root);
+	await cache.refresh();
+	const members = new Map(resolveRoster(cache.current(), tracker.peers()).groups.map((g) => [g.name, g.members]));
+	return sendAsUser({ root, peers: tracker.peers(), target, text, host: "chat-window", members, ...opts });
+}
+
+/**
+ * Write roster.json the way the chat window's panel does. `groups`: { name: { leader, members } },
+ * each a pi handle (its registration's id is used) or a plain id string; every entry gets since = rev.
+ */
+function writeRosterFor(cwd, groups, rev = 1) {
+	const idOf = (x) => (typeof x === "string" ? x : registrationOf(cwd, x.pid).id);
+	const out = { v: 1, rev, groups: {} };
+	for (const [name, g] of Object.entries(groups)) {
+		out.groups[name] = { leader: idOf(g.leader), members: g.members.map((m) => ({ id: idOf(m), since: rev })) };
+	}
+	const root = intercomRoot(cwd);
+	mkdirSync(root, { recursive: true });
+	const tmp = join(root, `.tmp-roster-${randomUUID()}`);
+	writeFileSync(tmp, `${JSON.stringify(out, null, 2)}\n`, { mode: 0o600 });
+	renameSync(tmp, join(root, ROSTER_FILE));
+}
+
+/** The user puts a and b in #design with a leading, and both have followed the roster into it. */
+async function inDesign(cwd, a, b) {
+	writeRosterFor(cwd, { design: { leader: a, members: [a, b] } });
+	await waitForGroupLine(a, /group #design/);
+	await waitForGroupLine(b, /group #design/);
+}
+
+/** Run /intercom until its notice has a group line matching `re`: no model turn, not user input. */
+async function waitForGroupLine(pi, re, ms = 15000) {
+	let last = "";
+	await eventually(
+		async () => {
+			const before = pi.events.length;
+			await pi.prompt("/intercom");
+			const notice = pi.events
+				.slice(before)
+				.filter((m) => m.type === "extension_ui_request" && m.method === "notify")
+				.at(-1);
+			last = notice?.message ?? "";
+			return re.test(last);
+		},
+		ms,
+		`a group line matching ${re} (last: ${last.split("\n").at(-1)})`,
+	);
 }
 
 // ---------------------------------------------------------------- tests
@@ -1275,12 +1322,11 @@ test("a peer that wakes an idle session too often is caught up, not stalled", as
 
 test("group: a busy member sees nothing mid-turn, then one digest when idle", async () => {
 	const cwd = workdir();
-	const env = groupEnv({ PI_INTERCOM_GROUPS: "design" });
+	const env = groupEnv();
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
-		assert.deepEqual(registrationOf(cwd, b.pid).groups, ["design"]);
+		await inDesign(cwd, a, b);
 
 		const settledBefore = b.settledCount();
 		const busy = b.prompt("SLEEP3").catch(() => {});
@@ -1309,7 +1355,6 @@ test("group: a busy member sees nothing mid-turn, then one digest when idle", as
 test("group: posts in a row make one digest, and the next batch waits for the wake gap", async () => {
 	const cwd = workdir();
 	const env = groupEnv({
-		PI_INTERCOM_GROUPS: "design",
 		// A quiet time long enough that a's two posts, one turn each, always land in one batch.
 		PI_INTERCOM_GROUP_QUIET_MS: "3000",
 		PI_INTERCOM_GROUP_MAX_WAIT_MS: "6000",
@@ -1318,7 +1363,7 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await inDesign(cwd, a, b);
 		await a.prompt("POST_ONE");
 		await a.prompt("POST_TWO");
 		await eventually(() => digests(b).length >= 1, 15000, "b's first digest");
@@ -1341,22 +1386,21 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 	}
 });
 
-test("group: history is not pushed on join; read with history shows it", async () => {
+test("group: history is not pushed when the roster adds a session; read with history shows it", async () => {
 	const cwd = workdir();
-	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
-	let b;
+	const a = await session(cwd, "a", groupEnv());
+	const b = await session(cwd, "b", groupEnv());
 	try {
+		// Two members are the least a group has: a and someone not running.
+		writeRosterFor(cwd, { design: { leader: a, members: [a, "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0009"] } }, 1);
+		await waitForGroupLine(a, /group #design/);
 		await a.prompt("POST_ONE");
 		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
-		b = await session(cwd, "b", groupEnv());
-		await b.prompt("JOIN_DESIGN");
-		const joined = b.toolResults().at(-1);
-		assert.equal(joined.name, "intercom_group");
-		assert.equal(joined.isError, false, joined.text);
-		assert.match(joined.text, /1 earlier post/);
 
+		writeRosterFor(cwd, { design: { leader: a, members: [a, "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0009", b] } }, 2);
+		await waitForGroupLine(b, /group #design/);
 		await sleep(1500);
-		assert.equal(digests(b).length, 0, "no digest of what was said before joining");
+		assert.equal(digests(b).length, 0, "no digest of what was said before b was added");
 
 		await b.prompt("READ_HISTORY");
 		const read = b.toolResults().at(-1);
@@ -1364,20 +1408,20 @@ test("group: history is not pushed on join; read with history shows it", async (
 		assert.match(read.text, /GROUP-ONE/);
 	} finally {
 		await a.stop();
-		if (b) await b.stop();
+		await b.stop();
 	}
 });
 
-test("group: resume keeps the groups and does not repeat delivered posts", async () => {
+test("group: resume keeps the group and does not repeat delivered posts", async () => {
 	const cwd = workdir();
-	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const a = await session(cwd, "a", groupEnv());
 	const b = await session(cwd, "b", groupEnv());
 	let resumed;
 	try {
 		const sessionId = registrationOf(cwd, b.pid).id;
-		// This turn also writes the session file, so the resume below opens the same session.
-		await b.prompt("JOIN_DESIGN");
-		assert.equal(b.toolResults().at(-1).isError, false, b.toolResults().at(-1).text);
+		await inDesign(cwd, a, b);
+		// This turn writes the session file (with b's join in it), so the resume below opens the same session.
+		await b.prompt("LIST_PEERS now");
 		assert.ok(readdirSync(join(cwd, ".sessions-b")).some((n) => n.endsWith(".jsonl")), "the session file exists");
 
 		await a.prompt("POST_ONE");
@@ -1388,12 +1432,9 @@ test("group: resume keeps the groups and does not repeat delivered posts", async
 
 		await a.prompt("POST_TWO");
 		resumed = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env: groupEnv(), extraArgs: ["--session-id", sessionId] });
-		await eventually(
-			() => registrationOf(cwd, resumed.pid)?.groups?.join() === "design",
-			15000,
-			"the resumed registration to carry the group",
-		);
+		await eventually(() => registrationOf(cwd, resumed.pid) !== undefined, 15000, "the resumed registration");
 		assert.equal(registrationOf(cwd, resumed.pid).id, sessionId, "the same session");
+		await waitForGroupLine(resumed, /group #design/);
 
 		await eventually(() => digests(resumed).length >= 1, 10000, "the resumed session's digest");
 		await sleep(2500);
@@ -1407,16 +1448,49 @@ test("group: resume keeps the groups and does not repeat delivered posts", async
 	}
 });
 
+test("group: a session not in the roster cannot post", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv());
+	try {
+		await a.prompt("POST_ONE");
+		const r = a.toolResults().at(-1);
+		assert.equal(r.name, "intercom_group");
+		assert.equal(r.isError, true);
+		assert.match(r.text, /your user forms groups/);
+	} finally {
+		await a.stop();
+	}
+});
+
+test("group: members lists the group with its leader", async () => {
+	const cwd = workdir();
+	const a = await session(cwd, "a", groupEnv());
+	const b = await session(cwd, "b", groupEnv());
+	try {
+		await inDesign(cwd, a, b);
+		await b.prompt("MEMBERS now");
+		const r = b.toolResults().at(-1);
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /^#design/);
+		assert.match(r.text, /★ a \(/);
+		assert.match(r.text, /\n {2}b \([0-9a-f]{8}\) online \(you\)/);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
 test("group: a direct send still wakes at once, and that turn carries no digest", async () => {
 	const cwd = workdir();
-	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const a = await session(cwd, "a", groupEnv());
 	const b = await session(
 		cwd,
 		"b",
-		groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" }),
+		groupEnv({ PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" }),
 	);
 	try {
 		await waitUntilListed(a, "b");
+		await inDesign(cwd, a, b);
 		const n0 = requests.length;
 		const settledBefore = b.settledCount();
 		// Before the post: the quiet time counts from when b reads it, which is later still.
@@ -1452,10 +1526,10 @@ test("group: a direct send still wakes at once, and that turn carries no digest"
 
 test("group: a run the user aborts is not followed by a digest", async () => {
 	const cwd = workdir();
-	const a = await session(cwd, "a", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
-	const b = await session(cwd, "b", groupEnv({ PI_INTERCOM_GROUPS: "design" }));
+	const a = await session(cwd, "a", groupEnv());
+	const b = await session(cwd, "b", groupEnv());
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await inDesign(cwd, a, b);
 		const settledBefore = b.settledCount();
 		const busy = b.prompt("SLEEP3").catch(() => {});
 		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
@@ -1531,11 +1605,11 @@ test("chat: a busy session sees a message to everyone at its next step", async (
 test("chat: a group message wakes an idle member at once and never reappears in a digest", async () => {
 	const cwd = workdir();
 	// b's group quiet time is long: a digest would take 3 s, a user message may not wait for it.
-	const env = groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "3000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "6000" });
+	const env = groupEnv({ PI_INTERCOM_GROUP_QUIET_MS: "3000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "6000" });
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await inDesign(cwd, a, b);
 		const settledBefore = b.settledCount();
 
 		const sentAt = Date.now();
@@ -1564,14 +1638,13 @@ test("chat: a group message wakes an idle member at once and never reappears in 
 test("chat: unread group posts ride along with a message to the user's target", async () => {
 	const cwd = workdir();
 	const env = groupEnv({
-		PI_INTERCOM_GROUPS: "design",
 		PI_INTERCOM_GROUP_QUIET_MS: "4000",
 		PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000",
 	});
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await inDesign(cwd, a, b);
 		await a.prompt("POST_ONE");
 		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
 
@@ -1733,11 +1806,11 @@ test("chat: a stale user message does not wake the session", async () => {
 	const cwd = workdir();
 	// A quiet time long enough that the group post below is still unread when the stale message
 	// arrives, short enough that its digest still comes inside this test.
-	const env = groupEnv({ PI_INTERCOM_GROUPS: "design", PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" });
+	const env = groupEnv({ PI_INTERCOM_GROUP_QUIET_MS: "4000", PI_INTERCOM_GROUP_MAX_WAIT_MS: "8000" });
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	try {
-		await eventually(() => registrationOf(cwd, b.pid)?.groups?.join() === "design", 15000, "b's groups");
+		await inDesign(cwd, a, b);
 		await a.prompt("POST_ONE");
 		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
 		// b has read the post but not been shown it: it is waiting for its quiet time.
@@ -1831,6 +1904,8 @@ function chatInTerminal(cwd) {
 /** Five short posts in #design, then one 60 lines tall: TOP-OF-LONG on its first line, END-OF-LONG on its last. */
 async function seedLongPost(cwd) {
 	const root = intercomRoot(cwd);
+	// The window shows the posts of groups in the roster only.
+	writeRosterFor(cwd, { design: { leader: "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001", members: ["0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001", "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0002"] } });
 	const from = { id: "0193aaaa-bbbb-7ccc-8ddd-eeeeffff0001", name: "alice", host: "h" };
 	const at = Date.now() - 60_000;
 	const post = (text, ms) =>

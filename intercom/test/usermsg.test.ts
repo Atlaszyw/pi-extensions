@@ -65,10 +65,13 @@ async function logCopies(root: string): Promise<Message[]> {
 	return out;
 }
 
-const base = { host: "n1", now: () => new Date("2026-12-06T10:00:00.000Z") };
+const base = { host: "n1", now: () => new Date("2026-12-06T10:00:00.000Z"), members: new Map<string, string[]>() };
+/** The roster's resolved members of each group, as the window passes them. */
+const design = (...ids: string[]) => new Map([["design", ids]]);
+const NONE = new Map<string, string[]>();
 
 test("recipientsFor keeps sessions without caps and marks them legacy", () => {
-	const r = recipientsFor({ kind: "all" }, [peer("a"), peer("b", { caps: undefined }), peer("c", { caps: ["log"] })]);
+	const r = recipientsFor({ kind: "all" }, [peer("a"), peer("b", { caps: undefined }), peer("c", { caps: ["log"] })], NONE);
 	assert.deepEqual(r.map((x) => [x.id, x.legacy]), [["a", false], ["b", true], ["c", true]]);
 });
 
@@ -90,30 +93,30 @@ test("roster lists every session for the top bar, exited ones included", () => {
 	);
 	// Same roster, same order as the peers; delivery is what filters.
 	assert.deepEqual(roster(peers).map((x) => x.id), peers.map((p) => p.reg.id));
-	assert.deepEqual(recipientsFor({ kind: "all" }, peers).map((x) => x.id), ["alice", "carol"]);
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["alice", "carol"]);
 });
 
 test("recipientsFor: all is every session, group is its members, direct is one id", () => {
-	const peers = [peer("a", { groups: ["design"] }), peer("b"), peer("c", { groups: ["design", "x"] }, "silent")];
-	assert.deepEqual(recipientsFor({ kind: "all" }, peers).map((x) => x.id), ["a", "b", "c"]);
-	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers).map((x) => x.id), ["a", "c"]);
-	assert.deepEqual(recipientsFor({ kind: "direct", id: "b" }, peers).map((x) => x.id), ["b"]);
-	assert.deepEqual(recipientsFor({ kind: "direct", id: "zz" }, peers), []);
+	const peers = [peer("a"), peer("b"), peer("c", {}, "silent")];
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["a", "b", "c"]);
+	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, design("a", "c")).map((x) => x.id), ["a", "c"]);
+	assert.deepEqual(recipientsFor({ kind: "direct", id: "b" }, peers, NONE).map((x) => x.id), ["b"]);
+	assert.deepEqual(recipientsFor({ kind: "direct", id: "zz" }, peers, NONE), []);
 });
 
 test("recipientsFor leaves exited sessions out of all and group sends, but not out of a direct one", () => {
 	const peers = [
 		peer("alice"),
 		peer("bob", {}, "exited"),
-		peer("carol", { groups: ["design"] }, "silent"),
-		peer("dave", { groups: ["design"] }, "exited"),
+		peer("carol", {}, "silent"),
+		peer("dave", {}, "exited"),
 	];
 	// "全体" means the sessions that are currently working: silent stays (a stuck node or NFS lag
 	// may explain it), exited does not.
-	assert.deepEqual(recipientsFor({ kind: "all" }, peers).map((x) => x.id), ["alice", "carol"]);
-	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers).map((x) => x.id), ["carol"]);
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["alice", "carol"]);
+	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, design("carol", "dave")).map((x) => x.id), ["carol"]);
 	// Picking one with Tab still works: it gets the message when it resumes.
-	assert.deepEqual(recipientsFor({ kind: "direct", id: "bob" }, peers).map((x) => x.id), ["bob"]);
+	assert.deepEqual(recipientsFor({ kind: "direct", id: "bob" }, peers, NONE).map((x) => x.id), ["bob"]);
 });
 
 test("parseMentions matches names literally, including CJK and regex characters", () => {
@@ -148,8 +151,8 @@ test("sendAsUser with no recipients writes nothing", async () => {
 
 test("sendAsUser to a group writes one post and one inbox message per member, no log copy", async () => {
 	const root = tmp();
-	const peers = [peer("alice", { groups: ["design"] }), peer("bob", { groups: ["design"] }, "silent"), peer("carol")];
-	const out = await sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "@alice look", ring: async () => true });
+	const peers = [peer("alice"), peer("bob", {}, "silent"), peer("carol")];
+	const out = await sendAsUser({ ...base, root, peers, members: design("alice", "bob"), target: { kind: "group", group: "design" }, text: "@alice look", ring: async () => true });
 	assert.equal(out.none, false);
 	const keys = await listGroupKeys(root, "design");
 	assert.deepEqual(keys, [out.groupKey]);
@@ -223,8 +226,8 @@ test("only exited sessions: nothing is written, and the text says who was skippe
 	);
 
 	const groupRoot = tmp();
-	const members = [peer("carol", { groups: ["design"] }, "exited"), peer("dave")];
-	const group = await sendAsUser({ ...base, root: groupRoot, peers: members, target: { kind: "group", group: "design" }, text: "hello" });
+	const members = [peer("carol", {}, "exited"), peer("dave")];
+	const group = await sendAsUser({ ...base, root: groupRoot, peers: members, members: design("carol"), target: { kind: "group", group: "design" }, text: "hello" });
 	assert.equal(group.none, true);
 	assert.deepEqual(group.skipped, ["carol"]);
 	assert.equal(existsSync(join(groupRoot, "groups")), false, "no group post for nobody");
@@ -263,9 +266,9 @@ test("sendAsUser direct writes the inbox message and its log copy, without menti
 
 test("sendAsUser rejects a group text over 16384 bytes and writes nothing", async () => {
 	const root = tmp();
-	const peers = [peer("alice", { groups: ["design"] })];
+	const peers = [peer("alice")];
 	await assert.rejects(
-		sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "x".repeat(16385) }),
+		sendAsUser({ ...base, root, peers, members: design("alice"), target: { kind: "group", group: "design" }, text: "x".repeat(16385) }),
 		/16384/,
 	);
 	assert.equal(existsSync(join(root, "inbox")), false);
@@ -322,15 +325,22 @@ test("sendAsUser keeps going when one recipient's inbox cannot be written", asyn
 
 test("group mentions only match the group's members", async () => {
 	const root = tmp();
-	const peers = [peer("alice", { groups: ["design"] }), peer("carol")];
-	await sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "@carol hi" });
+	const peers = [peer("alice"), peer("carol")];
+	await sendAsUser({ ...base, root, peers, members: design("alice"), target: { kind: "group", group: "design" }, text: "@carol hi" });
 	const [m1] = await inboxOf(root, "alice");
 	assert.equal("mentions" in m1!, false);
 	const key = (await listGroupKeys(root, "design"))[0]!;
 	const post = await readGroupMessage(root, "design", key);
 	assert.ok(typeof post === "object");
 	assert.equal("mentions" in post, false);
-	await sendAsUser({ ...base, root, peers, target: { kind: "group", group: "design" }, text: "@alice hi", now: () => new Date("2026-12-06T10:01:00.000Z") });
+	await sendAsUser({ ...base, root, peers, members: design("alice"), target: { kind: "group", group: "design" }, text: "@alice hi", now: () => new Date("2026-12-06T10:01:00.000Z") });
 	const [m2] = await inboxOf(root, "alice");
 	assert.deepEqual(m2?.mentions, ["alice"]);
+});
+
+test("a group target reaches the roster's members, not registrations that list the group", () => {
+	// An older version wrote the groups a session joined into its registration; that is not membership.
+	const peers = [peer("a", { groups: ["design"] }), peer("b")];
+	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, design("b")).map((x) => x.id), ["b"]);
+	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, NONE), []);
 });

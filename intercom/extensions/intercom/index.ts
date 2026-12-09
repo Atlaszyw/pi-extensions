@@ -22,6 +22,7 @@ import { GROUP_MESSAGE_TYPE, GroupChat, type GroupHost, type GroupResult } from 
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
+import { RosterCache, membershipOf, resolveRoster, type Membership, type ResolvedRoster } from "./roster.ts";
 import { holdsRegistration } from "./ownership.ts";
 import { USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
@@ -114,6 +115,8 @@ interface State {
 	quiet: Set<string>;
 	/** Group polling, digests and actions; built once the session record has been replayed. */
 	groups?: GroupChat;
+	/** The last good roster.json: which group the user put each session in, and who leads it. */
+	roster: RosterCache;
 	/**
 	 * When this session last asked pi for a turn (a point-to-point wake, a catch-up, a group
 	 * digest); cleared by agent_start. pi can still report idle between the request and the
@@ -152,14 +155,6 @@ function groupTiming(env: NodeJS.ProcessEnv = process.env): DigestTiming {
 		wakeGapMs: numberEnv(env, "PI_INTERCOM_GROUP_WAKE_MS", GROUP_DIGEST.wakeGapMs),
 		maxWakes: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAKES", GROUP_DIGEST.maxWakes),
 	};
-}
-
-/** PI_INTERCOM_GROUPS: comma-separated group names joined when the pi process starts. */
-function startupGroups(env: NodeJS.ProcessEnv = process.env): string[] {
-	return (env.PI_INTERCOM_GROUPS ?? "")
-		.split(",")
-		.map((name) => name.trim())
-		.filter((name) => name.length > 0);
 }
 
 /** One owner string per process: a restarted or reloaded session gets a new one. */
@@ -666,6 +661,31 @@ async function stopRuntime(s: State): Promise<void> {
 	if (s.session.current === s) s.session.current = undefined;
 }
 
+/** The roster as it resolves now, this session's own live registration included. */
+function resolvedRoster(s: State): ResolvedRoster {
+	return resolveRoster(s.roster.current(), groupPeers(s));
+}
+
+/** This session's place in the roster: its group, its role, its leader. */
+function membership(s: State): Membership | undefined {
+	return membershipOf(resolvedRoster(s), s.selfId);
+}
+
+/** Re-read roster.json, bounded like a peer scan; a timeout leaves the roster as it was. */
+async function refreshRoster(s: State): Promise<"ok" | "missing" | "invalid"> {
+	const r = await withTimeout(s.roster.refresh(), SCAN_TIMEOUT_MS).catch(() => "invalid" as const);
+	return r === "timeout" ? "ok" : r;
+}
+
+/** The group the roster puts a session in, for `list`. */
+function groupOf(s: State): (id: string) => { name: string; leader: boolean } | undefined {
+	const resolved = resolvedRoster(s);
+	return (id) => {
+		const m = membershipOf(resolved, id);
+		return m ? { name: m.group, leader: m.role === "leader" } : undefined;
+	};
+}
+
 /**
  * Every known session for the group runtime. This session's own entry carries its live
  * registration: the tracked one is only as new as the last scan, so it would miss a join
@@ -702,9 +722,9 @@ function groupHost(s: State): GroupHost {
 		stopped: () => s.stopped,
 		from: () => selfFrom(s),
 		peers: () => groupPeers(s),
-		// Straight onto this state's queue: writeReg would patch whatever session is current,
-		// which after a /new is not this one. The write checks ownership like any later write.
-		saveGroups: (groups) => (s.stopped ? Promise.resolve() : enqueueRegistration(s, () => writeRegNow(s, { groups }, false))),
+		refreshRoster: () => (s.stopped ? Promise.resolve("ok" as const) : refreshRoster(s)),
+		membership: () => (s.stopped ? undefined : membership(s)),
+		rosterGroups: () => Object.keys(s.roster.current().groups),
 		refreshStatus: () => {
 			if (!s.stopped) refreshStatus(s);
 		},
@@ -808,6 +828,7 @@ async function startRuntime(
 		deferred: new Set(),
 		continuedFor: new Set(),
 		quiet: new Set(),
+		roster: new RosterCache(rootResult.root),
 		lastErrorAt: 0,
 	};
 
@@ -837,8 +858,6 @@ async function startRuntime(
 	restoreFromHistory(s);
 	s.groups = new GroupChat(groupHost(s), { pollMs: pollMs(env), timing: groupTiming(env) });
 	s.groups.restore(sessionEntries(ctx));
-	// Part of the takeover write below, so peers see the restored groups from the first beat.
-	s.reg.groups = s.groups.joined();
 
 	if (env.PI_INTERCOM_TCP !== "0") {
 		const bell = await startDoorbell({
@@ -859,9 +878,7 @@ async function startRuntime(
 	// Fill the roster before the first tool call can ask for it; the first heartbeat is one
 	// full period away otherwise.
 	await refreshPeers(s);
-	// Only once the registration is ours: joining writes it without takeover, and a write
-	// before the takeover would find the old owner there and stop this runtime.
-	if (reason === "startup") await s.groups.joinMany(startupGroups(env));
+	await refreshRoster(s);
 	if (s.stopped) return;
 	s.receiver.start();
 	s.groups.start();
@@ -891,8 +908,7 @@ interface ToolParams {
 }
 
 interface GroupToolParams {
-	action: "list" | "join" | "leave" | "post" | "read";
-	group?: string;
+	action: "members" | "post" | "read";
 	message?: string;
 	history?: number;
 	before?: string;
@@ -914,6 +930,20 @@ async function refreshPeers(s: State): Promise<void> {
 	} catch (error) {
 		reportError(s, error);
 	}
+}
+
+/**
+ * The group line of /intercom: the group this session has followed the roster into (a poll may
+ * not have caught up with a roster just written), and from the roster who leads it.
+ */
+function groupLine(s: State): string {
+	const group = s.groups?.current();
+	if (group === undefined) return "not in a group";
+	const m = membership(s);
+	if (m?.role === "leader") return `group #${group} (you lead it)`;
+	const leader = m?.leaderId !== undefined ? s.tracker.get(m.leaderId) : undefined;
+	const name = m?.leaderId === undefined ? "none" : leader ? displayName(leader.reg) : shortId(m.leaderId);
+	return `group #${group} (leader: ${name})`;
 }
 
 function describeStatus(s: State): string {
@@ -973,8 +1003,9 @@ async function runTool(s: State, params: ToolParams, signal: AbortSignal | undef
 
 	if (action === "list") {
 		await refreshPeers(s);
+		await refreshRoster(s);
 		const peers = s.tracker.peers();
-		return result(listText(peers, s.selfId, s.localFs, s.reg.host), {
+		return result(listText(peers, s.selfId, s.localFs, s.reg.host, Date.now(), groupOf(s)), {
 			action,
 			peers: peers.filter((peer) => peer.reg.id !== s.selfId).map((peer) => ({ id: peer.reg.id, state: peer.state })),
 		});
@@ -1131,12 +1162,14 @@ function install(pi: ExtensionAPI, session: Session): void {
 		name: GROUP_TOOL_NAME,
 		label: "Intercom group",
 		description:
-			"Group chat with the other pi sessions in this project folder. A post is a broadcast to every member of the group. " +
-			"Members see it only when they are idle, usually within minutes. For anything a session must see right now, use the intercom tool's send or ask. " +
-			"list: groups, their members and unread counts. join / leave: enter or leave a group (post joins by itself). " +
-			"post: broadcast a message to a group. read: unread posts, or with history the last N posts of a group. " +
+			"The group your user put this session in, with other pi sessions in this project folder. Your user forms groups " +
+			"in the intercom chat window; a session never joins or leaves one itself, and is in at most one. " +
+			"A post is a broadcast to every member, who sees it when idle, usually within minutes; for anything a session " +
+			"must see right now, use the intercom tool's send or ask. " +
+			"members: the group, its leader and members. post: broadcast a message to the group. " +
+			"read: unread posts, or with history the last N posts. " +
 			"The post body limit is 16 KiB; write longer content into a file in the project and post its path.",
-		promptSnippet: "Group chat with the other pi sessions in this folder (join, post, read, list)",
+		promptSnippet: "Broadcast to and read the group your user put this session in (members, post, read)",
 		promptGuidelines: [
 			"A group message is a broadcast: reply only when it concerns your own work, and reply in the group.",
 			"Do not post acknowledgements, thanks, or 'no action needed' messages.",
@@ -1144,18 +1177,15 @@ function install(pi: ExtensionAPI, session: Session): void {
 			"Keep group posts short; write longer content into a file in the project and post its path.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["list", "join", "leave", "post", "read"] as const, {
-				description:
-					"list: groups and members. join / leave: a group. post: broadcast a message to a group. " +
-					"read: unread posts (of one group, or all joined groups).",
+			action: StringEnum(["members", "post", "read"] as const, {
+				description: "members: the group and its leader. post: broadcast a message to the group. read: unread posts, or with history the latest ones.",
 			}),
-			group: Type.Optional(Type.String({ description: "Group name. Required for join, leave and post." })),
 			message: Type.Optional(Type.String({ description: "Post body, for post." })),
 			history: Type.Optional(
 				Type.Integer({
 					minimum: 1,
 					maximum: 50,
-					description: "For read with a group: the last N posts of that group, read or not.",
+					description: "For read: the last N posts of the group, read or not.",
 				}),
 			),
 			before: Type.Optional(
@@ -1169,28 +1199,21 @@ function install(pi: ExtensionAPI, session: Session): void {
 			const p = raw as GroupToolParams;
 			const need = (text: string) => result(text, { action: p.action, error: true }, true);
 			try {
+				// A batch run does not poll: follow the roster here before acting on it.
+				await refreshPeers(s);
+				await refreshRoster(s);
+				await groups.sync(membership(s)?.group);
 				let r: GroupResult;
 				switch (p.action) {
-					case "list":
-						await refreshPeers(s);
-						r = await groups.list();
-						break;
-					case "join":
-						if (!p.group) return need("join needs a group name.");
-						r = await groups.join(p.group);
-						break;
-					case "leave":
-						if (!p.group) return need("leave needs a group name.");
-						r = await groups.leave(p.group);
+					case "members":
+						r = await groups.members();
 						break;
 					case "post":
-						if (!p.group) return need("post needs a group name.");
 						if (!p.message) return need("post needs a message.");
-						await refreshPeers(s);
-						r = await groups.post(p.group, p.message);
+						r = await groups.post(p.message);
 						break;
 					case "read":
-						r = await groups.read(p.group, p.history, p.before);
+						r = await groups.read(p.history, p.before);
 						break;
 					default:
 						return need(`unknown action: ${String(p.action)}`);
@@ -1203,7 +1226,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 	});
 
 	pi.registerCommand("intercom", {
-		description: "Intercom: list peers, name this session, send a message, or use group chat",
+		description: "Intercom: list peers and this session's group, name this session, or send a message",
 		handler: async (args, ctx) => {
 			const s = session.current;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => notify(ctx, text, level);
@@ -1219,7 +1242,11 @@ function install(pi: ExtensionAPI, session: Session): void {
 
 			if (!sub) {
 				await refreshPeers(s);
-				say(`${listText(s.tracker.peers(), s.selfId, s.localFs, s.reg.host)}\n\n${describeStatus(s)}`);
+				await refreshRoster(s);
+				say(
+					`${listText(s.tracker.peers(), s.selfId, s.localFs, s.reg.host, Date.now(), groupOf(s))}\n\n` +
+						`${describeStatus(s)}\n${groupLine(s)}`,
+				);
 				return;
 			}
 
@@ -1254,18 +1281,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
-			if (sub === "group") {
-				if (!s.groups) {
-					say("intercom is not running in this session.", "warning");
-					return;
-				}
-				const word = rest.trim().split(/\s/)[0] ?? "";
-				if (word === "" || word === "post") await refreshPeers(s);
-				await s.groups.command(rest, say);
-				return;
-			}
-
-			say("usage: /intercom [name <name> | send <peer> <message> | group …]", "warning");
+			say("usage: /intercom [name <name> | send <peer> <message>]", "warning");
 		},
 	});
 

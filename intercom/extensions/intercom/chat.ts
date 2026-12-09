@@ -43,7 +43,8 @@ import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry, Measure } from "./timeline.ts";
-import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor } from "./usermsg.ts";
+import { RosterCache, resolveRoster, type ResolvedRoster } from "./roster.ts";
+import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** Newest posts read from a group the first time it is seen. */
@@ -184,19 +185,21 @@ interface ReadTask {
 class Feed {
 	readonly timeline = new Timeline({ max: TIMELINE_MAX });
 	readonly tracker: PeerTracker;
+	/** The groups the user formed (roster.json), as last read. */
+	readonly roster: RosterCache;
 	private readonly root: string;
 	private readonly names = new Map<string, string>();
 	/** Timeline keys read, being read, or unreadable for good. */
 	private readonly seen = new Set<string>();
 	private readonly floors = new Map<string, string>();
 	private readonly groupKeys = new Map<string, string[]>();
-	private groupDirs: string[] = [];
 	private chain: Promise<void> = Promise.resolve();
 	loaded = false;
 
 	constructor(root: string, tracker: PeerTracker) {
 		this.root = root;
 		this.tracker = tracker;
+		this.roster = new RosterCache(root);
 	}
 
 	/** Refresh and paging touch the same floors: one at a time. */
@@ -209,11 +212,19 @@ class Feed {
 		return run;
 	}
 
-	/** Groups that have posts or members. */
+	/** The groups in the roster, by name. A post directory the roster does not have is not shown. */
 	groups(): string[] {
-		const all = new Set(this.groupDirs);
-		for (const p of this.tracker.peers()) for (const g of p.reg.groups ?? []) all.add(g);
-		return [...all].sort();
+		return Object.keys(this.roster.current().groups).sort();
+	}
+
+	/** The roster resolved against the sessions as last scanned. */
+	resolved(): ResolvedRoster {
+		return resolveRoster(this.roster.current(), this.tracker.peers());
+	}
+
+	/** Each group's members now: who a group send reaches. */
+	members(): GroupMembers {
+		return new Map(this.resolved().groups.map((g) => [g.name, g.members]));
 	}
 
 	async refresh(nowMs: number = Date.now()): Promise<void> {
@@ -223,10 +234,11 @@ class Feed {
 			// The registrations are read again next round.
 		}
 		for (const p of this.tracker.peers()) this.names.set(p.reg.id, displayName(p.reg));
+		await this.roster.refresh();
 
 		const tasks: ReadTask[] = [];
-		const dirs = await listGroups(this.root).catch(() => undefined);
-		if (dirs) this.groupDirs = dirs;
+		const inRoster = new Set(this.groups());
+		const dirs = (await listGroups(this.root).catch(() => undefined))?.filter((g) => inRoster.has(g));
 		for (const group of dirs ?? []) {
 			const keys = await listGroupKeys(this.root, group).catch(() => undefined);
 			if (!keys) continue;
@@ -602,7 +614,7 @@ class ChatView implements Component, Focusable {
 		const cursor = offsetOf(this.editor.getLines(), this.editor.getCursor());
 		const start = wordStart(text, cursor);
 		if (!text.slice(start, cursor).startsWith("@")) return false;
-		const names = recipientsFor(this.selected.target, this.deps.feed.tracker.peers()).map((r) => r.label);
+		const names = recipientsFor(this.selected.target, this.deps.feed.tracker.peers(), this.deps.feed.members()).map((r) => r.label);
 		const done = completeMention(text, cursor, names);
 		if (!done) return true;
 		const typed = text.slice(start, cursor);
@@ -625,13 +637,14 @@ class ChatView implements Component, Focusable {
 			return;
 		}
 		const peers = this.deps.feed.tracker.peers();
-		if (recipientsFor(target, peers).length === 0) {
+		const members = this.deps.feed.members();
+		if (recipientsFor(target, peers, members).length === 0) {
 			this.editor.setText(text);
 			// Before the first scan the roster is simply not known yet: do not claim there is nobody.
 			// After it, name the exited sessions an "all" or group send leaves out (nothing is sent,
 			// so the outcome is only about who was skipped).
 			this.notice = this.deps.feed.loaded
-				? outcomeText({ ...NONE, skipped: skippedFor(target, peers) }, target)
+				? outcomeText({ ...NONE, skipped: skippedFor(target, peers, members) }, target)
 				: "还在加载会话列表，请稍等";
 			return;
 		}
@@ -728,6 +741,7 @@ export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise
 					sendAsUser({
 						root,
 						peers: feed.tracker.peers(),
+						members: feed.members(),
 						target,
 						text,
 						host,

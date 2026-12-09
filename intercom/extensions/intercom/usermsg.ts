@@ -19,6 +19,9 @@ export const STALE_MS = 3_600_000;
 
 export type Target = { kind: "all" } | { kind: "group"; group: string } | { kind: "direct"; id: string };
 
+/** Each group's members as the roster resolves them now: group name → session ids. */
+export type GroupMembers = ReadonlyMap<string, readonly string[]>;
+
 export interface Recipient {
 	id: string;
 	label: string;
@@ -44,11 +47,15 @@ export function roster(peers: Peer[]): Recipient[] {
 	return peers.map(toRecipient);
 }
 
-/** Whether this target names this session at all, before anything about its state is applied. */
-function inTarget(target: Target, p: Peer): boolean {
+/**
+ * Whether this target names this session at all, before anything about its state is applied. A
+ * group's members come from the roster, never from a registration (older versions listed the
+ * groups a session joined there).
+ */
+function inTarget(target: Target, p: Peer, members: GroupMembers): boolean {
 	if (target.kind === "direct") return p.reg.id === target.id;
 	if (target.kind === "all") return true;
-	return p.reg.groups?.includes(target.group) ?? false;
+	return members.get(target.group)?.includes(p.reg.id) ?? false;
 }
 
 /**
@@ -58,9 +65,9 @@ function inTarget(target: Target, p: Peer): boolean {
  * skipping a live session would lose the message. A direct send still reaches an exited session.
  * The window's top bar does not use this: it lists the whole roster (see `roster`).
  */
-export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
+export function recipientsFor(target: Target, peers: Peer[], members: GroupMembers): Recipient[] {
 	return peers
-		.filter((p) => inTarget(target, p) && (target.kind === "direct" || p.state !== "exited"))
+		.filter((p) => inTarget(target, p, members) && (target.kind === "direct" || p.state !== "exited"))
 		.map(toRecipient);
 }
 
@@ -68,9 +75,9 @@ export function recipientsFor(target: Target, peers: Peer[]): Recipient[] {
  * The labels of the sessions a send of this target leaves out because they have exited, in peer
  * order. A direct send leaves nobody out: it can be aimed at an exited session on purpose.
  */
-export function skippedFor(target: Target, peers: Peer[]): string[] {
+export function skippedFor(target: Target, peers: Peer[], members: GroupMembers): string[] {
 	if (target.kind === "direct") return [];
-	return peers.filter((p) => p.state === "exited" && inTarget(target, p)).map((p) => displayName(p.reg));
+	return peers.filter((p) => p.state === "exited" && inTarget(target, p, members)).map((p) => displayName(p.reg));
 }
 
 /** Characters that continue a session name; a mention ends at anything else. */
@@ -125,6 +132,8 @@ export interface SendOutcome {
 export async function sendAsUser(opts: {
 	root: string;
 	peers: Peer[];
+	/** Group members as the roster resolves them (for a group target). */
+	members: GroupMembers;
 	target: Target;
 	text: string;
 	host: string;
@@ -132,7 +141,7 @@ export async function sendAsUser(opts: {
 	ring?: (id: string, tcp: NonNullable<Registration["tcp"]>, msg: Message) => Promise<boolean>;
 	now?: () => Date;
 }): Promise<SendOutcome> {
-	const { root, peers, target, text } = opts;
+	const { root, peers, members, target, text } = opts;
 	const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
 	const bytes = Buffer.byteLength(text, "utf8");
 	if (bytes > limit) {
@@ -144,9 +153,9 @@ export async function sendAsUser(opts: {
 		mailbox: [],
 		offline: [],
 		failed: [],
-		skipped: skippedFor(target, peers),
+		skipped: skippedFor(target, peers, members),
 	};
-	const recipients = recipientsFor(target, peers);
+	const recipients = recipientsFor(target, peers, members);
 	if (recipients.length === 0) return { ...outcome, none: true };
 
 	const sentAt = (opts.now ?? (() => new Date()))().toISOString();

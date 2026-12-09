@@ -20,7 +20,9 @@ test("restore ignores group names that are not valid", () => {
 			noteWake: () => {},
 			stopped: () => false,
 			peers: () => [],
-			saveGroups: async () => {},
+			refreshRoster: async () => "ok",
+			membership: () => undefined,
+			rosterGroups: () => [],
 			refreshStatus: () => {},
 			notify: () => {},
 			reportError: () => {},
@@ -46,7 +48,7 @@ test("restore ignores group names that are not valid", () => {
 				details: { v: 1, sid: selfId, seen: { "../sessions": ["x"] }, summary: "" },
 			},
 		]);
-		assert.deepEqual(chat.joined(), ["design"]);
+		assert.equal(chat.current(), "design");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -56,7 +58,13 @@ test("restore ignores group names that are not valid", () => {
  * A GroupChat on a temp folder with a recording host. `idle` is false unless the test says
  * otherwise, so nothing is delivered; `now` replaces the chat's clock.
  */
-function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
+function fixture(
+	opts: {
+		idle?: () => boolean;
+		now?: () => number;
+		refreshRoster?: () => Promise<"ok" | "missing" | "invalid">;
+	} = {},
+) {
 	const root = mkdtempSync(join(tmpdir(), "intercom-groupchat-"));
 	const selfId = "self-1";
 	const records: { customType: string; data: any }[] = [];
@@ -65,6 +73,8 @@ function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
 	const errors: unknown[] = [];
 	let refreshes = 0;
 	let wakes = 0;
+	/** The group the roster puts this session in; `enter` changes it and syncs. */
+	let group: string | undefined;
 	const host = {
 		pi: {
 			appendEntry: (customType: string, data: unknown) => records.push({ customType, data }),
@@ -80,7 +90,9 @@ function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
 		stopped: () => false,
 		from: () => ({ id: selfId, name: "me", host: "node1" }),
 		peers: () => [],
-		saveGroups: async () => {},
+		refreshRoster: opts.refreshRoster ?? (async () => "ok"),
+		membership: () => (group === undefined ? undefined : { group, role: "member", leaderId: "lead-1", members: ["lead-1", selfId] }),
+		rosterGroups: () => (group === undefined ? [] : [group]),
 		refreshStatus: () => {
 			refreshes++;
 		},
@@ -104,12 +116,18 @@ function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
 		n++;
 		return await writeGroupMessage(root, msg);
 	};
+	/** The user puts this session in `name` (or in no group): the roster changes, then the chat follows it. */
+	const enter = async (name: string | undefined) => {
+		group = name;
+		await chat.sync(name);
+	};
 	const seenRecords = () => records.filter((r) => r.data.op === "seen").map((r) => ({ group: r.data.group, keys: r.data.keys }));
 	return {
 		root,
 		host,
 		timing,
 		chat,
+		enter,
 		post,
 		records,
 		seenRecords,
@@ -125,45 +143,33 @@ function fixture(opts: { idle?: () => boolean; now?: () => number } = {}) {
 test("read without history returns the oldest unread that fit the budget and marks only those seen", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
-		await f.chat.join("alpha");
+		await f.enter("design");
 		const keys: string[] = [];
 		for (let i = 0; i < 10; i++) keys.push(await f.post("design", `${i} ${"u".repeat(10000)}`));
-		const late = await f.post("alpha", "late news");
 
-		const first = await f.chat.read(undefined, undefined);
+		const first = await f.chat.read();
 		assert.equal(first.isError, undefined);
 		assert.ok(first.text.length <= 32768, String(first.text.length));
 		assert.ok(first.text.startsWith("#design [10:00 peer] 0 uuu"));
-		assert.ok(
-			first.text.endsWith(
-				"\n(1 more unread in #alpha; call intercom_group read again)\n(7 more unread in #design; call intercom_group read again)",
-			),
-			first.text.slice(-300),
-		);
+		assert.ok(first.text.endsWith("\n(7 more unread in #design; call intercom_group read again)"), first.text.slice(-300));
 		assert.equal(first.details.count, 3);
-		assert.equal(first.details.more, 8);
+		assert.equal(first.details.more, 7);
 		assert.deepEqual(f.seenRecords(), [{ group: "design", keys: keys.slice(0, 3) }]);
-		assert.equal(f.chat.statusSuffix(), " · #design 7 · #alpha 1");
+		assert.equal(f.chat.statusSuffix(), " · #design 7");
 
-		const second = await f.chat.read("design", undefined);
+		const second = await f.chat.read();
 		assert.ok(second.text.startsWith("#design [10:00 peer] 3 uuu"));
 		assert.ok(second.text.endsWith("\n(4 more unread in #design; call intercom_group read again)"));
 		assert.deepEqual(f.seenRecords().at(-1), { group: "design", keys: keys.slice(3, 6) });
 
-		const third = await f.chat.read(undefined, undefined);
+		const third = await f.chat.read();
 		assert.ok(third.text.startsWith("#design [10:00 peer] 6 uuu"));
-		assert.equal(third.details.more, 2);
-		// The last design post and the short alpha post fit together.
-		const last = await f.chat.read(undefined, undefined);
+		assert.equal(third.details.more, 1);
+		const last = await f.chat.read();
 		assert.ok(last.text.startsWith("#design [10:00 peer] 9 uuu"));
-		assert.ok(last.text.endsWith("\n#alpha [10:00 peer] late news"));
 		assert.equal(last.details.more, 0);
-		assert.deepEqual(f.seenRecords().slice(-2), [
-			{ group: "design", keys: [keys[9]] },
-			{ group: "alpha", keys: [late] },
-		]);
-		assert.equal((await f.chat.read(undefined, undefined)).text, "no new posts.");
+		assert.deepEqual(f.seenRecords().at(-1), { group: "design", keys: [keys[9]] });
+		assert.equal((await f.chat.read()).text, "no new posts.");
 		assert.equal(f.chat.statusSuffix(), "");
 	} finally {
 		f.done();
@@ -173,11 +179,11 @@ test("read without history returns the oldest unread that fit the budget and mar
 test("read with history pages back with before, and stays within the budget", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		const keys: string[] = [];
 		for (let i = 0; i < 30; i++) keys.push(await f.post("design", `post-${String(i).padStart(2, "0")}`));
 
-		const page1 = await f.chat.read("design", 10);
+		const page1 = await f.chat.read(10);
 		const lines1 = page1.text.split("\n");
 		assert.equal(lines1.length, 11);
 		assert.equal(lines1[0], "#design [10:00 peer] post-20");
@@ -186,20 +192,20 @@ test("read with history pages back with before, and stays within the budget", as
 		assert.equal(page1.details.more, 20);
 		assert.equal(page1.details.oldest, keys[20]);
 
-		const page2 = await f.chat.read("design", 10, keys[20]);
+		const page2 = await f.chat.read(10, keys[20]);
 		const lines2 = page2.text.split("\n");
 		assert.equal(lines2[0], "#design [10:00 peer] post-10");
 		assert.equal(lines2[9], "#design [10:00 peer] post-19");
 		assert.equal(lines2[10], `(10 older posts not shown; read again with before: "${keys[10]}")`);
 
-		const page3 = await f.chat.read("design", 50, keys[10]);
+		const page3 = await f.chat.read(50, keys[10]);
 		const lines3 = page3.text.split("\n");
 		assert.equal(lines3.length, 10);
 		assert.equal(lines3[0], "#design [10:00 peer] post-00");
 		assert.equal(page3.details.more, 0);
 
 		// A key that sorts before everything: nothing older.
-		assert.equal((await f.chat.read("design", 5, "0")).text, "no new posts.");
+		assert.equal((await f.chat.read(5, "0")).text, "no new posts.");
 	} finally {
 		f.done();
 	}
@@ -208,10 +214,10 @@ test("read with history pages back with before, and stays within the budget", as
 test("read with history keeps the newest posts that fit and marks only those seen", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		const keys: string[] = [];
 		for (let i = 0; i < 10; i++) keys.push(await f.post("design", `${i} ${"h".repeat(10000)}`));
-		const r = await f.chat.read("design", 10);
+		const r = await f.chat.read(10);
 		assert.ok(r.text.length <= 32768, String(r.text.length));
 		assert.ok(r.text.startsWith("#design [10:00 peer] 7 hhh"));
 		assert.ok(r.text.endsWith(`\n(7 older posts not shown; read again with before: "${keys[7]}")`));
@@ -222,14 +228,11 @@ test("read with history keeps the newest posts that fit and marks only those see
 	}
 });
 
-test("read: history needs a group, before needs history", async () => {
+test("read: before needs history", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
-		const noGroup = await f.chat.read(undefined, 5);
-		assert.equal(noGroup.isError, true);
-		assert.equal(noGroup.text, "history needs group");
-		const noHistory = await f.chat.read("design", undefined, "20261206T100000000Z-x");
+		await f.enter("design");
+		const noHistory = await f.chat.read(undefined, "20261206T100000000Z-x");
 		assert.equal(noHistory.isError, true);
 		assert.equal(noHistory.text, "before needs history");
 		assert.equal(f.records.filter((r) => r.data.op === "seen").length, 0);
@@ -241,7 +244,7 @@ test("read: history needs a group, before needs history", async () => {
 test("a group entry that cannot be read three polls in a row is skipped with one warning", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		// A directory where a post file should be: reading it throws every time.
 		const stuck = join(f.root, "groups", "design", "20261206T100000000Z-stuck.json");
 		mkdirSync(stuck);
@@ -266,7 +269,7 @@ test("a group entry that cannot be read three polls in a row is skipped with one
 test("a failure count starts over when the entry goes missing", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		const stuck = join(f.root, "groups", "design", "20261206T100000000Z-flaky.json");
 		mkdirSync(stuck);
 		await f.chat.poll();
@@ -288,7 +291,7 @@ test("a failure count starts over when the entry goes missing", async () => {
 test("the status suffix says held while an Esc hold keeps digests back", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		await f.post("design", "hello");
 		await f.chat.poll();
 		assert.equal(f.chat.statusSuffix(), " · #design 1");
@@ -311,7 +314,7 @@ test("the status suffix says held while an Esc hold keeps digests back", async (
 test("markSeen records a seen entry only for a joined group", async () => {
 	const f = fixture();
 	try {
-		await f.chat.join("design");
+		await f.enter("design");
 		const key = await f.post("design", "the user's words, also delivered to the inbox");
 		f.chat.markSeen("design", key);
 		f.chat.markSeen("ops", "20261206T100000000Z-x");
@@ -334,27 +337,21 @@ test("takeUnread returns the digest text, marks everything seen, and is not a wa
 	let idle = false;
 	const f = fixture({ idle: () => idle, now: () => now });
 	try {
-		assert.equal(f.chat.takeUnread(), undefined, "nothing joined");
-		await f.chat.join("design");
-		await f.chat.join("alpha");
+		assert.equal(f.chat.takeUnread(), undefined, "in no group");
+		await f.enter("design");
 		assert.equal(f.chat.takeUnread(), undefined, "nothing unread");
 		const d1 = await f.post("design", "first");
 		const d2 = await f.post("design", "second");
-		const a1 = await f.post("alpha", "third");
 		await f.chat.poll();
-		assert.equal(f.chat.statusSuffix(), " · #design 2 · #alpha 1");
+		assert.equal(f.chat.statusSuffix(), " · #design 2");
 
 		const text = f.chat.takeUnread();
-		assert.ok(text?.startsWith("Group chat: 1 new in #alpha, 2 new in #design."), text);
+		assert.ok(text?.startsWith("Group chat: 2 new in #design."), text);
 		assert.ok(text?.includes("\n#design\n[10:00 peer] first\n[10:00 peer] second"), text);
-		assert.ok(text?.includes("\n#alpha\n[10:00 peer] third"), text);
-		assert.deepEqual(f.seenRecords(), [
-			{ group: "design", keys: [d1, d2] },
-			{ group: "alpha", keys: [a1] },
-		]);
+		assert.deepEqual(f.seenRecords(), [{ group: "design", keys: [d1, d2] }]);
 		assert.equal(f.chat.statusSuffix(), "");
 		assert.equal(f.chat.takeUnread(), undefined);
-		assert.equal(f.seenRecords().length, 2);
+		assert.equal(f.seenRecords().length, 1);
 
 		// Not a wake: nothing sent, no wake noted, and the next digest does not wait out a wake gap.
 		assert.equal(f.sent.length, 0);
@@ -367,6 +364,86 @@ test("takeUnread returns the digest text, marks everything seen, and is not a wa
 		assert.equal(f.sent.length, 1);
 		assert.ok(f.sent[0].content.includes("[10:00 peer] fourth"));
 		assert.ok(f.timing.quietMs < f.timing.wakeGapMs);
+	} finally {
+		f.done();
+	}
+});
+
+test("sync moves the session from one group to another", async () => {
+	const f = fixture();
+	try {
+		await f.enter("alpha");
+		await f.enter("design");
+		const ops = f.records.map((r) => `${r.data.op} ${r.data.group}`);
+		assert.deepEqual(ops, ["join alpha", "leave alpha", "join design"]);
+		assert.equal(f.chat.current(), "design");
+		await f.enter(undefined);
+		assert.equal(f.chat.current(), undefined);
+		assert.equal(f.records.at(-1)?.data.op, "leave");
+	} finally {
+		f.done();
+	}
+});
+
+test("sync into a group counts its existing posts as seen", async () => {
+	const f = fixture();
+	try {
+		await f.post("design", "before the user added this session");
+		await f.post("design", "also before");
+		await f.enter("design");
+		await f.chat.poll();
+		assert.equal(f.chat.statusSuffix(), "");
+		const joined = f.records.find((r) => r.data.op === "join");
+		assert.equal(joined?.data.seen.length, 2);
+	} finally {
+		f.done();
+	}
+});
+
+test("a poll follows the roster into and out of a group", async () => {
+	const f = fixture();
+	try {
+		await f.enter("design");
+		await f.post("design", "hello");
+		await f.chat.poll();
+		assert.equal(f.chat.statusSuffix(), " · #design 1");
+		// The roster no longer has this session: the next poll leaves the group.
+		f.host.membership = () => undefined;
+		await f.chat.poll();
+		assert.equal(f.chat.current(), undefined);
+		assert.equal(f.chat.statusSuffix(), "");
+	} finally {
+		f.done();
+	}
+});
+
+test("post and read outside a group say the user forms groups", async () => {
+	const f = fixture();
+	try {
+		const posted = await f.chat.post("x");
+		const read = await f.chat.read();
+		const members = await f.chat.members();
+		for (const r of [posted, read, members]) {
+			assert.equal(r.isError, true);
+			assert.equal(r.text, "This session is not in a group; your user forms groups in the intercom chat window.");
+		}
+	} finally {
+		f.done();
+	}
+});
+
+test("a broken roster file keeps the group and warns once", async () => {
+	const results: ("ok" | "invalid")[] = ["ok", "invalid", "invalid", "ok", "invalid"];
+	const f = fixture({ refreshRoster: async () => results.shift() ?? "ok" });
+	try {
+		await f.enter("design");
+		for (let i = 0; i < 3; i++) await f.chat.poll();
+		assert.equal(f.chat.current(), "design");
+		const warned = () => f.notices.filter((n) => n.text.includes("could not read roster.json")).length;
+		assert.equal(warned(), 1);
+		await f.chat.poll();
+		await f.chat.poll();
+		assert.equal(warned(), 2, "broken again after it was fixed: one more warning");
 	} finally {
 		f.done();
 	}

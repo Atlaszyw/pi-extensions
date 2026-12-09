@@ -1,5 +1,7 @@
 # intercom team：多开 pi 会话集思广益，再分工完成（设计）
 
+> **已被取代**：本设计没有实现，已被 `2026-12-09-intercom-leader-groups-design.md` 取代——组由用户在聊天窗口里拉，leader 不自己开窗格组队。
+
 日期：2026-12-06。规模：小项目（一份 skill、一个辅助脚本，不改扩展的 TypeScript 代码）。
 
 ## 为什么
