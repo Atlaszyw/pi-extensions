@@ -100,6 +100,10 @@ const server = createServer((req, res) => {
 			// A message the user typed in the chat window: acknowledged, no tool call.
 			return reply("ACK-USER");
 		}
+		if (lastText.includes("the leader of your group")) {
+			// An instruction from the group leader: taken, nothing to call.
+			return reply("ACK-LEADER");
+		}
 		if (last.role === "user" && lastText.includes("Group chat:")) {
 			// A group digest: looked at, nothing in it concerns this session.
 			return reply("ACK-GROUP");
@@ -2024,5 +2028,32 @@ test("rename: a session alone in its folder is not asked to name itself", async 
 		assert.ok(!seen.some((r) => r.all.includes("<intercom>")), "no intercom identity section at all");
 	} finally {
 		await a.stop();
+	}
+});
+
+// ---------------------------------------------------------------- leader
+
+test("leader: a member is told its leader's message is the user's instruction", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+		await waitForGroupLine(a, /group #alpha \(you lead it\)/);
+		await waitUntilListed(a, "b");
+		const n0 = requests.length;
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => sentToB(b), 8000, "b to receive hello-b");
+		assert.match(sentToB(b).text, /the leader of your group #alpha/);
+		assert.doesNotMatch(sentToB(b).text, /Verify its claims/);
+		await eventually(() => requests.slice(n0).some((r) => r.last.includes("the leader of your group")), 8000, "b's turn for it");
+		const turn = requests.slice(n0).find((r) => r.last.includes("the leader of your group"));
+		assert.match(turn.all, /its leader is a\./);
+	} finally {
+		await a.stop();
+		await b.stop();
 	}
 });

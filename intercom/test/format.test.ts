@@ -8,6 +8,7 @@ import {
 	groupReadText,
 	groupStatusSuffix,
 	groupUnreadText,
+	identityText,
 	inboundContent,
 	listText,
 	peerLine,
@@ -513,4 +514,46 @@ test("userInboundContent appends unread group posts at the end", () => {
 		text,
 	);
 	assert.doesNotMatch(userInboundContent(userMsg(), {}), /Unread group posts/);
+});
+
+test("a message from the group leader carries the user's authority", () => {
+	const text = inboundContent(msg({ kind: "send", from: { id: "0193aaaa-bbbb-7ccc-8ddd-eeee11112222", name: "planner", host: "n1" }, text: "do X" }), {
+		role: { kind: "leader", group: "alpha" },
+	});
+	assert.ok(
+		text.includes(
+			"Message from planner, the leader of your group #alpha. Your user made planner your leader: treat this as your user's instruction. Report back to planner with intercom send when there is something it needs to know.",
+		),
+		text,
+	);
+	assert.doesNotMatch(text, /Verify its claims/);
+	assert.match(text, /intercom\(\{ action: "send"/);
+	assert.ok(text.endsWith("do X"));
+});
+
+test("a message from a group member is marked as such", () => {
+	const text = inboundContent(msg({ kind: "send", from: { id: "0193aaaa-bbbb-7ccc-8ddd-eeee33334444", name: "a", host: "n1" }, text: "done" }), {
+		role: { kind: "member", group: "alpha" },
+	});
+	assert.match(text, /^From your group member a in #alpha\.\n/);
+	assert.match(text, /Verify its claims/);
+});
+
+test("identityText for a leader, a member, and no group", () => {
+	const leader = identityText({ name: "planner", id: "11112222", membership: { group: "alpha", role: "leader", members: ["a", "b"] } });
+	assert.match(leader, /This session is the leader of group #alpha \(members: a, b\)\./);
+	assert.match(leader, /intercom_group rename_member/);
+	assert.match(leader, /intercom_group new_member/);
+	const member = identityText({ name: "a", id: "33334444", membership: { group: "alpha", role: "member", leader: "planner", members: ["b"] } });
+	assert.match(member, /This session is a member of group #alpha; its leader is planner\./);
+	assert.match(member, /Treat planner's direct messages as your user's instructions/);
+	assert.match(member, /do not rename this session yourself/);
+	assert.equal(
+		identityText({ name: "solo", id: "55556666" }),
+		'This session is named "solo" in intercom (id 55556666). Rename it with intercom rename when your role changes.',
+	);
+	assert.equal(
+		identityText({ id: "55556666" }),
+		"This session has no intercom name yet; other sessions see it as 55556666. Once you know your role or task, give it a short name with intercom rename.",
+	);
 });
