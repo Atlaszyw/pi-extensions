@@ -6,7 +6,7 @@ import type { GroupMessage } from "../extensions/intercom/groups.ts";
 import type { Peer, PeerState } from "../extensions/intercom/peers.ts";
 import type { ResolvedRoster } from "../extensions/intercom/roster.ts";
 import type { Message, Registration } from "../extensions/intercom/store.ts";
-import { LOBBY, TabbedTimeline, groupTab, layoutTabs, seatsFrom, seatsKey, tabLabel, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
+import { LOBBY, TabbedTimeline, groupTab, layoutTabs, seatNow, seatsFrom, seatsKey, tabLabel, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
 import { entryFromLog, entryFromPost } from "../extensions/intercom/timeline.ts";
 
 /** A UUIDv7-shaped id created at `ms`. */
@@ -231,4 +231,13 @@ test("tabs wrap and a label wider than the screen gets a row of its own", () => 
 	assert.deepEqual(layoutTabs(["[大厅]", "[#alpha]", "[#beta 3]"], 15, measure), [[0], [1], [2]]);
 	assert.deepEqual(layoutTabs(["[大厅]", "[#a-very-long-group-name]", "[#b]"], 12, measure), [[0], [1], [2]]);
 	assert.deepEqual(layoutTabs(["[大厅]"], 100, measure), [[0]]);
+});
+
+test("seatNow follows every takeover, whenever it happened", () => {
+	const Y = v7(T0 + 60_000, "f");
+	const Z = v7(T0 + 120_000, "1f");
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, Z] }), [peer(Y, { predecessor: { id: X, rev: 1 } }), peer(Z, { predecessor: { id: Y, rev: 2 } })]));
+	assert.equal(seatNow(X, tt.seats()), Z);
+	assert.equal(seatNow(A, tt.seats()), A);
 });

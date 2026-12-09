@@ -92,6 +92,11 @@ function seatAt(id: string, atMs: number, takeovers: Seats["takeovers"]): string
 	return current;
 }
 
+/** The session in `id`'s seat now: every takeover is followed, however recent. */
+export function seatNow(id: string, seats: Seats): string {
+	return seatAt(id, Number.NEGATIVE_INFINITY, seats.takeovers);
+}
+
 /** The tab an entry is on; undefined for a post of a group the roster no longer has. */
 export function tabOf(entry: Entry, seats: Seats): TabKey | undefined {
 	const src = entry.source;
@@ -116,7 +121,7 @@ const NO_SEATS: Seats = { groups: [], groupOf: new Map(), takeovers: new Map() }
  */
 export class TabbedTimeline {
 	private readonly max: number;
-	private seats: Seats = NO_SEATS;
+	private seats_: Seats = NO_SEATS;
 	private seatsSig = seatsKey(NO_SEATS);
 	private readonly lines = new Map<TabKey, Timeline>();
 	private readonly unreadCounts = new Map<TabKey, number>();
@@ -135,7 +140,7 @@ export class TabbedTimeline {
 		const sig = seatsKey(seats);
 		if (sig === this.seatsSig) return;
 		const all = [...this.lines.values()].flatMap((t) => [...t.entries()]);
-		this.seats = seats;
+		this.seats_ = seats;
 		this.seatsSig = sig;
 		const byTab = this.route(all);
 		for (const tab of [...this.lines.keys()]) {
@@ -162,13 +167,18 @@ export class TabbedTimeline {
 		return out;
 	}
 
+	/** The seats entries are routed by now. */
+	seats(): Seats {
+		return this.seats_;
+	}
+
 	/** The lobby, then the groups by name. */
 	tabs(): TabKey[] {
-		return [LOBBY, ...this.seats.groups.map(groupTab)];
+		return [LOBBY, ...this.seats_.groups.map(groupTab)];
 	}
 
 	has(tab: TabKey): boolean {
-		return tab === LOBBY || this.seats.groups.includes(tab.slice(1));
+		return tab === LOBBY || this.seats_.groups.includes(tab.slice(1));
 	}
 
 	/** The tab's timeline; an empty one, kept nowhere, for a tab that does not exist. */
@@ -198,7 +208,7 @@ export class TabbedTimeline {
 	private route(entries: Entry[]): Map<TabKey, Entry[]> {
 		const out = new Map<TabKey, Entry[]>();
 		for (const e of entries) {
-			const tab = tabOf(e, this.seats);
+			const tab = tabOf(e, this.seats_);
 			if (tab === undefined) continue;
 			const list = out.get(tab) ?? [];
 			list.push(e);

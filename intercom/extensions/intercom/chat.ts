@@ -46,7 +46,8 @@ import type { Message } from "./store.ts";
 import { completeMention, targetsFor } from "./timeline.ts";
 import type { Entry, Measure, Timeline } from "./timeline.ts";
 import { replacedBy, saveRoster } from "./roster.ts";
-import { followTakeover, outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
+import { LOBBY, layoutTabs, seatNow, tabLabel, TAB_GAP, type TabKey } from "./tabs.ts";
+import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
@@ -57,14 +58,14 @@ const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点顶栏的 [组] 管理组 · Ctrl+C 退出";
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点标签切换群聊 · 点顶栏的 [组] 管理组 · Ctrl+C 退出";
 /** The top bar's button that opens and closes the group panel, at its first columns. */
 const GROUP_BUTTON = "[组]";
 /** Panel rows are drawn this far in from the left edge. */
 const PANEL_INDENT = 2;
 
 /** What a click on the window can be for. */
-type WindowClick = { kind: "panel-toggle" } | { kind: "panel"; click: PanelClick };
+type WindowClick = { kind: "panel-toggle" } | { kind: "panel"; click: PanelClick } | { kind: "tab"; tab: TabKey };
 /** What a session advertises when it understands a group leader's control messages. */
 const LEADER_CAP = "leader-ctl";
 /**
@@ -173,6 +174,8 @@ interface Note {
 	/** The sent message's `sentAt`: the note sits under it once it is on the timeline. */
 	sentAt: string;
 	text: string;
+	/** The tab it was sent from: its delivery line shows there only. */
+	tab: TabKey;
 }
 
 interface ViewDeps {
@@ -196,14 +199,16 @@ class ChatView implements Component, Focusable {
 	private readonly deps: ViewDeps;
 	private readonly editor: Editor;
 	private isFocused = false;
-	private selected: { label: string; target: Target } = { label: "全体", target: { kind: "all" } };
+	/** Each tab's chosen send target; a tab not in here uses its first target. */
+	private readonly selections = new Map<TabKey, { label: string; target: Target }>();
+	/** The tab drawn last: when the feed moves off it because its group went, the window says so. */
+	private shownTab: TabKey = LOBBY;
 	/** One line above the input: why a send did not go, or what paging did. */
 	private notice: string | undefined;
 	private readonly notes: Note[] = [];
 	private loadingOlder = false;
-	/** Until then, running into the top reads nothing and shows `olderNotice` again. */
-	private olderQuietUntil = 0;
-	private olderNotice = "";
+	/** Per tab: until `until`, running into the top reads nothing and shows `notice` again. */
+	private readonly olderQuiet = new Map<TabKey, { until: number; notice: string }>();
 	/** From the last render: rows the timeline had for entries (the "↓" row not counted). */
 	private bodyRows = 1;
 	private readonly lineCache = new Map<string, string[]>();
@@ -275,7 +280,7 @@ class ChatView implements Component, Focusable {
 	}
 
 	/**
-	 * Clicks on the [组] button and on the group panel's buttons and rows are this window's; the
+	 * Clicks on the [组] button, the tabs, and the group panel's buttons and rows are this window's; the
 	 * wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. Every
 	 * other mouse event still goes to pi, so text selection keeps working.
 	 */
@@ -293,6 +298,11 @@ class ChatView implements Component, Focusable {
 			if (hit.kind === "panel-toggle") {
 				if (this.panel) this.closePanel();
 				else this.openPanel();
+			} else if (hit.kind === "tab") {
+				// A tab shows that group's chat: the panel, which sits in the chat's place, closes.
+				if (this.panel) this.closePanel();
+				this.deps.feed.tabs.show(hit.tab);
+				this.shownTab = this.deps.feed.tabs.current();
 			} else if (this.panel) {
 				this.onPanel(this.panel.click(hit.click));
 			}
@@ -314,26 +324,68 @@ class ChatView implements Component, Focusable {
 		const terminalRows = tui.terminal.rows > 0 ? tui.terminal.rows : 24;
 		const rows = terminalRows;
 
-		// The top bar is the folder's roster, not the send targets: a session that exited is still
-		// listed (as ○), even though a 全体 or group send leaves it out.
+		// The tab on screen went away (its group was dissolved here or in another window): the
+		// feed is on the lobby now; say why.
+		const tab = feed.tabs.current();
+		if (tab !== this.shownTab) {
+			if (!feed.tabs.has(this.shownTab)) this.notice = `${this.shownTab} 已解散，回到大厅`;
+			this.shownTab = tab;
+		}
+
+		// The top bar lists the sessions running now: in a group's tab, that group's members
+		// (its leader starred); in the lobby, the whole folder.
+		const group = tab === LOBBY ? undefined : feed.resolved().groups.find((g) => `#${g.name}` === tab);
 		const sessions = roster(feed.tracker.peers())
+			.filter((r) => group === undefined || group.members.includes(r.id))
 			.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
 			.map((r) => {
 				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");
-				return `${cleanLabel(r.label)} ${mark}`;
+				return `${group?.leader === r.id ? "★ " : ""}${cleanLabel(r.label)} ${mark}`;
 			});
 		const button = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
 		const header = headerLine(`${button}  ${theme.bold(`intercom · ${this.deps.folder}`)}`, sessions, width);
 		this.hits = [{ row: 0, start: 0, end: Math.min(visibleWidth(GROUP_BUTTON), width), action: { kind: "panel-toggle" } }];
+		const tabs = this.tabLines(width);
 		const said = this.notice ?? this.panel?.notice();
 		const notice = said ? [truncateToWidth(theme.fg("warning", said), width, "…")] : [];
 		const picker = this.pickerLine(width);
 		const editor = this.editor.render(width);
 		const help = truncateToWidth(theme.fg("dim", this.panel ? this.panel.hint() : HELP), width, "…");
-		const fixed = 1 + notice.length + 1 + editor.length + 1;
+		const fixed = 1 + tabs.length + notice.length + 1 + editor.length + 1;
 		const height = Math.max(1, rows - fixed);
-		const body = this.panel ? this.panelBody(this.panel, width, height) : this.body(width, height);
-		return [header, ...body, ...notice, picker, ...editor, help];
+		const body = this.panel ? this.panelBody(this.panel, width, height, 1 + tabs.length) : this.body(width, height);
+		return [header, ...tabs, ...body, ...notice, picker, ...editor, help];
+	}
+
+	/**
+	 * The tab row under the top bar, wrapped onto more rows when the tabs do not fit (none is cut,
+	 * so every one can be clicked): the tab on screen stands out, a tab with unread news is coloured.
+	 */
+	private tabLines(width: number): string[] {
+		const { theme, feed } = this.deps;
+		const keys = feed.tabs.tabs();
+		const current = feed.tabs.current();
+		const labels = keys.map((k) => cleanLabel(tabLabel(k, feed.tabs.unread(k))));
+		return layoutTabs(labels, width, visibleWidth).map((row, r) => {
+			const segments: { text: string; click?: WindowClick }[] = [];
+			const drawn: string[] = [];
+			for (const [n, i] of row.entries()) {
+				if (n > 0) {
+					segments.push({ text: " ".repeat(TAB_GAP) });
+					drawn.push(" ".repeat(TAB_GAP));
+				}
+				segments.push({ text: labels[i], click: { kind: "tab", tab: keys[i] } });
+				const style =
+					keys[i] === current
+						? theme.bold(theme.fg("accent", labels[i]))
+						: feed.tabs.unread(keys[i]) > 0
+							? theme.bold(theme.fg("warning", labels[i]))
+							: theme.fg("muted", labels[i]);
+				drawn.push(style);
+			}
+			this.hits.push(...lineHits(1 + r, 0, segments, width, visibleWidth));
+			return truncateToWidth(drawn.join(""), width, "…");
+		});
 	}
 
 	// -------------------------------------------------------------- timeline area
@@ -353,7 +405,8 @@ class ChatView implements Component, Focusable {
 	private blockOf(entries: readonly Entry[], i: number, width: number): string[] {
 		const e = entries[i];
 		const next = entries[i + 1];
-		const notes = this.notes.filter((n) => n.sentAt >= e.sentAt && (!next || n.sentAt < next.sentAt));
+		const tab = this.deps.feed.tabs.current();
+		const notes = this.notes.filter((n) => n.tab === tab && n.sentAt >= e.sentAt && (!next || n.sentAt < next.sentAt));
 		const lines = this.linesOf(e, width);
 		if (notes.length === 0) return lines;
 		return [...lines, ...notes.flatMap((n) => noteLines(n.text, width, this.deps.theme))];
@@ -361,9 +414,9 @@ class ChatView implements Component, Focusable {
 
 	/**
 	 * The panel's lines in the timeline's place, from `panelScroll` on (kept in range here), with a
-	 * click region for every button and row drawn. Body rows start at screen row 1, under the top bar.
+	 * click region for every button and row drawn. Body rows start at screen row `top`, under the top bar and the tab row.
 	 */
-	private panelBody(panel: GroupPanel, width: number, height: number): string[] {
+	private panelBody(panel: GroupPanel, width: number, height: number, top: number): string[] {
 		const lines = panel.lines();
 		this.panelScroll = Math.min(this.panelScroll, Math.max(0, lines.length - height));
 		const shown = lines.slice(this.panelScroll, this.panelScroll + height);
@@ -371,7 +424,7 @@ class ChatView implements Component, Focusable {
 			const segments = line.segments.map((seg) => ({ ...seg, text: cleanLabel(seg.text) }));
 			const toWindow = (seg: PanelSegment & { text: string }) =>
 				seg.click ? { text: seg.text, click: { kind: "panel", click: seg.click } as WindowClick } : { text: seg.text };
-			this.hits.push(...lineHits(1 + i, PANEL_INDENT, segments.map(toWindow), width, visibleWidth));
+			this.hits.push(...lineHits(top + i, PANEL_INDENT, segments.map(toWindow), width, visibleWidth));
 			return truncateToWidth(`${" ".repeat(PANEL_INDENT)}${this.drawSegments(segments)}`, width, "…");
 		});
 		return [...out, ...Array<string>(Math.max(0, height - out.length)).fill("")];
@@ -396,7 +449,9 @@ class ChatView implements Component, Focusable {
 		if (entries.length === 0) {
 			this.bodyRows = height;
 			const empty = feed.loaded ? "还没有消息。" : "加载中…";
-			const lines = [theme.fg("dim", empty), ...this.notes.flatMap((n) => noteLines(n.text, width, theme))];
+			const tab = feed.tabs.current();
+			const notes = this.notes.filter((n) => n.tab === tab);
+			const lines = [theme.fg("dim", empty), ...notes.flatMap((n) => noteLines(n.text, width, theme))];
 			return [...Array<string>(Math.max(0, height - lines.length)).fill(""), ...lines].slice(-height);
 		}
 
@@ -444,8 +499,9 @@ class ChatView implements Component, Focusable {
 		if (!hitTop) return;
 		// A wheel flick is a dozen events: one load at a time, and none for a while after the
 		// disk had nothing older, so the top of a long history does not list log/ over and over.
+		const quiet = this.olderQuiet.get(this.deps.feed.tabs.current());
 		if (this.loadingOlder) this.notice = LOADING_OLDER;
-		else if (Date.now() < this.olderQuietUntil) this.notice = this.olderNotice;
+		else if (quiet && Date.now() < quiet.until) this.notice = quiet.notice;
 		else void this.older();
 	}
 
@@ -462,10 +518,7 @@ class ChatView implements Component, Focusable {
 			else if (added.read === 0) this.notice = "没有更早的消息了";
 			else if (added.here === 0) this.notice = "这一批里没有这一页的更早消息，继续往上翻再找";
 			else this.notice = `已加载更早的 ${added.here} 条，继续往上翻可以看到`;
-			if (added === "full" || added.read === 0) {
-				this.olderQuietUntil = Date.now() + OLDER_QUIET_MS;
-				this.olderNotice = this.notice;
-			}
+			if (added === "full" || added.read === 0) this.olderQuiet.set(tab, { until: Date.now() + OLDER_QUIET_MS, notice: this.notice });
 		} catch (error) {
 			this.notice = `加载更早的消息失败：${errorText(error)}`;
 		} finally {
@@ -555,18 +608,38 @@ class ChatView implements Component, Focusable {
 		return targetsFor(feed.tabs.current(), feed.members(), feed.tracker.peers(), new Set(feed.resolved().redirects.keys()));
 	}
 
+	/**
+	 * The tab's send target: the one chosen on this tab while it is still offered; a member that
+	 * started over is followed to the session in its seat; otherwise the tab's first target (全体,
+	 * or the group).
+	 */
+	private selection(): { label: string; target: Target } {
+		const list = this.targets();
+		const kept = this.selections.get(this.deps.feed.tabs.current());
+		if (kept) {
+			const same = list.find((t) => sameTarget(t.target, kept.target));
+			if (same) return same;
+			if (kept.target.kind === "direct") {
+				const id = seatNow(kept.target.id, this.deps.feed.tabs.seats());
+				const moved = list.find((t) => sameTarget(t.target, { kind: "direct", id }));
+				if (moved) return moved;
+			}
+		}
+		return list[0];
+	}
+
 	private pickerLine(width: number): string {
 		const { theme } = this.deps;
 		const list = this.targets();
-		const current = list.find((t) => sameTarget(t.target, this.selected.target)) ?? this.selected;
+		const current = this.selection();
 		const choices = list.map((t) => cleanLabel(t.label)).join(" / ");
 		return truncateToWidth(`发给: ${theme.bold(theme.fg("accent", `[${cleanLabel(current.label)}]`))}  ${theme.fg("dim", `Tab: ${choices}`)}`, width, "…");
 	}
 
 	private cycle(step: 1 | -1): void {
 		const list = this.targets();
-		const at = list.findIndex((t) => sameTarget(t.target, this.selected.target));
-		this.selected = list[at < 0 ? 0 : (at + step + list.length) % list.length];
+		const at = list.findIndex((t) => sameTarget(t.target, this.selection().target));
+		this.selections.set(this.deps.feed.tabs.current(), list[at < 0 ? 0 : (at + step + list.length) % list.length]);
 	}
 
 	/** Completes an `@name` at the cursor; false when the cursor is not on one. */
@@ -575,7 +648,7 @@ class ChatView implements Component, Focusable {
 		const cursor = offsetOf(this.editor.getLines(), this.editor.getCursor());
 		const start = wordStart(text, cursor);
 		if (!text.slice(start, cursor).startsWith("@")) return false;
-		const names = recipientsFor(this.selected.target, this.deps.feed.tracker.peers(), this.deps.feed.members()).map((r) => r.label);
+		const names = recipientsFor(this.selection().target, this.deps.feed.tracker.peers(), this.deps.feed.members()).map((r) => r.label);
 		const done = completeMention(text, cursor, names);
 		if (!done) return true;
 		const typed = text.slice(start, cursor);
@@ -595,11 +668,8 @@ class ChatView implements Component, Focusable {
 			return;
 		}
 		if (text === "") return;
-		// A member chosen before it started over is reached in its new session.
-		const target = followTakeover(this.selected.target, this.deps.feed.resolved().redirects);
-		if (target !== this.selected.target) {
-			this.selected = this.targets().find((t) => sameTarget(t.target, target)) ?? { label: this.selected.label, target };
-		}
+		// A member chosen before it started over is reached in its new session (see selection).
+		const target = this.selection().target;
 		const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
 		const bytes = Buffer.byteLength(text, "utf8");
 		// The editor empties itself before calling here: a message that does not go is put back.
@@ -622,7 +692,7 @@ class ChatView implements Component, Focusable {
 		}
 		this.editor.addToHistory(text);
 		const sentAt = new Date();
-		const note: Note = { sentAt: sentAt.toISOString(), text: "发送中…" };
+		const note: Note = { sentAt: sentAt.toISOString(), text: "发送中…", tab: this.deps.feed.tabs.current() };
 		this.notes.push(note);
 		if (this.notes.length > NOTE_MAX) this.notes.shift();
 		this.timeline().toBottom();

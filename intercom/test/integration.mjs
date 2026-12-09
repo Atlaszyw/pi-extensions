@@ -1964,6 +1964,11 @@ async function openOnLongPost() {
 	const cwd = workdir();
 	await seedLongPost(cwd);
 	const chat = chatInTerminal(cwd);
+	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[大厅]  ").
+	await eventually(() => chat.screen().includes("[#design]"), 20000, "the tab row");
+	chat.write("\x1b[<0;10;2M");
+	await sleep(30);
+	chat.write("\x1b[<0;10;2m");
 	await eventually(() => chat.screen().includes("END-OF-LONG"), 20000, "the window to show the end of the long post");
 	assert.ok(!chat.screen().includes("TOP-OF-LONG"), "the start of the long post is above the window at first");
 	return chat;
@@ -2398,17 +2403,17 @@ test("chat: clicking [组] creates a group and writes the roster", async () => {
 		};
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
-		// No group yet: [+ 新建组] is the row under [关闭].
-		await click(4, 3);
+		// No group yet: [+ 新建组] is the row under [关闭] (the tab row is row 2).
+		await click(4, 4);
 		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
 		chat.write("alpha");
 		await sleep(150);
 		chat.write("\r");
 		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
-		// Sessions are listed by name: a on row 3, b on row 4. Tick a's box; make b the leader with its star.
+		// Sessions are listed by name: a on row 4, b on row 5. Tick a's box; make b the leader with its star.
+		await click(4, 4);
+		await click(7, 5);
 		await click(4, 3);
-		await click(7, 4);
-		await click(4, 2);
 		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
 		await eventually(() => existsSync(rosterPath), 5000, "roster.json");
 		const roster = JSON.parse(readFileSync(rosterPath, "utf8"));
@@ -2686,10 +2691,10 @@ test("chat: [下一步] leaves a pasted draft in the input box intact", async ()
 		await sleep(300);
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
-		await click(4, 3);
+		await click(4, 4);
 		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
 		// Not a group name: refused, and the draft must stay as it was.
-		await click(4, 2);
+		await click(4, 3);
 		await click(2, 1);
 		chat.write("\r");
 		await eventually(() => userMessageWith(a, "PASTE-LINE-1"), 10000, "the draft to reach a");
@@ -2721,16 +2726,16 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 		};
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
-		await click(4, 3);
+		await click(4, 4);
 		chat.write("alpha\r");
 		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
 		// a's box twice in quick succession (well inside a double-click's time): on, then off again.
-		await click(4, 3, 60);
-		await click(4, 3);
-		// b ticked, c the leader, then save.
+		await click(4, 4, 60);
 		await click(4, 4);
-		await click(7, 5);
-		await click(4, 2);
+		// b ticked, c the leader, then save.
+		await click(4, 5);
+		await click(7, 6);
+		await click(4, 3);
 		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
 		await eventually(() => existsSync(rosterPath), 5000, "roster.json");
 		const ids = JSON.parse(readFileSync(rosterPath, "utf8")).groups.alpha.members.map((m) => m.id).sort();
@@ -2740,6 +2745,36 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 		await a.stop();
 		await b.stop();
 		await c.stop();
+	}
+});
+
+test("chat: each group is its own tab", async () => {
+	const cwd = workdir();
+	const root = intercomRoot(cwd);
+	const id = (n) => `0193aaaa-bbbb-7ccc-8ddd-eeeeffff000${n}`;
+	writeRosterFor(cwd, { alpha: { leader: id(1), members: [id(1), id(2)] }, beta: { leader: id(3), members: [id(3), id(4)] } });
+	const post = (group, from, text, ago) =>
+		writeGroupMessage(root, { v: 1, id: randomUUID(), kind: "group", group, from: { id: from, name: "x", host: "h" }, text, sentAt: new Date(Date.now() - ago).toISOString() });
+	await post("alpha", id(1), "ALPHA-POST", 60_000);
+	await post("beta", id(3), "BETA-POST", 50_000);
+	const chat = chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("[#beta]"), 20000, "the tab row");
+		// Give the first load time to draw: the lobby shows neither group's post.
+		await sleep(1500);
+		assert.ok(!chat.screen().includes("ALPHA-POST"), "the lobby does not show #alpha's post");
+		// "[大厅]" is 6 columns, then two spaces: [#alpha] starts at column 9.
+		chat.write("\x1b[<0;10;2M");
+		await sleep(30);
+		chat.write("\x1b[<0;10;2m");
+		await eventually(() => chat.screen().includes("ALPHA-POST"), 5000, "#alpha's post on its tab");
+		await eventually(() => chat.screen().includes("Tab: #alpha"), 5000, "#alpha as the tab's send target");
+		await post("beta", id(3), "BETA-NEW", 0);
+		await eventually(() => chat.screen().includes("[#beta 1]"), 10000, "an unread count on #beta");
+		assert.ok(!chat.screen().includes("BETA-POST"), "#beta's posts never showed");
+		assert.ok(!chat.screen().includes("BETA-NEW"), "#beta's posts never showed");
+	} finally {
+		await chat.quit();
 	}
 });
 
