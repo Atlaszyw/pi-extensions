@@ -142,6 +142,8 @@ interface State {
 	roster: RosterCache;
 	/** The group leader asked this session to start over; done when it is idle. */
 	pendingReset?: { id: string; from: Message["from"]; text: string };
+	/** The start-over is running: from the command until pi shuts this session down. */
+	switching: boolean;
 	/**
 	 * When this session last asked pi for a turn (a point-to-point wake, a catch-up, a group
 	 * digest); cleared by agent_start. pi can still report idle between the request and the
@@ -408,7 +410,7 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 	}
 	// About to start over: anything else is for the new session, which takes over this inbox.
 	// Throwing puts the file back; only the reply this turn is blocked on still gets through.
-	if (s.pendingReset) throw new Error("this session is about to start over; the message waits for the new session");
+	if (s.pendingReset || s.switching) throw new Error("this session is about to start over; the message waits for the new session");
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
@@ -932,6 +934,7 @@ function groupHost(s: State): GroupHost {
 		idle: () =>
 			!s.stopped &&
 			!s.pendingReset &&
+			!s.switching &&
 			!s.running &&
 			s.ctx.isIdle() &&
 			!(s.wakeAt !== undefined && Date.now() - s.wakeAt < WAKE_IN_FLIGHT_MS),
@@ -1049,6 +1052,7 @@ async function startRuntime(
 		continuedFor: new Set(),
 		quiet: new Set(),
 		roster: new RosterCache(rootResult.root),
+		switching: false,
 		lastErrorAt: 0,
 	};
 
@@ -1584,6 +1588,9 @@ function install(pi: ExtensionAPI, session: Session): void {
 			}
 			const pending = s.pendingReset;
 			s.pendingReset = undefined;
+			// Mail keeps waiting for the new session through the whole switch: other extensions'
+			// session_before_switch handlers run before this session is shut down.
+			s.switching = true;
 			const root = s.root;
 			await ctx.waitForIdle();
 			// The request may have waited a whole turn: the user may have changed the leader or
@@ -1593,9 +1600,10 @@ function install(pi: ExtensionAPI, session: Session): void {
 			if (senderRole(s, pending.from.id)?.kind !== "leader") {
 				const who = pending.from.name ?? shortId(pending.from.id);
 				notify(ctx, `intercom dropped the start-over ${who} asked for: it is no longer the leader of this session's group`, "warning");
+				s.switching = false;
 				return;
 			}
-			await ctx.newSession({
+			const switched = await ctx.newSession({
 				parentSession: ctx.sessionManager.getSessionFile(),
 				withSession: async (next) => {
 					if (!pending.text.trim()) return;
@@ -1612,6 +1620,12 @@ function install(pi: ExtensionAPI, session: Session): void {
 					});
 				},
 			});
+			if (switched.cancelled) {
+				// Another extension refused the switch: this session stays, and takes mail again.
+				s.switching = false;
+				const who = pending.from.name ?? shortId(pending.from.id);
+				notify(ctx, `intercom could not start this session over as ${who} asked: the switch was cancelled`, "warning");
+			}
 		},
 	});
 

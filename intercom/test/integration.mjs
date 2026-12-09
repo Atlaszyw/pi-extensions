@@ -2499,3 +2499,50 @@ test("leader: Esc on a busy member cancels the start-over its leader asked for",
 		await b.stop();
 	}
 });
+
+test("leader: mail that arrives while a member is switching to its new session waits for it", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	// b runs another extension that holds the switch for 2 s before pi replaces the session.
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env, extraArgs: ["-e", join(ROOT, "test", "fixtures", "slow-switch.ts")] });
+	try {
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid), 15000, "b's registration");
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_BARE now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		// b is idle: its start-over has begun and is held in the other extension's handler.
+		await sleep(700);
+		await a.prompt("SEND_TO b now");
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "hello-b").length > 0, 15000, "hello-b in the new session's record");
+		assert.equal(recordedIn(join(cwd, ".sessions-b"), oldId, "hello-b").length, 0, "hello-b never went into the old session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: a start-over another extension refuses leaves the member working and taking mail", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env, extraArgs: ["-e", join(ROOT, "test", "fixtures", "cancel-switch.ts")] });
+	try {
+		await b.prompt("/intercom name b");
+		await eventually(() => registrationOf(cwd, b.pid), 15000, "b's registration");
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_BARE now");
+		await eventually(() => notices(b).some((t) => /could not start this session over as a asked: the switch was cancelled/.test(t)), 10000, "b to say the switch was refused");
+		assert.equal(successorOf(cwd, b.pid, oldId), undefined);
+		await a.prompt("SEND_TO b now");
+		await eventually(() => sentToB(b), 8000, "hello-b in the session that stayed");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
