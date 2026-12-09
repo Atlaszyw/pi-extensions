@@ -369,3 +369,24 @@ test("validateRegistration keeps a string-array caps field and drops a malformed
 	assert.deepEqual(validateRegistration({ ...reg, caps: ["a", 1] }), reg);
 	assert.deepEqual(validateRegistration({ ...reg, caps: "a", groups: [1] }), reg);
 });
+
+test("validateRegistration keeps a well-formed predecessor and successor", () => {
+	const r = reg("a", { predecessor: { id: "old", rev: 3 }, successor: { id: "new", rev: 0 } });
+	const out = validateRegistration(r);
+	assert.deepEqual(out?.predecessor, { id: "old", rev: 3 });
+	assert.deepEqual(out?.successor, { id: "new", rev: 0 });
+});
+
+test("validateRegistration drops a malformed link but keeps the registration", () => {
+	for (const bad of [
+		{ successor: { id: "", rev: 1 } },
+		{ predecessor: { id: "x", rev: -1 } },
+		{ successor: "x" },
+		{ predecessor: { id: "x", rev: 1.5 } },
+	]) {
+		const out = validateRegistration({ ...reg("a"), ...bad });
+		assert.ok(out, `still a registration with ${JSON.stringify(bad)}`);
+		assert.equal(out.successor, undefined);
+		assert.equal(out.predecessor, undefined);
+	}
+});

@@ -47,7 +47,17 @@ export interface Registration {
 	groups?: string[];
 	/** Capabilities this session advertises (for example that it answers the user chat window). */
 	caps?: string[];
+	/** This session took over that one after a /new (written by this session). */
+	predecessor?: Link;
+	/** That session took this one over after a /new (written by the same pi process). */
+	successor?: Link;
 	tcp: { port: number; addrs: string[] } | null;
+}
+
+/** A takeover: the other session's id and the roster rev seen when it happened. */
+export interface Link {
+	id: string;
+	rev: number;
 }
 
 export interface Message {
@@ -290,6 +300,17 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
 
+export function isLink(value: unknown): value is Link {
+	return (
+		isRecord(value) &&
+		typeof value.id === "string" &&
+		value.id.length > 0 &&
+		typeof value.rev === "number" &&
+		Number.isSafeInteger(value.rev) &&
+		value.rev >= 0
+	);
+}
+
 export function validateRegistration(x: unknown): Registration | undefined {
 	if (!isRecord(x)) return undefined;
 	if (x.v !== 1) return undefined;
@@ -308,6 +329,8 @@ export function validateRegistration(x: unknown): Registration | undefined {
 	const out: Record<string, unknown> = { ...x };
 	if (x.groups !== undefined && !isStringArray(x.groups)) delete out.groups;
 	if (x.caps !== undefined && !isStringArray(x.caps)) delete out.caps;
+	if (x.predecessor !== undefined && !isLink(x.predecessor)) delete out.predecessor;
+	if (x.successor !== undefined && !isLink(x.successor)) delete out.successor;
 	return out as unknown as Registration;
 }
 

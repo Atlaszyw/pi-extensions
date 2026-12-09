@@ -134,7 +134,33 @@ export async function scanPeers(
 ): Promise<void> {
 	const listed = await listRegistrationIds(root);
 	const known = tracker.ids();
-	const all = [...new Set([...listed, ...known])];
+	let round = [...new Set([...listed, ...known])];
+	const read = new Set<string>();
+	// A session that took another over after a /new is named in the old registration, which
+	// is read by name; its own file may not be listed yet on NFS, but it opens by name.
+	for (let hop = 0; hop < SUCCESSOR_HOPS && round.length > 0; hop++) {
+		for (const id of round) read.add(id);
+		await readRound(root, tracker, reader, round);
+		round = [
+			...new Set(
+				round.flatMap((id) => {
+					const next = tracker.get(id)?.reg.successor?.id;
+					return next !== undefined && !read.has(next) ? [next] : [];
+				}),
+			),
+		];
+	}
+}
+
+/** How many successor hops one scan follows past the listing; a loop stops here. */
+const SUCCESSOR_HOPS = 8;
+
+async function readRound(
+	root: string,
+	tracker: PeerTracker,
+	reader: (root: string, id: string) => Promise<{ reg: Registration; mtimeMs: number } | "missing" | "invalid">,
+	all: string[],
+): Promise<void> {
 	await Promise.all(
 		all.map(async (id) => {
 			let read: Awaited<ReturnType<typeof reader>>;

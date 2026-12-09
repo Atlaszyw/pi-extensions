@@ -392,3 +392,25 @@ test("checkName refuses a name that addresses another session by id", () => {
 	}
 	assert.deepEqual(checkName("abc", [other], "me"), { ok: true, name: "abc" });
 });
+
+test("scanPeers reads a successor that the listing does not show yet", async () => {
+	const root = tmp();
+	const tracker = new PeerTracker(timing({}), () => 0);
+	await writeRegistration(root, reg("old", { status: "exited", successor: { id: "new", rev: 3 } }));
+	// "new" is not in the sessions directory: only the reader knows it, as when NFS has not
+	// listed the file yet but opening it by name works.
+	const reader = async (r: string, id: string) => (id === "new" ? { reg: reg("new"), mtimeMs: 0 } : readRegistration(r, id));
+	await scanPeers(root, tracker, reader);
+	assert.ok(tracker.get("new"), "the successor was read by name");
+	assert.ok(tracker.get("old"));
+});
+
+test("scanPeers stops following a successor loop", async () => {
+	const root = tmp();
+	const tracker = new PeerTracker(timing({}), () => 0);
+	await writeRegistration(root, reg("a", { successor: { id: "b", rev: 1 } }));
+	const reader = async (r: string, id: string) =>
+		id === "b" ? { reg: reg("b", { successor: { id: "a", rev: 1 } }), mtimeMs: 0 } : readRegistration(r, id);
+	await scanPeers(root, tracker, reader);
+	assert.deepEqual(tracker.ids(), ["a", "b"]);
+});
