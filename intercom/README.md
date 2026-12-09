@@ -145,6 +145,7 @@ leader 用 `intercom_group({ action: "rename_member", member: "b", name: "tester
 leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读 docs/plan.md，然后……" })` 让组员清空上下文、开一个新会话（相当于在它的窗格里打 `/new`），`message` 是新会话的第一条指令，可以不带。检查和 `rename_member` 一样；组员核对通过后：
 
 - **空闲就马上重开，在忙就等这一轮结束**，不打断。leader 的工具结果会说是哪种（`it starts over now`、`it is busy, so it starts over when its current turn ends`、不在线时 `it starts over when it resumes (within 1 hour)`）。批处理的 `pi -p` 不重开；发出超过 1 小时的请求不执行。
+- **执行前再核对一次。** 等这一轮结束的这段时间里，你换了 leader、把它移出组，重开就不执行（窗格提示 `intercom dropped the start-over a asked for: it is no longer the leader of this session's group`）。你在组员窗格里按 Esc 中止这一轮，也会取消这次重开（`the start-over a asked for was cancelled because the turn was stopped`）。
 - **决定重开之后，旧会话不再收信。** 这期间到的消息（例如 leader 紧接着发的指令）留在收件箱里，归新会话；只有旧会话这一轮正在等的 `ask` 回复照常收下。
 - **新会话接班。** 名字、组员身份都带过去，leader 按原来的名字、完整 id 或短 id 都还找得到它（没起名字的组员换了 id，原来的短 id 也照样转到新会话）；旧会话收件箱里没处理的消息也移给新会话。第一条指令按 leader 的消息送到，新会话马上开始干活。组员窗格里提示 `this session took over b in group #alpha`。
 - **你自己在组员窗格里打 `/new` 也一样接班**，留在组里；`/fork`、`/resume` 不接班。

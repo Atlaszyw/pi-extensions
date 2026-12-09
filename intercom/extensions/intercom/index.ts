@@ -1586,6 +1586,15 @@ function install(pi: ExtensionAPI, session: Session): void {
 			s.pendingReset = undefined;
 			const root = s.root;
 			await ctx.waitForIdle();
+			// The request may have waited a whole turn: the user may have changed the leader or
+			// taken this session out of the group since. Only the leader as of now is obeyed.
+			await refreshPeers(s);
+			await refreshRoster(s);
+			if (senderRole(s, pending.from.id)?.kind !== "leader") {
+				const who = pending.from.name ?? shortId(pending.from.id);
+				notify(ctx, `intercom dropped the start-over ${who} asked for: it is no longer the leader of this session's group`, "warning");
+				return;
+			}
 			await ctx.newSession({
 				parentSession: ctx.sessionManager.getSessionFile(),
 				withSession: async (next) => {
@@ -1710,7 +1719,15 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// handler has run.
 		s.groups?.settled(event.aborted === true);
 		// A leader's start-over waited for this turn; messages sent here run after the handlers.
-		if (s.pendingReset) requestReset(s);
+		// The user stopping the turn with Esc is the user stepping in: the start-over is cancelled
+		// (and mail flows again) rather than wiping the session right after.
+		if (s.pendingReset && event.aborted === true) {
+			const who = s.pendingReset.from.name ?? shortId(s.pendingReset.from.id);
+			s.pendingReset = undefined;
+			notify(s.ctx, `the start-over ${who} asked for was cancelled because the turn was stopped`, "warning");
+		} else if (s.pendingReset) {
+			requestReset(s);
+		}
 	});
 
 	// A message that only reached the record at the very end of the run was never seen by the

@@ -2441,3 +2441,61 @@ test("leader: a roster that cannot be read at /new does not lose the member's se
 		await b.stop();
 	}
 });
+
+test("leader: a start-over waiting on a busy turn is dropped when the user changes the leader", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const c = await session(cwd, "c", env);
+	try {
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b, c] } });
+		await waitForGroupLine(a, /group #alpha \(you lead it\)/);
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+		const oldId = registrationOf(cwd, b.pid).id;
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("NEW_MEMBER_BARE now");
+		assert.match(a.toolResults().at(-1).text, /it is busy/);
+		await eventually(() => notices(b).some((t) => /asked this session to start over/.test(t)), 10000, "b to take the request");
+		// While b is still busy, the user makes c the leader.
+		writeRosterFor(cwd, { alpha: { leader: c, members: [a, b, c] } }, 2);
+		await busy;
+		await eventually(() => b.settledCount() > settledBefore, 10000, "b's turn to end");
+		await eventually(() => notices(b).some((t) => /dropped the start-over a asked for: it is no longer the leader/.test(t)), 10000, "b to drop it");
+		await sleep(1500);
+		assert.equal(successorOf(cwd, b.pid, oldId), undefined, "b did not start over");
+	} finally {
+		await a.stop();
+		await b.stop();
+		await c.stop();
+	}
+});
+
+test("leader: Esc on a busy member cancels the start-over its leader asked for", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("NEW_MEMBER_BARE now");
+		await eventually(() => notices(b).some((t) => /asked this session to start over/.test(t)), 10000, "b to take the request");
+		const aborted = await b.send({ type: "abort" });
+		assert.equal(aborted.success, true, JSON.stringify(aborted));
+		await busy;
+		await eventually(() => notices(b).some((t) => /start-over a asked for was cancelled/.test(t)), 10000, "b to cancel it");
+		await sleep(1500);
+		assert.equal(successorOf(cwd, b.pid, oldId), undefined, "b did not start over");
+		// And mail flows again: a's next message reaches this session.
+		await a.prompt("SEND_TO b now");
+		await eventually(() => sentToB(b), 8000, "hello-b after the cancel");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
