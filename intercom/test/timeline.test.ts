@@ -221,3 +221,42 @@ test("targetsFor leaves out sessions that were taken over", () => {
 	const labels = targetsFor([], peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
 	assert.deepEqual(labels, ["全体", "b", "c"]);
 });
+
+/** Ten entries, two lines each, viewed 4 rows tall and stopped on line 1 of l:5. */
+function stoppedOnFive(): { t: Timeline; m: (i: number) => number } {
+	const t = new Timeline();
+	t.add(Array.from({ length: 10 }, (_, i) => entry(i + 1)));
+	const m = () => 2;
+	t.window(4, m);
+	t.scrollBy(-7, 4, m);
+	assert.deepEqual(t.window(4, m), { first: 4, skip: 1 });
+	return { t, m };
+}
+
+test("replace keeps the reader's place and counts nothing new", () => {
+	const { t, m } = stoppedOnFive();
+	t.add([entry(11)]);
+	assert.equal(t.unseenBelow(), 1);
+	t.replace([entry(0), ...t.entries(), entry(12)]);
+	assert.equal(t.entries()[5].key, "l:5");
+	assert.deepEqual(t.window(4, m), { first: 5, skip: 1 });
+	assert.equal(t.unseenBelow(), 1);
+	assert.equal(t.atBottom(), false);
+});
+
+test("replace moves a reader whose entry left to the next entry still there", () => {
+	const { t, m } = stoppedOnFive();
+	t.replace(t.entries().filter((e) => e.key !== "l:5"));
+	assert.equal(t.entries()[t.window(4, m).first].key, "l:6");
+	assert.equal(t.window(4, m).skip, 0);
+
+	const other = stoppedOnFive();
+	other.t.replace(other.t.entries().filter((e) => e.key < "l:5" && e.key !== "l:10"));
+	assert.equal(other.t.atBottom(), true);
+});
+
+test("replace keeps at most max entries, the newest", () => {
+	const t = new Timeline({ max: 3 });
+	t.replace([entry(4), entry(1), entry(3), entry(2), entry(3)]);
+	assert.deepEqual(t.entries().map((e) => e.key), ["l:2", "l:3", "l:4"]);
+});

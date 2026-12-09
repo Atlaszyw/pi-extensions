@@ -9,6 +9,7 @@
 
 import type { Peer } from "./peers.ts";
 import type { ResolvedRoster } from "./roster.ts";
+import { Timeline } from "./timeline.ts";
 import type { Entry } from "./timeline.ts";
 
 export type TabKey = "lobby" | `#${string}`;
@@ -105,4 +106,104 @@ export function tabOf(entry: Entry, seats: Seats): TabKey | undefined {
 		group = g;
 	}
 	return group !== undefined ? groupTab(group) : LOBBY;
+}
+
+const NO_SEATS: Seats = { groups: [], groupOf: new Map(), takeovers: new Map() };
+
+/**
+ * One timeline per tab, the tab on screen, and the unread count of every other tab. Until the
+ * first `setSeats` there are no groups, and everything is in the lobby.
+ */
+export class TabbedTimeline {
+	private readonly max: number;
+	private seats: Seats = NO_SEATS;
+	private seatsSig = seatsKey(NO_SEATS);
+	private readonly lines = new Map<TabKey, Timeline>();
+	private readonly unreadCounts = new Map<TabKey, number>();
+	private shown: TabKey = LOBBY;
+
+	constructor(opts: { max?: number } = {}) {
+		this.max = opts.max ?? 3000;
+	}
+
+	/**
+	 * The roster or a takeover may have changed: when the seats route anything differently, every
+	 * entry is routed again. A tab whose group left goes, with its entries (a dissolved group's
+	 * posts are deleted) and its unread count; the tab on screen going means the lobby is shown.
+	 */
+	setSeats(seats: Seats): void {
+		const sig = seatsKey(seats);
+		if (sig === this.seatsSig) return;
+		const all = [...this.lines.values()].flatMap((t) => [...t.entries()]);
+		this.seats = seats;
+		this.seatsSig = sig;
+		const byTab = this.route(all);
+		for (const tab of [...this.lines.keys()]) {
+			if (this.has(tab)) continue;
+			this.lines.delete(tab);
+			this.unreadCounts.delete(tab);
+		}
+		for (const tab of this.tabs()) this.timeline(tab).replace(byTab.get(tab) ?? []);
+		if (!this.has(this.shown)) this.shown = LOBBY;
+	}
+
+	/**
+	 * Puts new entries on their tabs; returns how many each tab took. With `unread`, what lands on
+	 * a tab other than the one on screen counts as unread there, except the user's own messages.
+	 */
+	add(entries: Entry[], opts: { unread: boolean }): Map<TabKey, number> {
+		const out = new Map<TabKey, number>();
+		for (const [tab, list] of this.route(entries)) {
+			const line = this.timeline(tab);
+			const news = opts.unread && tab !== this.shown ? list.filter((e) => !e.fromUser && !line.has(e.key)).length : 0;
+			out.set(tab, line.add(list));
+			if (news > 0) this.unreadCounts.set(tab, this.unread(tab) + news);
+		}
+		return out;
+	}
+
+	/** The lobby, then the groups by name. */
+	tabs(): TabKey[] {
+		return [LOBBY, ...this.seats.groups.map(groupTab)];
+	}
+
+	has(tab: TabKey): boolean {
+		return tab === LOBBY || this.seats.groups.includes(tab.slice(1));
+	}
+
+	/** The tab's timeline; an empty one, kept nowhere, for a tab that does not exist. */
+	timeline(tab: TabKey): Timeline {
+		let line = this.lines.get(tab);
+		if (!line) {
+			line = new Timeline({ max: this.max });
+			if (this.has(tab)) this.lines.set(tab, line);
+		}
+		return line;
+	}
+
+	unread(tab: TabKey): number {
+		return this.unreadCounts.get(tab) ?? 0;
+	}
+
+	current(): TabKey {
+		return this.shown;
+	}
+
+	show(tab: TabKey): void {
+		if (!this.has(tab)) return;
+		this.shown = tab;
+		this.unreadCounts.delete(tab);
+	}
+
+	private route(entries: Entry[]): Map<TabKey, Entry[]> {
+		const out = new Map<TabKey, Entry[]>();
+		for (const e of entries) {
+			const tab = tabOf(e, this.seats);
+			if (tab === undefined) continue;
+			const list = out.get(tab) ?? [];
+			list.push(e);
+			out.set(tab, list);
+		}
+		return out;
+	}
 }

@@ -6,7 +6,7 @@ import type { GroupMessage } from "../extensions/intercom/groups.ts";
 import type { Peer, PeerState } from "../extensions/intercom/peers.ts";
 import type { ResolvedRoster } from "../extensions/intercom/roster.ts";
 import type { Message, Registration } from "../extensions/intercom/store.ts";
-import { LOBBY, groupTab, seatsFrom, seatsKey, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
+import { LOBBY, TabbedTimeline, groupTab, seatsFrom, seatsKey, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
 import { entryFromLog, entryFromPost } from "../extensions/intercom/timeline.ts";
 
 /** A UUIDv7-shaped id created at `ms`. */
@@ -40,9 +40,9 @@ function copy(from: string, to: string, sentAtMs: number = T0 + 1000, over: Part
 	return entryFromLog(`k-${from}-${to}-${sentAtMs}`, msg, names);
 }
 
-function post(group: string) {
-	const msg: GroupMessage = { v: 1, id: "p", kind: "group", group, from: { id: A, host: "h" }, text: "hi", sentAt: new Date(T0).toISOString() };
-	return entryFromPost(group, "k1", msg, names);
+function post(group: string, key = "k1", ms = T0) {
+	const msg: GroupMessage = { v: 1, id: "p", kind: "group", group, from: { id: A, host: "h" }, text: "hi", sentAt: new Date(ms).toISOString() };
+	return entryFromPost(group, key, msg, names);
 }
 
 test("uuidV7Ms reads the time of a v7 id and nothing else", () => {
@@ -129,4 +129,84 @@ test("seatsKey changes exactly when routing could change", () => {
 	assert.notEqual(seatsKey(seatsFrom(resolved({ alpha: [A, B] }), [])), base);
 	assert.notEqual(seatsKey(seatsFrom(resolved({ alpha: [A, B], beta: [C, D] }), [peer(Y, { predecessor: { id: X, rev: 1 } })])), base);
 	assert.notEqual(seatsKey(seatsFrom(resolved({ alpha: [A, B], gamma: [] }), [])), seatsKey(seatsFrom(resolved({ alpha: [A, B] }), [])));
+});
+
+// ------------------------------------------------------------------ TabbedTimeline
+
+const keys = (tt: TabbedTimeline, tab: Parameters<TabbedTimeline["timeline"]>[0]) => tt.timeline(tab).entries().map((e) => e.key);
+
+test("entries land on their tabs and only news on other tabs counts as unread", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B], beta: [C, D] }), []));
+	assert.deepEqual(tt.tabs(), [LOBBY, "#alpha", "#beta"]);
+	assert.equal(tt.current(), LOBBY);
+	const first = tt.add([post("alpha"), copy("user", "*"), copy(A, B)], { unread: false });
+	assert.equal(first.get("#alpha"), 2);
+	assert.equal(first.get(LOBBY), 1);
+	assert.equal(tt.unread("#alpha"), 0);
+
+	tt.add([copy(A, B, T0 + 5000), copy("user", A, T0 + 6000), copy(X, "*", T0 + 7000), post("beta", "k2", T0 + 8000)], { unread: true });
+	// The user's own message is not news; the lobby is on screen.
+	assert.equal(tt.unread("#alpha"), 1);
+	assert.equal(tt.unread(LOBBY), 0);
+	assert.equal(tt.unread("#beta"), 1);
+	assert.equal(keys(tt, "#alpha").length, 4);
+	// A post of a group the roster does not have is nowhere.
+	tt.add([post("gamma", "k3")], { unread: true });
+	assert.equal(tt.has("#gamma"), false);
+	assert.deepEqual(keys(tt, "#gamma"), []);
+});
+
+test("show switches the tab and clears its unread", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	tt.add([copy(A, B)], { unread: true });
+	assert.equal(tt.unread("#alpha"), 1);
+	tt.show("#alpha");
+	assert.equal(tt.current(), "#alpha");
+	assert.equal(tt.unread("#alpha"), 0);
+	tt.add([copy(A, B, T0 + 5000), copy(X, "*", T0 + 6000)], { unread: true });
+	assert.equal(tt.unread("#alpha"), 0);
+	assert.equal(tt.unread(LOBBY), 1);
+});
+
+test("new seats move entries between tabs without unread", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({}), []));
+	tt.add([copy(A, B)], { unread: false });
+	assert.equal(keys(tt, LOBBY).length, 1);
+
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	assert.deepEqual(keys(tt, LOBBY), []);
+	assert.equal(keys(tt, "#alpha").length, 1);
+	assert.equal(tt.unread("#alpha"), 0);
+	tt.add([post("alpha", "k9", T0 + 9000)], { unread: true });
+	assert.equal(tt.unread("#alpha"), 1);
+
+	// Dissolved: the copy is back in the lobby, the post is gone, and so is the tab's unread.
+	tt.setSeats(seatsFrom(resolved({}), []));
+	assert.equal(keys(tt, LOBBY).length, 1);
+	assert.equal(tt.unread("#alpha"), 0);
+	assert.deepEqual(tt.tabs(), [LOBBY]);
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	assert.equal(keys(tt, "#alpha").length, 1, "the post is not back: only the copy");
+});
+
+test("the tab on screen closing falls back to the lobby", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	tt.show("#alpha");
+	tt.setSeats(seatsFrom(resolved({}), []));
+	assert.equal(tt.current(), LOBBY);
+	assert.equal(tt.has("#alpha"), false);
+});
+
+test("each tab keeps at most max entries", () => {
+	const tt = new TabbedTimeline({ max: 2 });
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	tt.add([copy(X, "*", T0 + 1), copy(X, "*", T0 + 2), copy(X, "*", T0 + 3), copy(A, B, T0 + 4)], { unread: false });
+	assert.equal(keys(tt, LOBBY).length, 2);
+	assert.equal(keys(tt, "#alpha").length, 1);
+	tt.setSeats(seatsFrom(resolved({}), []));
+	assert.equal(keys(tt, LOBBY).length, 2);
 });

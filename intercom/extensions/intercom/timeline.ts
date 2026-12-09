@@ -117,8 +117,32 @@ export class Timeline {
 		return added;
 	}
 
+	/**
+	 * Swaps in a new set of entries (the tab's share after the roster changed) without moving the
+	 * reader: a stopped view stays on its entry and line, or, when that entry left, on the first
+	 * entry after it that is still here (following the bottom when none is). What comes in this
+	 * way is not news: the "↓ N" count is left as it was.
+	 */
+	replace(entries: Entry[]): void {
+		const next = [...new Map(entries.map((e) => [e.key, e])).values()].sort(compare);
+		const kept = next.slice(Math.max(0, next.length - this.max));
+		const keys = new Set(kept.map((e) => e.key));
+		if (this.pos && !keys.has(this.pos.key)) {
+			const at = this.list.findIndex((e) => e.key === this.pos!.key);
+			const after = at < 0 ? undefined : this.list.slice(at + 1).find((e) => keys.has(e.key));
+			if (after) this.pos = { key: after.key, line: 0 };
+			else this.toBottom();
+		}
+		this.list = kept;
+		this.keys = keys;
+	}
+
 	entries(): readonly Entry[] {
 		return this.list;
+	}
+
+	has(key: string): boolean {
+		return this.keys.has(key);
 	}
 
 	atBottom(): boolean {
