@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { GroupPanel, type PanelKey, type PanelSession } from "../extensions/intercom/panel.ts";
+import { GroupPanel, type PanelAction, type PanelSession } from "../extensions/intercom/panel.ts";
 import { EMPTY_ROSTER, resolveRoster, validateRoster, type Roster } from "../extensions/intercom/roster.ts";
 
 function session(id: string, patch: Partial<PanelSession> = {}): PanelSession {
@@ -14,35 +14,39 @@ function panel(roster: Roster, sessions: PanelSession[]): GroupPanel {
 	return new GroupPanel(roster, resolveRoster(roster, []), sessions);
 }
 
-function press(p: GroupPanel, ...keys: PanelKey[]) {
-	let last: ReturnType<GroupPanel["handle"]> = { kind: "none" };
-	for (const key of keys) last = p.handle(key);
-	return last;
-}
-
-const typed = (text: string): PanelKey[] => [...text].map((ch) => ({ text: ch }));
-const texts = (p: GroupPanel) => p.lines().map((l) => l.text);
 const m = (id: string, since = 1) => ({ id, since });
+const rowText = (segments: { text: string }[]) => segments.map((x) => x.text).join("");
+const texts = (p: GroupPanel) => p.lines().map((l) => rowText(l.segments));
 
-/** Move the edit cursor onto the session labelled `label`. */
-function to(p: GroupPanel, label: string) {
-	for (let i = 0; i < 20 && !p.lines().find((l) => l.selected)?.text.includes(` ${label} `); i++) p.handle("down");
+/** Click the segment labelled `label`, on the first row whose text contains `row` (any row without it). */
+function clickOn(p: GroupPanel, label: string, row = ""): PanelAction {
+	for (const line of p.lines()) {
+		if (!rowText(line.segments).includes(row)) continue;
+		const seg = line.segments.find((x) => x.text === label && x.click);
+		if (seg?.click) return p.click(seg.click);
+	}
+	throw new Error(`no clickable "${label}" on a row with "${row}": ${JSON.stringify(texts(p))}`);
 }
+
+/** A session row of the edit view, found by its name segment. */
+const rowOf = (p: GroupPanel, name: string) => texts(p).find((t) => t.includes(` ${name}`) && (t.startsWith("[x]") || t.startsWith("[ ]")));
 
 test("creating a group needs a name, two members and a leader", () => {
 	const p = panel(EMPTY_ROSTER, [session("a"), session("b"), session("c")]);
 	assert.equal(p.mode(), "list");
-	assert.ok(texts(p).some((t) => t.includes("+ 新建组")));
-	press(p, "enter", ...typed("alpha"), "enter");
+	clickOn(p, "[+ 新建组]");
+	assert.equal(p.mode(), "naming");
+	assert.deepEqual(p.submitName("alpha"), { kind: "none" });
 	assert.equal(p.mode(), "edit");
-	to(p, "a");
-	assert.deepEqual(press(p, "space", "enter"), { kind: "none" });
+	clickOn(p, "[ ]", " a");
+	assert.deepEqual(clickOn(p, "[保存]"), { kind: "none" });
 	assert.equal(p.notice(), "组至少要有 2 个成员");
-	to(p, "b");
-	press(p, "space");
-	assert.deepEqual(press(p, "enter"), { kind: "none" });
+	clickOn(p, "b", " b");
+	assert.deepEqual(clickOn(p, "[保存]"), { kind: "none" });
 	assert.match(p.notice() ?? "", /要指定一个 leader/);
-	const saved = press(p, "l", "enter");
+	clickOn(p, "☆", " b");
+	assert.ok(rowOf(p, "b")?.startsWith("[x] ★ b"), rowOf(p, "b"));
+	const saved = clickOn(p, "[保存]");
 	assert.equal(saved.kind, "save");
 	if (saved.kind !== "save") return;
 	assert.equal(saved.expectedRev, 0);
@@ -53,15 +57,24 @@ test("creating a group needs a name, two members and a leader", () => {
 test("a bad or taken group name is refused", () => {
 	const roster: Roster = { v: 1, rev: 3, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
 	const p = panel(roster, [session("a"), session("b"), session("c")]);
-	press(p, "down", "enter", ...typed("Bad Name"), "enter");
+	clickOn(p, "[+ 新建组]");
+	p.submitName("Bad Name");
 	assert.equal(p.mode(), "naming");
 	assert.match(p.notice() ?? "", /组名只能用字母、数字、_、-/);
-	for (let i = 0; i < 8; i++) p.handle("backspace");
-	press(p, ...typed("alpha"), "enter");
+	p.submitName("alpha");
 	assert.equal(p.mode(), "naming");
 	assert.equal(p.notice(), "已经有组 alpha");
-	press(p, "escape");
+	clickOn(p, "[取消]");
 	assert.equal(p.mode(), "list");
+});
+
+test("next asks the window for the name, and a refused name stays the user's to fix", () => {
+	const p = panel(EMPTY_ROSTER, [session("a"), session("b")]);
+	clickOn(p, "[+ 新建组]");
+	assert.ok(texts(p).some((t) => t.includes("在下面的输入框里输入组名")));
+	assert.deepEqual(clickOn(p, "[下一步]"), { kind: "needName" });
+	assert.deepEqual(p.submitName(""), { kind: "none" });
+	assert.equal(p.mode(), "naming");
 });
 
 test("ticking a session from another group moves it and says so", () => {
@@ -74,11 +87,11 @@ test("ticking a session from another group moves it and says so", () => {
 		},
 	};
 	const p = panel(roster, [session("a"), session("b"), session("c"), session("d"), session("e")]);
-	press(p, "enter");
+	clickOn(p, "[编辑]", "alpha");
 	assert.equal(p.mode(), "edit");
-	assert.ok(texts(p).some((t) => t.includes(" b ") && t.includes("在 beta")));
-	to(p, "b");
-	const saved = press(p, "space", "enter");
+	assert.ok(rowOf(p, "b")?.includes("在 beta"));
+	clickOn(p, "[ ]", " b");
+	const saved = clickOn(p, "[保存]");
 	assert.equal(saved.kind, "save");
 	if (saved.kind !== "save") return;
 	assert.deepEqual(saved.roster.groups.alpha?.members, [m("a"), m("c"), m("b", 5)]);
@@ -97,25 +110,25 @@ test("a move that breaks the other group is refused", () => {
 		},
 	};
 	const p = panel(roster, [session("a"), session("b"), session("c"), session("d")]);
-	press(p, "enter");
-	to(p, "b");
-	assert.deepEqual(press(p, "space", "enter"), { kind: "none" });
+	clickOn(p, "[编辑]", "alpha");
+	clickOn(p, "[ ]", " b");
+	assert.deepEqual(clickOn(p, "[保存]"), { kind: "none" });
 	assert.match(p.notice() ?? "", /beta 只剩 1 个成员，先改 beta/);
-	// Moving beta's leader away leaves beta without one.
-	to(p, "b");
-	press(p, "space");
-	to(p, "d");
-	assert.deepEqual(press(p, "space", "enter"), { kind: "none" });
+	clickOn(p, "[x]", " b");
+	clickOn(p, "[ ]", " d");
+	assert.deepEqual(clickOn(p, "[保存]"), { kind: "none" });
 	assert.match(p.notice() ?? "", /beta/);
 });
 
-test("dissolving needs d twice", () => {
+test("dissolving needs a confirming click", () => {
 	const roster: Roster = { v: 1, rev: 1, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
 	const p = panel(roster, [session("a"), session("b")]);
-	assert.deepEqual(press(p, "d"), { kind: "none" });
-	assert.match(p.notice() ?? "", /解散 alpha？再按 d 确认/);
-	assert.deepEqual(press(p, "down", "d"), { kind: "none" });
-	const saved = press(p, "up", "d", "d");
+	assert.deepEqual(clickOn(p, "[解散]", "alpha"), { kind: "none" });
+	assert.ok(texts(p).some((t) => t.startsWith("[确认解散] [取消]") && t.includes("解散 alpha？")), JSON.stringify(texts(p)));
+	assert.deepEqual(clickOn(p, "[取消]", "解散 alpha"), { kind: "none" });
+	assert.ok(texts(p).some((t) => t.startsWith("[编辑] [解散]") && t.includes("alpha")));
+	clickOn(p, "[解散]", "alpha");
+	const saved = clickOn(p, "[确认解散]");
 	assert.equal(saved.kind, "save");
 	if (saved.kind !== "save") return;
 	assert.deepEqual(saved.roster.groups, {});
@@ -125,9 +138,9 @@ test("dissolving needs d twice", () => {
 test("unchanged members keep their since", () => {
 	const roster: Roster = { v: 1, rev: 6, groups: { alpha: { leader: "a", members: [m("a", 2), m("b", 4)] } } };
 	const p = panel(roster, [session("a"), session("b"), session("c")]);
-	press(p, "enter");
-	to(p, "c");
-	const saved = press(p, "space", "enter");
+	clickOn(p, "[编辑]", "alpha");
+	clickOn(p, "[ ]", " c");
+	const saved = clickOn(p, "[保存]");
 	assert.equal(saved.kind, "save");
 	if (saved.kind !== "save") return;
 	assert.deepEqual(saved.roster.groups.alpha?.members, [m("a", 2), m("b", 4), m("c", 7)]);
@@ -135,23 +148,13 @@ test("unchanged members keep their since", () => {
 
 test("a replaced session is labelled and can still be ticked", () => {
 	const p = panel(EMPTY_ROSTER, [session("a"), session("old-b", { state: "exited", replacedBy: "b" }), session("e", { legacy: true })]);
-	press(p, "enter", ...typed("alpha"), "enter");
-	assert.ok(texts(p).some((t) => t.includes("old-b") && t.includes("已被 b 接替")));
-	assert.ok(texts(p).some((t) => t.includes(" e ") && t.includes("◌ 旧版，需重启")));
-	to(p, "a");
-	press(p, "l");
-	to(p, "old-b");
-	const saved = press(p, "space", "enter");
-	assert.equal(saved.kind, "save");
-});
-
-test("escape leaves edit for the list, and the list for the chat", () => {
-	const p = panel(EMPTY_ROSTER, [session("a"), session("b")]);
-	press(p, "enter", ...typed("x1"), "enter");
-	assert.equal(p.mode(), "edit");
-	press(p, "escape");
-	assert.equal(p.mode(), "list");
-	assert.deepEqual(press(p, "escape"), { kind: "close" });
+	clickOn(p, "[+ 新建组]");
+	p.submitName("alpha");
+	assert.ok(rowOf(p, "old-b")?.includes("已被 b 接替"));
+	assert.ok(rowOf(p, "e")?.includes("◌ 旧版，需重启"));
+	clickOn(p, "☆", " a");
+	clickOn(p, "[ ]", " old-b");
+	assert.equal(clickOn(p, "[保存]").kind, "save");
 });
 
 test("ticking a replaced session into another group keeps both seats and one id per group", () => {
@@ -168,14 +171,35 @@ test("ticking a replaced session into another group keeps both seats and one id 
 		({ reg: { v: 1, id, cwd: "/p", host: "h", pid: 1, mode: "interactive", status: "idle", startedAt: "s", beat: 1, owner: "o", tcp: null, ...patch }, state: "online", lastChangeMs: 0 }) as never;
 	const peers = [peer("a"), peer("b"), peer("c"), peer("x1", { successor: { id: "x2", rev: 1 } }), peer("x2", { predecessor: { id: "x1", rev: 1 } })];
 	const p = new GroupPanel(roster, resolveRoster(roster, peers), [session("a"), session("b"), session("c"), session("x1", { replacedBy: "x2" }), session("x2")]);
-	press(p, "down", "enter");
-	assert.match(texts(p)[0] ?? "", /编辑组 beta/);
-	to(p, "x1");
-	const saved = press(p, "space", "enter");
+	clickOn(p, "[编辑]", "beta");
+	assert.ok(texts(p)[0]?.includes("编辑组 beta"));
+	clickOn(p, "[ ]", " x1");
+	const saved = clickOn(p, "[保存]");
 	assert.equal(saved.kind, "save");
 	if (saved.kind !== "save") return;
 	assert.deepEqual(saved.roster.groups.alpha, { leader: "a", members: [m("a"), m("x2", 2)] });
 	assert.deepEqual(saved.roster.groups.beta, { leader: "b", members: [m("b"), m("c"), m("x1", 2)] });
-	// What readers will make of it is exactly what was saved.
 	assert.deepEqual(validateRoster(saved.roster), saved.roster);
+});
+
+test("close and cancel", () => {
+	const p = panel(EMPTY_ROSTER, [session("a"), session("b")]);
+	clickOn(p, "[+ 新建组]");
+	p.submitName("x1");
+	assert.equal(p.mode(), "edit");
+	clickOn(p, "[取消]");
+	assert.equal(p.mode(), "list");
+	assert.deepEqual(clickOn(p, "[关闭]"), { kind: "close" });
+});
+
+test("the edit rows put the box and the star first, and buttons lead every row", () => {
+	const roster: Roster = { v: 1, rev: 1, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
+	const p = panel(roster, [session("a"), session("b"), session("c")]);
+	assert.ok(texts(p)[0]?.startsWith("[关闭]"));
+	clickOn(p, "[编辑]", "alpha");
+	assert.ok(texts(p)[0]?.startsWith("[保存] [取消]"));
+	assert.ok(rowOf(p, "a")?.startsWith("[x] ★ a"));
+	assert.ok(rowOf(p, "b")?.startsWith("[x] ☆ b"));
+	assert.ok(rowOf(p, "c")?.startsWith("[ ] ☆ c"));
+	assert.ok(p.hint().includes("点方框勾选"));
 });

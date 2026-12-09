@@ -18,18 +18,38 @@ export interface PanelSession {
 	replacedBy?: string;
 }
 
-export type PanelKey = "up" | "down" | "space" | "enter" | "escape" | "backspace" | "d" | "l" | { text: string };
+/** What a click on a panel segment does. */
+export type PanelClick =
+	| { kind: "close" }
+	| { kind: "new" }
+	| { kind: "next" }
+	| { kind: "cancel" }
+	| { kind: "edit"; group: string }
+	| { kind: "dissolve"; group: string }
+	| { kind: "confirmDissolve"; group: string }
+	| { kind: "toggle"; id: string }
+	| { kind: "lead"; id: string }
+	| { kind: "save" };
 
 export type PanelAction =
 	| { kind: "none" }
 	| { kind: "close" }
-	/** Write `roster` if the file is still at `expectedRev`; first remove the post directories in `clear`. */
+	/** [下一步] was clicked: the window passes the text of its input box to submitName. */
+	| { kind: "needName" }
+	/** Write `roster` if the file is still at `expectedRev`; then remove the post directories in `clear`. */
 	| { kind: "save"; roster: Roster; expectedRev: number; clear: string[] };
 
-export interface PanelLine {
+export type PanelStyle = "button" | "text" | "dim" | "accent";
+
+/** A piece of a panel line; one with `click` is a place the user can click. */
+export interface PanelSegment {
 	text: string;
-	selected: boolean;
-	dim: boolean;
+	style: PanelStyle;
+	click?: PanelClick;
+}
+
+export interface PanelLine {
+	segments: PanelSegment[];
 }
 
 const NONE: PanelAction = { kind: "none" };
@@ -48,8 +68,6 @@ export class GroupPanel {
 	private readonly sessions: PanelSession[];
 	private readonly labels = new Map<string, string>();
 	private view: "list" | "naming" | "edit" = "list";
-	private cursor = 0;
-	private name = "";
 	private editing: Editing | undefined;
 	private confirm: string | undefined;
 	private note: string | undefined;
@@ -76,133 +94,132 @@ export class GroupPanel {
 		return this.note;
 	}
 
-	handle(key: PanelKey): PanelAction {
+	click(c: PanelClick): PanelAction {
 		this.note = undefined;
-		if (this.view === "naming") return this.naming(key);
-		if (this.view === "edit") return this.edit(key);
-		return this.list(key);
+		const confirming = this.confirm;
+		this.confirm = undefined;
+		switch (c.kind) {
+			case "close":
+				return { kind: "close" };
+			case "new":
+				this.view = "naming";
+				return NONE;
+			case "next":
+				return { kind: "needName" };
+			case "cancel":
+				// From a confirmation, the name prompt or an edit: back to the list as it was.
+				this.view = "list";
+				this.editing = undefined;
+				return NONE;
+			case "edit": {
+				const g = this.resolved.groups.find((x) => x.name === c.group);
+				if (!g) return NONE;
+				this.editing = { name: g.name, isNew: false, ticked: new Set(g.members), ...(g.leader !== undefined ? { leader: g.leader } : {}) };
+				this.view = "edit";
+				return NONE;
+			}
+			case "dissolve":
+				this.confirm = c.group;
+				this.note = `解散 ${c.group}？点 [确认解散]`;
+				return NONE;
+			case "confirmDissolve": {
+				if (confirming !== c.group || this.roster.groups[c.group] === undefined) return NONE;
+				const rest = Object.fromEntries(Object.entries(this.roster.groups).filter(([name]) => name !== c.group));
+				this.note = `已解散 ${c.group}`;
+				return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups: rest }, expectedRev: this.roster.rev, clear: [c.group] };
+			}
+			case "toggle": {
+				const e = this.editing;
+				if (!e) return NONE;
+				if (e.ticked.has(c.id)) {
+					e.ticked.delete(c.id);
+					if (e.leader === c.id) delete e.leader;
+				} else {
+					e.ticked.add(c.id);
+				}
+				return NONE;
+			}
+			case "lead": {
+				const e = this.editing;
+				if (!e) return NONE;
+				e.ticked.add(c.id);
+				e.leader = c.id;
+				return NONE;
+			}
+			case "save":
+				return this.editing ? this.save(this.editing) : NONE;
+		}
+	}
+
+	/** The name typed into the window's input box. Accepted: on to the edit view. Refused: a notice; the text stays the window's. */
+	submitName(text: string): PanelAction {
+		this.note = undefined;
+		if (this.view !== "naming") return NONE;
+		const norm = normalizeGroupName(text);
+		if (!norm.ok) {
+			this.note = BAD_NAME;
+			return NONE;
+		}
+		if (this.roster.groups[norm.name] !== undefined) {
+			this.note = `已经有组 ${norm.name}`;
+			return NONE;
+		}
+		this.editing = { name: norm.name, isNew: true, ticked: new Set() };
+		this.view = "edit";
+		return NONE;
 	}
 
 	lines(): PanelLine[] {
 		const out: PanelLine[] = [];
-		const row = (text: string, selected = false, dim = false) => out.push({ text, selected, dim });
+		const gap: PanelSegment = { text: " ", style: "text" };
+		const button = (text: string, click: PanelClick): PanelSegment => ({ text, style: "button", click });
 		if (this.view === "list") {
-			row("组", false, true);
-			this.resolved.groups.forEach((g, i) => row(`${g.name}    ${this.summary(g.leader, g.members)}`, this.cursor === i));
-			row("+ 新建组", this.cursor === this.resolved.groups.length);
+			out.push({ segments: [button("[关闭]", { kind: "close" }), { text: "  组", style: "dim" }] });
+			for (const g of this.resolved.groups) {
+				const lead =
+					this.confirm === g.name
+						? [button("[确认解散]", { kind: "confirmDissolve", group: g.name }), gap, button("[取消]", { kind: "cancel" }), { text: `  解散 ${g.name}？`, style: "accent" as const }]
+						: [button("[编辑]", { kind: "edit", group: g.name }), gap, button("[解散]", { kind: "dissolve", group: g.name }), { text: `  ${g.name}    ${this.summary(g.leader, g.members)}`, style: "text" as const }];
+				out.push({ segments: lead });
+			}
+			out.push({ segments: [button("[+ 新建组]", { kind: "new" })] });
 		} else if (this.view === "naming") {
-			row("新建组", false, true);
-			row(`组名: ${this.name}`, true);
+			out.push({
+				segments: [button("[下一步]", { kind: "next" }), gap, button("[取消]", { kind: "cancel" }), { text: "  新建组：在下面的输入框里输入组名", style: "dim" }],
+			});
 		} else if (this.editing) {
 			const e = this.editing;
-			row(`${e.isNew ? "新建组" : "编辑组"} ${e.name}`, false, true);
-			this.sessions.forEach((s, i) => {
-				const box = e.ticked.has(s.id) ? "[x]" : "[ ]";
-				const lead = e.leader === s.id ? "★ leader" : "";
+			out.push({
+				segments: [button("[保存]", { kind: "save" }), gap, button("[取消]", { kind: "cancel" }), { text: `  ${e.isNew ? "新建组" : "编辑组"} ${e.name}`, style: "dim" }],
+			});
+			for (const s of this.sessions) {
+				const ticked = e.ticked.has(s.id);
+				const lead = e.leader === s.id;
 				const other = this.groupOf(s.id);
 				const status = [
 					other !== undefined && other !== e.name ? `在 ${other}` : "",
 					s.replacedBy !== undefined ? `已被 ${s.replacedBy} 接替` : "",
 					s.legacy ? "◌ 旧版，需重启" : s.state === "online" ? "●" : s.state === "exited" ? "○ 已退出" : "○",
 				].filter((x) => x !== "");
-				row([`${box} ${s.label} `, lead, ...status].filter((x) => x !== "").join("  "), this.cursor === i);
-			});
+				out.push({
+					segments: [
+						{ text: ticked ? "[x]" : "[ ]", style: "button", click: { kind: "toggle", id: s.id } },
+						gap,
+						{ text: lead ? "★" : "☆", style: lead ? "accent" : "button", click: { kind: "lead", id: s.id } },
+						gap,
+						{ text: s.label, style: "text", click: { kind: "toggle", id: s.id } },
+						{ text: `   ${status.join("   ")}`, style: "dim" },
+					],
+				});
+			}
 		}
 		return out;
 	}
 
 	hint(): string {
-		if (this.view === "naming") return "输入组名，Enter 继续，Esc 取消";
-		if (this.view === "edit") return "↑↓ 选择   空格 勾选   l 设为 leader   Enter 保存   Esc 取消";
-		return "↑↓ 选择   Enter 编辑   d 解散   Esc 返回聊天";
-	}
-
-	// -------------------------------------------------------------- modes
-
-	private list(key: PanelKey): PanelAction {
-		const groups = this.resolved.groups;
-		const confirming = this.confirm;
-		this.confirm = undefined;
-		if (key === "up") this.cursor = Math.max(0, this.cursor - 1);
-		else if (key === "down") this.cursor = Math.min(groups.length, this.cursor + 1);
-		else if (key === "escape") return { kind: "close" };
-		else if (key === "enter") {
-			const g = groups[this.cursor];
-			if (!g) {
-				this.view = "naming";
-				this.name = "";
-			} else {
-				this.editing = { name: g.name, isNew: false, ticked: new Set(g.members), ...(g.leader !== undefined ? { leader: g.leader } : {}) };
-				this.view = "edit";
-				this.cursor = 0;
-			}
-		} else if (key === "d") {
-			const g = groups[this.cursor];
-			if (!g) return NONE;
-			if (confirming !== g.name) {
-				this.confirm = g.name;
-				this.note = `解散 ${g.name}？再按 d 确认`;
-				return NONE;
-			}
-			const rest = Object.fromEntries(Object.entries(this.roster.groups).filter(([name]) => name !== g.name));
-			this.note = `已解散 ${g.name}`;
-			return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups: rest }, expectedRev: this.roster.rev, clear: [g.name] };
-		}
-		return NONE;
-	}
-
-	private naming(key: PanelKey): PanelAction {
-		if (typeof key === "object") {
-			if (!/[\p{Cc}]/u.test(key.text)) this.name += key.text;
-		} else if (key === "d" || key === "l") {
-			this.name += key;
-		} else if (key === "space") {
-			this.name += " ";
-		} else if (key === "backspace") {
-			this.name = [...this.name].slice(0, -1).join("");
-		} else if (key === "escape") {
-			this.view = "list";
-		} else if (key === "enter") {
-			const norm = normalizeGroupName(this.name);
-			if (!norm.ok) {
-				this.note = BAD_NAME;
-				return NONE;
-			}
-			if (this.roster.groups[norm.name] !== undefined) {
-				this.note = `已经有组 ${norm.name}`;
-				return NONE;
-			}
-			this.editing = { name: norm.name, isNew: true, ticked: new Set() };
-			this.view = "edit";
-			this.cursor = 0;
-		}
-		return NONE;
-	}
-
-	private edit(key: PanelKey): PanelAction {
-		const e = this.editing;
-		if (!e) return NONE;
-		const here = this.sessions[this.cursor];
-		if (key === "up") this.cursor = Math.max(0, this.cursor - 1);
-		else if (key === "down") this.cursor = Math.min(this.sessions.length - 1, this.cursor + 1);
-		else if (key === "escape") {
-			this.view = "list";
-			this.editing = undefined;
-			this.cursor = 0;
-		} else if (key === "space" && here) {
-			if (e.ticked.has(here.id)) {
-				e.ticked.delete(here.id);
-				if (e.leader === here.id) delete e.leader;
-			} else {
-				e.ticked.add(here.id);
-			}
-		} else if (key === "l" && here) {
-			e.ticked.add(here.id);
-			e.leader = here.id;
-		} else if (key === "enter") {
-			return this.save(e);
-		}
-		return NONE;
+		if (this.view === "naming") return "在下面的输入框里输入组名，点 [下一步]（或按回车）";
+		if (this.view === "edit") return "点方框勾选，点 ☆ 设为 leader，点 [保存] 或 [取消]";
+		return "点 [编辑] 改组、[解散] 解散、[+ 新建组] 建组；点顶栏的 [组] 或 [关闭] 回到聊天";
 	}
 
 	// -------------------------------------------------------------- saving
