@@ -8,7 +8,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { mkdir, readdir, readFile, rmdir, stat, unlink } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, rmdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
 import { safeId, writeFileAtomic } from "./store.ts";
@@ -188,4 +188,15 @@ export async function cleanupGroup(root: string, group: string, nowMs: number, o
 		if (await unlink(join(dir, name)).then(() => true, () => false)) left--;
 	}
 	if (left === 0 && !opts.keepDir) await rmdir(dir).catch(() => {});
+}
+
+/**
+ * Remove a group's directory and every post in it: the chat window does this when the user
+ * dissolves a group, and before it creates one whose name an older group left behind. A name
+ * that is not exactly a normalized group name is refused, so no path outside groups/ is touched.
+ */
+export async function removeGroupDir(root: string, group: string): Promise<void> {
+	const norm = normalizeGroupName(group);
+	if (!norm.ok || norm.name !== group) throw new Error(`not a group name: ${group}`);
+	await rm(groupDir(root, group), { recursive: true, force: true });
 }

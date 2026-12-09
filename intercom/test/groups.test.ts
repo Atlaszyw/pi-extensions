@@ -15,6 +15,7 @@ import {
 	postKey,
 	validateGroupMessage,
 	readGroupMessage,
+	removeGroupDir,
 	writeGroupMessage,
 	type GroupMessage,
 } from "../extensions/intercom/groups.ts";
@@ -160,4 +161,26 @@ test("postKey matches groupKey for the same sentAt and id", () => {
 	const msg = basePost as GroupMessage;
 	assert.equal(postKey(msg.sentAt, msg.id), groupKey(msg));
 	assert.equal(postKey("2026-12-06T10:00:00.000Z", "a/b"), groupKey({ ...msg, id: "a/b" }));
+});
+
+test("removeGroupDir removes a group directory and ignores a missing one", async () => {
+	const root = mkdtempSync(join(tmpdir(), "intercom-groups-rm-"));
+	try {
+		await writeGroupMessage(root, {
+			v: 1,
+			id: "p1",
+			kind: "group",
+			group: "alpha",
+			from: { id: "a", host: "h" },
+			text: "old",
+			sentAt: "2026-12-09T10:00:00.000Z",
+		});
+		assert.deepEqual(await listGroups(root), ["alpha"]);
+		await removeGroupDir(root, "alpha");
+		assert.deepEqual(await listGroups(root), []);
+		await removeGroupDir(root, "alpha");
+		await removeGroupDir(root, "never");
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
 });

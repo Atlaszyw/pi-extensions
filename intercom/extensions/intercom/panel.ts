@@ -1,0 +1,283 @@
+/**
+ * The chat window's group panel: the user forms groups here — who is in each, who leads it — and
+ * the result is written to roster.json by the window. This file is the panel's state and rules
+ * only; chat.ts maps keys to it and draws its lines. Plain node, no pi.
+ */
+
+import { normalizeGroupName } from "./groups.ts";
+import { shortId, type PeerState } from "./peers.ts";
+import type { ResolvedRoster, Roster, RosterGroup, RosterMember } from "./roster.ts";
+
+export interface PanelSession {
+	id: string;
+	label: string;
+	state: PeerState;
+	/** Predates leader control: it can be in a group, but a leader cannot steer it until restarted. */
+	legacy: boolean;
+	/** The label of the session that took this one over after a /new, if any. */
+	replacedBy?: string;
+}
+
+export type PanelKey = "up" | "down" | "space" | "enter" | "escape" | "backspace" | "d" | "l" | { text: string };
+
+export type PanelAction =
+	| { kind: "none" }
+	| { kind: "close" }
+	/** Write `roster` if the file is still at `expectedRev`; first remove the post directories in `clear`. */
+	| { kind: "save"; roster: Roster; expectedRev: number; clear: string[] };
+
+export interface PanelLine {
+	text: string;
+	selected: boolean;
+	dim: boolean;
+}
+
+const NONE: PanelAction = { kind: "none" };
+const BAD_NAME = "组名只能用字母、数字、_、-，以字母或数字开头，最长 32 个字符";
+
+interface Editing {
+	name: string;
+	isNew: boolean;
+	ticked: Set<string>;
+	leader?: string;
+}
+
+export class GroupPanel {
+	private readonly roster: Roster;
+	private readonly resolved: ResolvedRoster;
+	private readonly sessions: PanelSession[];
+	private readonly labels = new Map<string, string>();
+	private view: "list" | "naming" | "edit" = "list";
+	private cursor = 0;
+	private name = "";
+	private editing: Editing | undefined;
+	private confirm: string | undefined;
+	private note: string | undefined;
+
+	constructor(roster: Roster, resolved: ResolvedRoster, sessions: PanelSession[]) {
+		this.roster = roster;
+		this.resolved = resolved;
+		const known = new Map(sessions.map((s) => [s.id, s]));
+		// A member with no registration left (gone for a day) is still a row, so it can be unticked.
+		for (const g of resolved.groups) {
+			for (const id of g.members) {
+				if (!known.has(id)) known.set(id, { id, label: shortId(id), state: "exited", legacy: false });
+			}
+		}
+		this.sessions = [...known.values()].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+		for (const s of this.sessions) this.labels.set(s.id, s.label);
+	}
+
+	mode(): "list" | "naming" | "edit" {
+		return this.view;
+	}
+
+	notice(): string | undefined {
+		return this.note;
+	}
+
+	handle(key: PanelKey): PanelAction {
+		this.note = undefined;
+		if (this.view === "naming") return this.naming(key);
+		if (this.view === "edit") return this.edit(key);
+		return this.list(key);
+	}
+
+	lines(): PanelLine[] {
+		const out: PanelLine[] = [];
+		const row = (text: string, selected = false, dim = false) => out.push({ text, selected, dim });
+		if (this.view === "list") {
+			row("组", false, true);
+			this.resolved.groups.forEach((g, i) => row(`${g.name}    ${this.summary(g.leader, g.members)}`, this.cursor === i));
+			row("+ 新建组", this.cursor === this.resolved.groups.length);
+		} else if (this.view === "naming") {
+			row("新建组", false, true);
+			row(`组名: ${this.name}`, true);
+		} else if (this.editing) {
+			const e = this.editing;
+			row(`${e.isNew ? "新建组" : "编辑组"} ${e.name}`, false, true);
+			this.sessions.forEach((s, i) => {
+				const box = e.ticked.has(s.id) ? "[x]" : "[ ]";
+				const lead = e.leader === s.id ? "★ leader" : "";
+				const other = this.groupOf(s.id);
+				const status = [
+					other !== undefined && other !== e.name ? `在 ${other}` : "",
+					s.replacedBy !== undefined ? `已被 ${s.replacedBy} 接替` : "",
+					s.legacy ? "◌ 旧版，需重启" : s.state === "online" ? "●" : s.state === "exited" ? "○ 已退出" : "○",
+				].filter((x) => x !== "");
+				row([`${box} ${s.label} `, lead, ...status].filter((x) => x !== "").join("  "), this.cursor === i);
+			});
+		}
+		return out;
+	}
+
+	hint(): string {
+		if (this.view === "naming") return "输入组名，Enter 继续，Esc 取消";
+		if (this.view === "edit") return "↑↓ 选择   空格 勾选   l 设为 leader   Enter 保存   Esc 取消";
+		return "↑↓ 选择   Enter 编辑   d 解散   Esc 返回聊天";
+	}
+
+	// -------------------------------------------------------------- modes
+
+	private list(key: PanelKey): PanelAction {
+		const groups = this.resolved.groups;
+		const confirming = this.confirm;
+		this.confirm = undefined;
+		if (key === "up") this.cursor = Math.max(0, this.cursor - 1);
+		else if (key === "down") this.cursor = Math.min(groups.length, this.cursor + 1);
+		else if (key === "escape") return { kind: "close" };
+		else if (key === "enter") {
+			const g = groups[this.cursor];
+			if (!g) {
+				this.view = "naming";
+				this.name = "";
+			} else {
+				this.editing = { name: g.name, isNew: false, ticked: new Set(g.members), ...(g.leader !== undefined ? { leader: g.leader } : {}) };
+				this.view = "edit";
+				this.cursor = 0;
+			}
+		} else if (key === "d") {
+			const g = groups[this.cursor];
+			if (!g) return NONE;
+			if (confirming !== g.name) {
+				this.confirm = g.name;
+				this.note = `解散 ${g.name}？再按 d 确认`;
+				return NONE;
+			}
+			const rest = Object.fromEntries(Object.entries(this.roster.groups).filter(([name]) => name !== g.name));
+			this.note = `已解散 ${g.name}`;
+			return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups: rest }, expectedRev: this.roster.rev, clear: [g.name] };
+		}
+		return NONE;
+	}
+
+	private naming(key: PanelKey): PanelAction {
+		if (typeof key === "object") {
+			if (!/[\p{Cc}]/u.test(key.text)) this.name += key.text;
+		} else if (key === "d" || key === "l") {
+			this.name += key;
+		} else if (key === "space") {
+			this.name += " ";
+		} else if (key === "backspace") {
+			this.name = [...this.name].slice(0, -1).join("");
+		} else if (key === "escape") {
+			this.view = "list";
+		} else if (key === "enter") {
+			const norm = normalizeGroupName(this.name);
+			if (!norm.ok) {
+				this.note = BAD_NAME;
+				return NONE;
+			}
+			if (this.roster.groups[norm.name] !== undefined) {
+				this.note = `已经有组 ${norm.name}`;
+				return NONE;
+			}
+			this.editing = { name: norm.name, isNew: true, ticked: new Set() };
+			this.view = "edit";
+			this.cursor = 0;
+		}
+		return NONE;
+	}
+
+	private edit(key: PanelKey): PanelAction {
+		const e = this.editing;
+		if (!e) return NONE;
+		const here = this.sessions[this.cursor];
+		if (key === "up") this.cursor = Math.max(0, this.cursor - 1);
+		else if (key === "down") this.cursor = Math.min(this.sessions.length - 1, this.cursor + 1);
+		else if (key === "escape") {
+			this.view = "list";
+			this.editing = undefined;
+			this.cursor = 0;
+		} else if (key === "space" && here) {
+			if (e.ticked.has(here.id)) {
+				e.ticked.delete(here.id);
+				if (e.leader === here.id) delete e.leader;
+			} else {
+				e.ticked.add(here.id);
+			}
+		} else if (key === "l" && here) {
+			e.ticked.add(here.id);
+			e.leader = here.id;
+		} else if (key === "enter") {
+			return this.save(e);
+		}
+		return NONE;
+	}
+
+	// -------------------------------------------------------------- saving
+
+	private save(e: Editing): PanelAction {
+		if (e.ticked.size < 2) {
+			this.note = "组至少要有 2 个成员";
+			return NONE;
+		}
+		if (e.leader === undefined || !e.ticked.has(e.leader)) {
+			this.note = "要指定一个 leader（按 l）";
+			return NONE;
+		}
+		const moved = [...e.ticked].filter((id) => {
+			const g = this.groupOf(id);
+			return g !== undefined && g !== e.name;
+		});
+		for (const g of this.resolved.groups) {
+			if (g.name === e.name) continue;
+			const leaving = moved.filter((id) => g.members.includes(id));
+			if (leaving.length === 0) continue;
+			const left = g.members.length - leaving.length;
+			if (left < 2) {
+				this.note = `${g.name} 只剩 ${left} 个成员，先改 ${g.name}`;
+				return NONE;
+			}
+			if (g.leader !== undefined && leaving.includes(g.leader)) {
+				this.note = `${g.name} 没有 leader 了，先改 ${g.name}`;
+				return NONE;
+			}
+		}
+
+		const next = this.roster.rev + 1;
+		const resolvedId = (entry: RosterMember) => this.resolved.redirects.get(entry.id) ?? entry.id;
+		const groups: Record<string, RosterGroup> = {};
+		for (const [name, group] of Object.entries(this.roster.groups)) {
+			if (name === e.name) continue;
+			const members = group.members.filter((entry) => !moved.includes(resolvedId(entry)));
+			groups[name] = { leader: group.leader, members };
+		}
+		const members: RosterMember[] = [];
+		const used = new Set<string>();
+		for (const entry of this.roster.groups[e.name]?.members ?? []) {
+			const id = resolvedId(entry);
+			if (!e.ticked.has(id) || used.has(id)) continue;
+			members.push(id === entry.id ? entry : { id, since: next });
+			used.add(id);
+		}
+		for (const s of this.sessions) {
+			if (!e.ticked.has(s.id) || used.has(s.id)) continue;
+			members.push({ id: s.id, since: next });
+			used.add(s.id);
+		}
+		groups[e.name] = { leader: e.leader, members };
+
+		this.note =
+			moved.length > 0
+				? moved.map((id) => `${this.label(id)} 会从 ${this.groupOf(id)} 移到 ${e.name}`).join("；")
+				: `已保存 ${e.name}`;
+		return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups }, expectedRev: this.roster.rev, clear: e.isNew ? [e.name] : [] };
+	}
+
+	// -------------------------------------------------------------- helpers
+
+	private groupOf(id: string): string | undefined {
+		return this.resolved.groups.find((g) => g.members.includes(id))?.name;
+	}
+
+	private label(id: string): string {
+		return this.labels.get(id) ?? shortId(id);
+	}
+
+	private summary(leader: string | undefined, members: string[]): string {
+		const head = leader !== undefined ? `★ ${this.label(leader)}` : "（没有 leader）";
+		const rest = members.filter((id) => id !== leader).map((id) => this.label(id));
+		return rest.length > 0 ? `${head} · ${rest.join(", ")}` : head;
+	}
+}

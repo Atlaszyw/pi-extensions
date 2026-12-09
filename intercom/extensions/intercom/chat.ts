@@ -36,14 +36,15 @@ import type {
 } from "@earendil-works/pi-tui";
 
 import { DoorbellClient } from "./doorbell.ts";
-import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage } from "./groups.ts";
+import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage, removeGroupDir } from "./groups.ts";
+import { GroupPanel, type PanelAction, type PanelKey, type PanelSession } from "./panel.ts";
 import { listLogDays, listLogKeys, logDay, readLogMessage } from "./log.ts";
 import { PeerTracker, scanPeers, timing, displayName } from "./peers.ts";
 import { LIMITS, loadSecret, openRoot } from "./store.ts";
 import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry, Measure } from "./timeline.ts";
-import { RosterCache, foldIfNeeded, resolveRoster, type ResolvedRoster } from "./roster.ts";
+import { RosterCache, foldIfNeeded, replacedBy, resolveRoster, saveRoster, type ResolvedRoster } from "./roster.ts";
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
@@ -70,7 +71,9 @@ const DAY_MS = 86_400_000;
 const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · Ctrl+C 退出";
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · Ctrl+G 组 · Ctrl+C 退出";
+/** What a session advertises when it understands a group leader's control messages. */
+const LEADER_CAP = "leader-ctl";
 /**
  * The window is an overlay that paints every row, not a component in pi's editor slot: in
  * fullscreen mode pi keeps a transcript row above that slot (plus a spacer row), and whatever
@@ -372,6 +375,8 @@ interface ViewDeps {
 	keybindings: KeybindingsManager;
 	feed: Feed;
 	folder: string;
+	/** The intercom root: the panel writes roster.json and removes group directories here. */
+	root: string;
 	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
 	/** Reads the folder again now instead of at the next poll. */
 	refreshSoon: () => void;
@@ -397,6 +402,8 @@ class ChatView implements Component, Focusable {
 	private bodyRows = 1;
 	private readonly lineCache = new Map<string, string[]>();
 	private cacheWidth = 0;
+	/** The group panel (Ctrl+G), while it is open; it takes the timeline's place and every key. */
+	private panel: GroupPanel | undefined;
 
 	constructor(deps: ViewDeps) {
 		this.deps = deps;
@@ -437,7 +444,13 @@ class ChatView implements Component, Focusable {
 		const kb = this.deps.keybindings;
 		// A notice answers the last key only; what this key does may set a new one.
 		this.notice = undefined;
-		if (kb.matches(data, "app.clear")) {
+		if (matchesKey(data, Key.ctrl("g")) || (this.panel && kb.matches(data, "app.clear"))) {
+			if (this.panel) this.closePanel();
+			else this.openPanel();
+		} else if (this.panel) {
+			const key = this.panelKey(data, this.panel);
+			if (key !== undefined) this.onPanel(this.panel.handle(key));
+		} else if (kb.matches(data, "app.clear")) {
 			if (this.editor.getText() === "") {
 				this.deps.exit();
 				return;
@@ -486,12 +499,14 @@ class ChatView implements Component, Focusable {
 				return `${cleanLabel(r.label)} ${mark}`;
 			});
 		const header = headerLine(theme.bold(`intercom · ${this.deps.folder}`), sessions, width);
-		const notice = this.notice ? [truncateToWidth(theme.fg("warning", this.notice), width, "…")] : [];
+		const said = this.notice ?? this.panel?.notice();
+		const notice = said ? [truncateToWidth(theme.fg("warning", said), width, "…")] : [];
 		const picker = this.pickerLine(width);
 		const editor = this.editor.render(width);
-		const help = truncateToWidth(theme.fg("dim", HELP), width, "…");
+		const help = truncateToWidth(theme.fg("dim", this.panel ? this.panel.hint() : HELP), width, "…");
 		const fixed = 1 + notice.length + 1 + editor.length + 1;
-		const body = this.body(width, Math.max(1, rows - fixed));
+		const height = Math.max(1, rows - fixed);
+		const body = this.panel ? this.panelBody(this.panel, width, height) : this.body(width, height);
 		return [header, ...body, ...notice, picker, ...editor, help];
 	}
 
@@ -516,6 +531,21 @@ class ChatView implements Component, Focusable {
 		const lines = this.linesOf(e, width);
 		if (notes.length === 0) return lines;
 		return [...lines, ...notes.flatMap((n) => noteLines(n.text, width, this.deps.theme))];
+	}
+
+	/** The panel's lines in the timeline's place, scrolled so the selected row is in view. */
+	private panelBody(panel: GroupPanel, width: number, height: number): string[] {
+		const { theme } = this.deps;
+		const lines = panel.lines();
+		const shown = lines.map((l) => {
+			const text = cleanLabel(l.text);
+			const row = l.selected ? theme.fg("accent", `▸ ${text}`) : l.dim ? theme.fg("dim", `  ${text}`) : `  ${text}`;
+			return truncateToWidth(row, width, "…");
+		});
+		const selected = lines.findIndex((l) => l.selected);
+		const start = selected < height ? 0 : selected - height + 1;
+		const out = shown.slice(start, start + height);
+		return [...out, ...Array<string>(Math.max(0, height - out.length)).fill("")];
 	}
 
 	private body(width: number, height: number): string[] {
@@ -590,6 +620,79 @@ class ChatView implements Component, Focusable {
 			this.notice = `加载更早的消息失败：${errorText(error)}`;
 		} finally {
 			this.loadingOlder = false;
+			this.deps.tui.requestRender();
+		}
+	}
+
+	// -------------------------------------------------------------- group panel
+
+	private openPanel(): void {
+		const { feed } = this.deps;
+		const peers = feed.tracker.peers();
+		const sessions: PanelSession[] = peers
+			.filter((p) => p.reg.mode !== "print")
+			.map((p) => {
+				const by = replacedBy(peers, p.reg.id);
+				const successor = by !== undefined ? feed.tracker.get(by) : undefined;
+				return {
+					id: p.reg.id,
+					label: displayName(p.reg),
+					state: p.state,
+					legacy: !(p.reg.caps?.includes(LEADER_CAP) ?? false),
+					...(by !== undefined ? { replacedBy: successor ? displayName(successor.reg) : by.replace(/-/g, "").slice(-8) } : {}),
+				};
+			});
+		// Nothing folds the roster while the user edits it: a save would find it moved on.
+		feed.holdFold = true;
+		this.panel = new GroupPanel(feed.roster.current(), feed.resolved(), sessions);
+	}
+
+	private closePanel(): void {
+		this.panel = undefined;
+		this.deps.feed.holdFold = false;
+	}
+
+	/** A key as the panel takes it; in the name prompt, any printable text is typed. */
+	private panelKey(data: string, panel: GroupPanel): PanelKey | undefined {
+		if (matchesKey(data, Key.up)) return "up";
+		if (matchesKey(data, Key.down)) return "down";
+		if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) return "enter";
+		if (matchesKey(data, Key.escape)) return "escape";
+		if (matchesKey(data, Key.backspace)) return "backspace";
+		if (data === " ") return "space";
+		if (panel.mode() === "naming") return /^[^\p{Cc}]+$/u.test(data) ? { text: data } : undefined;
+		if (data === "d" || data === "l") return data;
+		return undefined;
+	}
+
+	private onPanel(action: PanelAction): void {
+		if (action.kind === "close") this.closePanel();
+		else if (action.kind === "save") void this.savePanel(action);
+	}
+
+	/**
+	 * Write the roster the panel made, then remove the post directories it names (a dissolved
+	 * group, or a new one an older group left posts in). The roster first: a save refused because
+	 * the roster moved on must not have deleted anything.
+	 */
+	private async savePanel(action: Extract<PanelAction, { kind: "save" }>): Promise<void> {
+		const { feed, root } = this.deps;
+		const said = this.panel?.notice();
+		try {
+			const saved = await saveRoster(root, action.roster, action.expectedRev);
+			await feed.roster.refresh();
+			if (!saved.ok) {
+				this.openPanel();
+				this.notice = "名单刚在别处改过，已重新载入，请再改一次";
+				return;
+			}
+			for (const group of action.clear) await removeGroupDir(root, group);
+			this.openPanel();
+			this.notice = said ?? "已保存";
+			this.deps.refreshSoon();
+		} catch (error) {
+			this.notice = `保存失败：${errorText(error)}`;
+		} finally {
 			this.deps.tui.requestRender();
 		}
 	}
@@ -743,6 +846,7 @@ export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise
 				keybindings,
 				feed,
 				folder,
+				root,
 				send: (target, text, sentAt) =>
 					sendAsUser({
 						root,
