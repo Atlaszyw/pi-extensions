@@ -2379,7 +2379,7 @@ test("chat: the window folds a takeover into the roster", async () => {
 	}
 });
 
-test("chat: Ctrl+G creates a group and writes the roster", async () => {
+test("chat: clicking [组] creates a group and writes the roster", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
@@ -2389,19 +2389,26 @@ test("chat: Ctrl+G creates a group and writes the roster", async () => {
 		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "the window to list a and b as targets");
 		const aId = registrationOf(cwd, a.pid).id;
 		const bId = registrationOf(cwd, b.pid).id;
-		const keys = async (...parts) => {
-			for (const part of parts) {
-				chat.write(part);
-				await sleep(150);
-			}
+		/** A left click at a 1-based column and row: press, then release, as the terminal sends it. */
+		const click = async (col, row) => {
+			chat.write(`\x1b[<0;${col};${row}M`);
+			await sleep(30);
+			chat.write(`\x1b[<0;${col};${row}m`);
+			await sleep(200);
 		};
-		await keys("\x07");
-		await eventually(() => chat.screen().includes("+ 新建组"), 5000, "the group panel");
-		// No group yet: "+ 新建组" is the first row.
-		await keys("\r", "alpha", "\r");
+		await click(2, 1);
+		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
+		// No group yet: [+ 新建组] is the row under [关闭].
+		await click(4, 3);
+		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
+		chat.write("alpha");
+		await sleep(150);
+		chat.write("\r");
 		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
-		// Sessions are listed by name: a, then b. Tick a, then make b the leader (which ticks it).
-		await keys(" ", "\x1b[B", "l", "\r");
+		// Sessions are listed by name: a on row 3, b on row 4. Tick a's box; make b the leader with its star.
+		await click(4, 3);
+		await click(7, 4);
+		await click(4, 2);
 		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
 		await eventually(() => existsSync(rosterPath), 5000, "roster.json");
 		const roster = JSON.parse(readFileSync(rosterPath, "utf8"));
@@ -2409,14 +2416,25 @@ test("chat: Ctrl+G creates a group and writes the roster", async () => {
 		assert.equal(roster.groups.alpha.leader, bId);
 		assert.deepEqual(roster.groups.alpha.members.map((m) => m.id).sort(), [aId, bId].sort());
 		await waitForGroupLine(b, /group #alpha \(you lead it\)/);
-		// Back in the list, the group is a row of its own.
 		await eventually(() => chat.screen().includes("★ b"), 5000, "alpha in the list");
-		// Ctrl+G closes the panel again (with it open, Ctrl+C closes the panel, not the window).
-		await keys("\x07");
+		await click(2, 1);
 	} finally {
 		await chat.quit();
 		await a.stop();
 		await b.stop();
+	}
+});
+
+test("chat: no key opens the group panel", async () => {
+	const cwd = workdir();
+	const chat = chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("intercom ·"), 20000, "the window");
+		chat.write("\x07");
+		await sleep(1000);
+		assert.ok(!chat.screen().includes("[+ 新建组]"), "Ctrl+G does not open the panel");
+	} finally {
+		await chat.quit();
 	}
 });
 

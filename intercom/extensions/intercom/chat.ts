@@ -37,7 +37,8 @@ import type {
 
 import { DoorbellClient } from "./doorbell.ts";
 import { GROUP_LIMITS, listGroupKeys, listGroups, readGroupMessage, removeGroupDir } from "./groups.ts";
-import { GroupPanel, type PanelAction, type PanelKey, type PanelSession } from "./panel.ts";
+import { hitAt, lineHits, type Hit } from "./hits.ts";
+import { GroupPanel, type PanelAction, type PanelClick, type PanelLine, type PanelSegment, type PanelSession } from "./panel.ts";
 import { listLogDays, listLogKeys, logDay, readLogMessage } from "./log.ts";
 import { PeerTracker, scanPeers, timing, displayName } from "./peers.ts";
 import { LIMITS, loadSecret, openRoot } from "./store.ts";
@@ -71,7 +72,14 @@ const DAY_MS = 86_400_000;
 const LOG_FLOOR = "l:";
 const groupFloor = (group: string) => `g:${group}`;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · Ctrl+G 组 · Ctrl+C 退出";
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点顶栏的 [组] 管理组 · Ctrl+C 退出";
+/** The top bar's button that opens and closes the group panel, at its first columns. */
+const GROUP_BUTTON = "[组]";
+/** Panel rows are drawn this far in from the left edge. */
+const PANEL_INDENT = 2;
+
+/** What a click on the window can be for. */
+type WindowClick = { kind: "panel-toggle" } | { kind: "panel"; click: PanelClick };
 /** What a session advertises when it understands a group leader's control messages. */
 const LEADER_CAP = "leader-ctl";
 /**
@@ -402,8 +410,12 @@ class ChatView implements Component, Focusable {
 	private bodyRows = 1;
 	private readonly lineCache = new Map<string, string[]>();
 	private cacheWidth = 0;
-	/** The group panel (Ctrl+G), while it is open; it takes the timeline's place and every key. */
+	/** The group panel, while it is open; it takes the timeline's place. Driven by clicks only. */
 	private panel: GroupPanel | undefined;
+	/** The first panel line drawn (the wheel scrolls a panel taller than the window). */
+	private panelScroll = 0;
+	/** Where each clickable thing was drawn at the last render. */
+	private hits: Hit<WindowClick>[] = [];
 
 	constructor(deps: ViewDeps) {
 		this.deps = deps;
@@ -444,13 +456,7 @@ class ChatView implements Component, Focusable {
 		const kb = this.deps.keybindings;
 		// A notice answers the last key only; what this key does may set a new one.
 		this.notice = undefined;
-		if (matchesKey(data, Key.ctrl("g")) || (this.panel && kb.matches(data, "app.clear"))) {
-			if (this.panel) this.closePanel();
-			else this.openPanel();
-		} else if (this.panel) {
-			const key = this.panelKey(data, this.panel);
-			if (key !== undefined) this.onPanel(this.panel.handle(key));
-		} else if (kb.matches(data, "app.clear")) {
+		if (kb.matches(data, "app.clear")) {
 			if (this.editor.getText() === "") {
 				this.deps.exit();
 				return;
@@ -475,9 +481,22 @@ class ChatView implements Component, Focusable {
 	 * through to pi's own transcript behind the window; every other mouse event still goes to pi.
 	 */
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "click" && event.button === "left") {
+			const hit = hitAt(this.hits, event.x, event.y);
+			if (hit === undefined) return undefined;
+			this.notice = undefined;
+			if (hit.kind === "panel-toggle") {
+				if (this.panel) this.closePanel();
+				else this.openPanel();
+			} else if (this.panel) {
+				this.onPanel(this.panel.click(hit.click));
+			}
+			return { handled: true };
+		}
 		if (event.type !== "wheel" || !event.wheelDelta) return undefined;
 		this.notice = undefined;
-		this.scroll(event.wheelDelta);
+		if (this.panel) this.panelScroll = Math.max(0, this.panelScroll + event.wheelDelta);
+		else this.scroll(event.wheelDelta);
 		return { handled: true };
 	}
 
@@ -498,7 +517,9 @@ class ChatView implements Component, Focusable {
 				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");
 				return `${cleanLabel(r.label)} ${mark}`;
 			});
-		const header = headerLine(theme.bold(`intercom · ${this.deps.folder}`), sessions, width);
+		const button = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
+		const header = headerLine(`${button}  ${theme.bold(`intercom · ${this.deps.folder}`)}`, sessions, width);
+		this.hits = [{ row: 0, start: 0, end: Math.min(visibleWidth(GROUP_BUTTON), width), action: { kind: "panel-toggle" } }];
 		const said = this.notice ?? this.panel?.notice();
 		const notice = said ? [truncateToWidth(theme.fg("warning", said), width, "…")] : [];
 		const picker = this.pickerLine(width);
@@ -533,19 +554,34 @@ class ChatView implements Component, Focusable {
 		return [...lines, ...notes.flatMap((n) => noteLines(n.text, width, this.deps.theme))];
 	}
 
-	/** The panel's lines in the timeline's place, scrolled so the selected row is in view. */
+	/**
+	 * The panel's lines in the timeline's place, from `panelScroll` on (kept in range here), with a
+	 * click region for every button and row drawn. Body rows start at screen row 1, under the top bar.
+	 */
 	private panelBody(panel: GroupPanel, width: number, height: number): string[] {
-		const { theme } = this.deps;
 		const lines = panel.lines();
-		const shown = lines.map((l) => {
-			const text = cleanLabel(l.text);
-			const row = l.selected ? theme.fg("accent", `▸ ${text}`) : l.dim ? theme.fg("dim", `  ${text}`) : `  ${text}`;
-			return truncateToWidth(row, width, "…");
+		this.panelScroll = Math.min(this.panelScroll, Math.max(0, lines.length - height));
+		const shown = lines.slice(this.panelScroll, this.panelScroll + height);
+		const out = shown.map((line, i) => {
+			const segments = line.segments.map((seg) => ({ ...seg, text: cleanLabel(seg.text) }));
+			const toWindow = (seg: PanelSegment & { text: string }) =>
+				seg.click ? { text: seg.text, click: { kind: "panel", click: seg.click } as WindowClick } : { text: seg.text };
+			this.hits.push(...lineHits(1 + i, PANEL_INDENT, segments.map(toWindow), width, visibleWidth));
+			return truncateToWidth(`${" ".repeat(PANEL_INDENT)}${this.drawSegments(segments)}`, width, "…");
 		});
-		const selected = lines.findIndex((l) => l.selected);
-		const start = selected < height ? 0 : selected - height + 1;
-		const out = shown.slice(start, start + height);
 		return [...out, ...Array<string>(Math.max(0, height - out.length)).fill("")];
+	}
+
+	private drawSegments(segments: PanelLine["segments"]): string {
+		const { theme } = this.deps;
+		return segments
+			.map((seg) => {
+				if (seg.style === "button") return theme.fg("accent", seg.text);
+				if (seg.style === "accent") return theme.bold(theme.fg("accent", seg.text));
+				if (seg.style === "dim") return theme.fg("dim", seg.text);
+				return seg.text;
+			})
+			.join("");
 	}
 
 	private body(width: number, height: number): string[] {
@@ -645,6 +681,7 @@ class ChatView implements Component, Focusable {
 		// Nothing folds the roster while the user edits it: a save would find it moved on.
 		feed.holdFold = true;
 		this.panel = new GroupPanel(feed.roster.current(), feed.resolved(), sessions);
+		this.panelScroll = 0;
 	}
 
 	private closePanel(): void {
@@ -652,22 +689,19 @@ class ChatView implements Component, Focusable {
 		this.deps.feed.holdFold = false;
 	}
 
-	/** A key as the panel takes it; in the name prompt, any printable text is typed. */
-	private panelKey(data: string, panel: GroupPanel): PanelKey | undefined {
-		if (matchesKey(data, Key.up)) return "up";
-		if (matchesKey(data, Key.down)) return "down";
-		if (matchesKey(data, Key.enter) || matchesKey(data, Key.return)) return "enter";
-		if (matchesKey(data, Key.escape)) return "escape";
-		if (matchesKey(data, Key.backspace)) return "backspace";
-		if (data === " ") return "space";
-		if (panel.mode() === "naming") return /^[^\p{Cc}]+$/u.test(data) ? { text: data } : undefined;
-		if (data === "d" || data === "l") return data;
-		return undefined;
-	}
-
 	private onPanel(action: PanelAction): void {
 		if (action.kind === "close") this.closePanel();
 		else if (action.kind === "save") void this.savePanel(action);
+		else if (action.kind === "needName") this.submitName(this.editor.getText());
+	}
+
+	/** The group name typed into the input box: taken only when the panel accepts it; otherwise it stays to be fixed. */
+	private submitName(text: string): void {
+		const panel = this.panel;
+		if (!panel) return;
+		panel.submitName(text);
+		if (panel.mode() === "edit") this.editor.setText("");
+		else this.editor.setText(text);
 	}
 
 	/**
@@ -735,6 +769,12 @@ class ChatView implements Component, Focusable {
 	}
 
 	private submit(text: string): void {
+		// While the panel asks for a new group's name, Enter in the input box hands it the name.
+		if (this.panel?.mode() === "naming") {
+			this.submitName(text);
+			this.deps.tui.requestRender();
+			return;
+		}
 		if (text === "") return;
 		// A member chosen before it started over is reached in its new session.
 		const target = followTakeover(this.selected.target, this.deps.feed.resolved().redirects);
