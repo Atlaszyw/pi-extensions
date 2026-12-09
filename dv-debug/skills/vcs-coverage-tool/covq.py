@@ -361,8 +361,9 @@ def el_notes(shown, vdb, n_entries, dropped):
     if k == n_entries:
         codes = [code for _, code, _ in dropped]
         most = collections.Counter(codes).most_common(1)[0][0]
+        first = next((e, d) for e, c, d in dropped if c == most)
         out.append("%s: none of its %d entries excluded anything (mostly: %s)"
-                   % (shown, n_entries, DROP_REASONS[most]))
+                   % (shown, n_entries, _drop_reason(most, first[0], first[1])))
     else:
         out.append("%s: %d of %d entries excluded nothing; `covq remap %s %s` shows what they map to now"
                    % (shown, k, n_entries, vdb, shown))

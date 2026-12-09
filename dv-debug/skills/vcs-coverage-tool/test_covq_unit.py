@@ -368,6 +368,30 @@ class Notes(unittest.TestCase):
                          "w.el: none of its 2 entries excluded anything "
                          "(mostly: no CHECKSUM line: pynpi ignores such entries, URG still applies them)")
 
+    def test_el_notes_all_failed_stale_checksum_values(self):
+        dropped = [(self.e22, "stale_checksum", ("1 2", "3 4")), (self.e23, "stale_checksum", ("1 2", "3 4"))]
+        lines = covq.el_notes("w.el", "v", 2, dropped)
+        self.assertEqual(lines[-1],
+                         "w.el: none of its 2 entries excluded anything "
+                         "(mostly: CHECKSUM stale (file 1 2, design 3 4): RTL changed since the waiver was written)")
+
+    def test_el_notes_all_failed_no_instance_scope(self):
+        dropped = [(self.e22, "no_instance", None), (self.e23, "no_instance", None)]
+        lines = covq.el_notes("w.el", "v", 2, dropped)
+        self.assertTrue(lines[-1].endswith("(mostly: no instance covfix.u_dut in the vdb)"))
+
+    def test_el_notes_all_failed_has_no_placeholders(self):
+        for dropped in ([
+            (self.e22, "stale_checksum", ("1 2", "3 4")),
+            (self.e23, "stale_checksum", ("1 2", "3 4")),
+        ], [
+            (self.e22, "no_instance", None),
+            (self.e23, "no_instance", None),
+        ]):
+            for line in covq.el_notes("w.el", "v", 2, dropped):
+                self.assertNotIn("{", line)
+                self.assertNotIn("}", line)
+
     def test_el_notes_truncation(self):
         dropped = [(self.e22, "no_item", None)] * 25
         lines = covq.el_notes("w.el", "v", 25, dropped)
