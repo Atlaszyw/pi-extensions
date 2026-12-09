@@ -15,6 +15,7 @@ import hashlib
 import os
 import re
 import sys
+import tempfile
 
 EXIT_USAGE = 1
 EXIT_NOT_FOUND = 2
@@ -517,6 +518,83 @@ def _instances(db, scopes):
         stack.extend(reversed(_c(h, "instance_handles") or []))
 
 
+def scope_instances(db, e):
+    """Instance full names an .el entry's scope covers: [scope] for an existing
+    INSTANCE, [] for a missing one, every def_name()==scope instance for MODULE,
+    or None (walk everything) for covergroup / no scope."""
+    if e.scope_kind == "INSTANCE":
+        h = _c(db, "handle_by_name", e.scope)
+        return [e.scope] if h and str(_c(h, "full_name")) == e.scope else []
+    if e.scope_kind == "MODULE":
+        return [fn for fn, h in _instances(db, []) if str(_c(h, "def_name")) == e.scope]
+    return None
+
+
+def ref_line(t, leaf):
+    """The non-// lines pynpi saves for leaf alone, or None when the leaf cannot
+    be excluded on its own (some container line leaves)."""
+    _c(t, "unload_exclusion")
+    if _c(leaf.handle, "set_status_excluded", t, 1) != 1:
+        return None
+    fd, tmp = tempfile.mkstemp(suffix=".el")
+    os.close(fd)
+    try:
+        if _c(t, "save_exclude_file", tmp, "w") != 1:
+            return None
+        with open(tmp, encoding="utf-8") as fh:
+            return [ln.rstrip() for ln in fh if not ln.startswith("//")]
+    finally:
+        _c(t, "unload_exclusion")
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _el_drop_reason(db, t, e, instances):
+    if e.checksum is None:
+        return "no_checksum", None
+    if instances == []:
+        return ("no_instance" if e.scope_kind == "INSTANCE" else "no_module"), None
+    if e.metric is None:
+        return "unknown", None
+    for lf in walk(db, t, instances, [e.metric]):
+        ref = ref_line(t, lf)
+        if not ref or not ref[0].startswith("CHECKSUM:"):
+            continue
+        q = el_quoted(ref[0])
+        new = q[0] if q else None
+        return ("stale_checksum", (e.checksum, new)) if new != e.checksum else ("no_item", None)
+    return "no_item", None
+
+
+def check_el(db, t, path):
+    """(entries, dropped) for an .el file: each entry is loaded alone and counted
+    against the vdb; dropped holds (ElEntry, code, detail) for the entries that
+    exclude nothing."""
+    with open(path, encoding="utf-8") as fh:
+        header, entries = parse_el(fh.read())
+    dropped = []
+    for e in entries:
+        _c(t, "unload_exclusion")
+        fd, tmp = tempfile.mkstemp(suffix=".el")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(entry_el_text(header, e))
+        try:
+            _c(t, "load_exclude_file", tmp)
+            instances = scope_instances(db, e)
+            count = 0
+            if instances != []:
+                metrics = [e.metric] if e.metric else list(METRICS)
+                count = sum(1 for lf in walk(db, t, instances, metrics) if lf.status == "excluded")
+            if count == 0:
+                dropped.append((e,) + _el_drop_reason(db, t, e, instances))
+        finally:
+            _c(t, "unload_exclusion")
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    _c(t, "unload_exclusion")
+    return entries, dropped
+
+
 def merge(tests):
     """One test handle for the selection: the test itself, or the merge of
     all. merge_test rewrites its first argument: the originals are not used
@@ -528,15 +606,21 @@ def merge(tests):
     return t
 
 
-def prepare(tests, els=()):
-    """The one test handle the statuses are read from: the selected tests
-    merged, with the exclusion files loaded."""
+def prepare(db, tests, els=(), vdb=""):
+    """The one test handle the statuses are read from: the selected tests merged,
+    with the exclusion files checked entry by entry (a '# note:' per entry that
+    excludes nothing) and then loaded."""
     if not tests:
         die(EXIT_NOT_FOUND, "the vdb has no tests")
     t = merge(tests)
-    for el in els:
-        if _c(t, "load_exclude_file", el) != 1:
-            die(EXIT_USAGE, "could not load exclusion file %s" % el)
+    for shown, path in els:
+        entries, dropped = check_el(db, t, path)
+        for line in el_notes(shown, vdb, len(entries), dropped):
+            note(line)
+    _c(t, "unload_exclusion")
+    for shown, path in els:
+        if _c(t, "load_exclude_file", path) != 1:
+            die(EXIT_USAGE, "could not load exclusion file %s" % shown)
     return t
 
 
@@ -642,7 +726,7 @@ def cmd_tests(db, a):
 
 
 def _leaves(db, a):
-    return walk(db, prepare(select_tests(db, a.test_names), a.el_paths), a.scope, a.metrics)
+    return walk(db, prepare(db, select_tests(db, a.test_names), a.els, a.vdb), a.scope, a.metrics)
 
 
 def read_ids(path):
@@ -665,7 +749,7 @@ def hits(db, a):
             for k, cnt in assert_success(db, x, a.scope).items():
                 if cnt > 0:
                     per_assert.setdefault(k, []).append(n)
-    t = prepare(tests, a.el_paths)
+    t = prepare(db, tests, a.els, a.vdb)
     out = []
     for lf in walk(db, t, a.scope, a.metrics):
         if lf.status != "covered":
@@ -729,8 +813,17 @@ def cmd_exclude(db, a):
         die(EXIT_USAGE, "%s exists and was not written by covq (no %s); give a new file" % (a.out, os.path.basename(side)))
     if any(os.path.realpath(p) != out for p in a.el_paths):
         die(EXIT_USAGE, "--el may only name the --out file itself")
-    # an existing (covq-written) OUT is always loaded first, so its exclusions are kept
-    t = prepare(select_tests(db, a.test_names), [out] if os.path.exists(out) else [])
+    # the existing (covq-written) OUT is checked and then loaded first, so its
+    # exclusions are kept; a stale OUT is refused rather than silently rewritten
+    t = prepare(db, select_tests(db, a.test_names), [], a.vdb)
+    if os.path.exists(out):
+        entries, dropped = check_el(db, t, out)
+        if dropped:
+            for line in el_notes(a.out, a.vdb, len(entries), dropped):
+                note(line)
+            die(EXIT_USAGE, "%s has entries that exclude nothing in this vdb (above); rewriting it would drop them: run `covq remap VDB OUT`, then exclude into a new --out" % a.out)
+        if _c(t, "load_exclude_file", out) != 1:
+            die(EXIT_USAGE, "could not load exclusion file %s" % a.out)
     leaves = dict((lf.id, lf) for lf in walk(db, t, a.scope, a.metrics))
     missing = [i for i, _ in want if i not in leaves]
     if missing:
@@ -767,7 +860,7 @@ ASSERT_KIND = {"npiCovAssert": "assert", "npiCovCoverProperty": "cover_property"
 
 
 def cmd_asserts(db, a):
-    t = prepare(select_tests(db, a.test_names), a.el_paths)
+    t = prepare(db, select_tests(db, a.test_names), a.els, a.vdb)
 
     def rows():
         for lf in walk(db, t, a.scope, ["assert"]):
@@ -998,11 +1091,13 @@ def check_filters(a):
             if not a.test_names:
                 die(EXIT_USAGE, "--tests %s names no test" % a.tests)
         a.el_paths = []
+        a.els = []
         for el in a.el:
             path = user_path(el)
             if not os.path.isfile(path):
                 die(EXIT_NOT_FOUND, "no such exclusion file: %s" % el)
             a.el_paths.append(path)
+            a.els.append((el, path))
 
 
 DB_COMMANDS = {"tests": cmd_tests, "items": cmd_items, "summary": cmd_summary,

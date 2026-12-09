@@ -187,6 +187,45 @@ urg -dir $T/v.vdb -elfile $T/flow.el -format text -report $T/r -log $T/urg.log >
 urg -dir $T/v.vdb -elfile $T/m.el -format text -report $T/r2 -log $T/urg2.log >/dev/null 2>&1 && pass || fail "urg accepts the merged-tests el"
 rm -rf $T
 
+# ---- stale waiver entries: each entry that excludes nothing is a '# note:', the table is pynpi's
+T=$(mktemp -d)
+$Q items $V --holes --metric line,tgl > $T/h.tsv
+{ printf 'id\treason\n'; row 'NR>1 && (($2=="line" && $3=="covfix.u_dut" && $5==34) || ($2=="tgl" && $3=="covfix.u_dut" && $6=="tied") || ($2=="line" && $3=="covfix.u_dut.g[0].u_leaf")) {print $1"\twaiver test"}' < $T/h.tsv; } > $T/r.tsv
+expect_row "el test waiver" $'excluded\t4' $Q exclude $V --ids $T/r.tsv --out $T/ok.el
+notes() { "$@" 2>/dev/null | grep '^# note: '; }
+[ -z "$(notes $Q summary $V --el $T/ok.el)" ] && pass || fail "a valid el gives no note"
+awk '{l[NR]=$0} END{for(i=1;i<=NR;i++){s=l[i]; if(s ~ /^CHECKSUM/ && l[i+1]=="INSTANCE: covfix.u_dut") sub(/"[0-9]+ /,"\"1111111111 ",s); print s}}' $T/ok.el > $T/stale.el
+L=$(grep -n "y = 2'd2;" $T/stale.el | cut -d: -f1)
+notes $Q summary $V --el $T/stale.el | grep -qF "# note: $T/stale.el:$L excluded nothing: Block" && pass || fail "stale block noted with its line"
+notes $Q summary $V --el $T/stale.el | grep -qF 'CHECKSUM stale (file 1111111111' && pass || fail "stale reason"
+notes $Q summary $V --el $T/stale.el | grep -qF "$T/stale.el: 3 of 4 entries excluded nothing" && pass || fail "stale count"
+expect_row "table is what pynpi applied" $'line\t61\t65\t93.8' $Q summary $V --el $T/stale.el --metric line
+expect_exit "notes keep exit 0" 0 $Q summary $V --el $T/stale.el
+grep -v '^CHECKSUM' $T/ok.el > $T/nosum.el
+notes $Q summary $V --el $T/nosum.el | grep -qF "none of its 4 entries excluded anything (mostly: no CHECKSUM line" && pass || fail "no-checksum file"
+{ cat $T/ok.el; awk 'p!="" && $0=="INSTANCE: covfix.u_dut" {getline b; if (b ~ /^Block/) {print p; exit}} {p = /^CHECKSUM/ ? $0 : ""}' $T/ok.el; echo 'INSTANCE: covfix.u_dut'; echo 'Block 99 "1" "nosuch = 1;"'; } > $T/unknown.el
+notes $Q summary $V --el $T/unknown.el | grep -qF 'nosuch = 1;" (INSTANCE covfix.u_dut): CHECKSUM matches but the item no longer exists' && pass || fail "missing item"
+sed 's/^INSTANCE: covfix.u_dut.g\[0\].u_leaf$/INSTANCE: covfix.u_nope/' $T/ok.el > $T/noinst.el
+notes $Q summary $V --el $T/noinst.el | grep -qF 'no instance covfix.u_nope in the vdb' && pass || fail "missing instance"
+sed 's/^INSTANCE: covfix.u_dut.g\[0\].u_leaf$/MODULE: covfix_leaf/' $T/ok.el > $T/mod.el
+[ -z "$(notes $Q summary $V --el $T/mod.el)" ] && pass || fail "module scope applies, no note"
+# readers of saved tables skip the notes
+$Q items $V --el $T/nosum.el > $T/a.tsv; $Q items $V > $T/b.tsv
+expect_exit "delta reads a table with notes" 0 $Q delta $T/a.tsv $T/b.tsv
+expect_exit "hits --ids reads a table with notes" 0 $Q hits $V --ids $T/a.tsv
+# Review Focus 1: no note left over in the server; 5: one note per line for a repeated --el
+[ -z "$(notes $Q summary $V)" ] && pass || fail "no note leaks into the next call"
+[ "$(notes $Q summary $V --el $T/stale.el --el $T/stale.el | wc -l)" -eq "$(notes $Q summary $V --el $T/stale.el | wc -l)" ] && pass || fail "repeated --el, notes once"
+# Review Focus 4: 200 entries (the 4 of ok.el, 50 times) checked quickly
+awk 'BEGIN{n=0} /^\/\//{print; next} {b[++n]=$0} END{for(k=0;k<50;k++) for(i=1;i<=n;i++) print b[i]}' $T/ok.el > $T/big.el
+s=$(date +%s); $Q summary $V --el $T/big.el >/dev/null; [ $(( $(date +%s) - s )) -lt 10 ] && pass || fail "200-entry waiver under 10 s"
+# exclude refuses to rewrite its own --out with stale entries
+cp $T/stale.el $T/st.el; cp $T/ok.el.reasons.tsv $T/st.el.reasons.tsv; cp $T/st.el $T/st.bak
+expect_exit "exclude refuses a stale --out" 1 $Q exclude $V --ids $T/r.tsv --out $T/st.el
+cmp -s $T/st.el $T/st.bak && pass || fail "refused --out untouched"
+$Q exclude $V --ids $T/r.tsv --out $T/st.el 2>&1 >/dev/null | grep -qF 'covq remap' && pass || fail "refusal points to remap"
+rm -rf $T
+
 # ---- fsdbq's background server runs covq too: one license; daemon and direct agree
 for c in "tests $V" "summary $V --tests t_a" "items $V --holes --metric line,branch" "asserts $V" "grade $V" \
          "hits $V --tests t_b" "tests /nonexistent.vdb" "items $V --metric bogus" "summary $V --tests nosuch"; do

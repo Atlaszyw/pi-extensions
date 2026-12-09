@@ -103,7 +103,15 @@ header, two fields per row). It refuses, and writes nothing, when:
 - the `--ids` file has another header or other columns, or a reason is empty;
 - an item is covered in the selected tests (only holes are excluded);
 - `--out` exists without its `.reasons.tsv` (a project's file);
-- `--el` names any file but `--out`.
+- `--el` names any file but `--out`;
+- `--out` has entries that exclude nothing in this vdb (`remap` first, then exclude into a new `--out`).
+
+Every `--el` is checked entry by entry, and the ones that exclude nothing are listed as
+`# note: <file>:<line> excluded nothing: …` before the table; the table is what pynpi actually
+applied. pynpi silently drops three kinds of entries — no `CHECKSUM` line, a `CHECKSUM` that no
+longer matches the build, and an entry or instance that no longer exists — and URG still honors
+the first two, so the note is the only signal. When such a note appears, do not take covq's
+numbers as sign-off numbers: go by URG, or migrate the waiver (`remap`).
 
 To append, call `exclude` again with the same `--out`: the existing file is loaded first, so its
 exclusions and reasons are kept. An excluded item that a later test hits stays `excluded` with
@@ -117,5 +125,6 @@ exclusions and reasons are kept. An excluded item that a later test hits stays `
 | Reading a URG-merged vdb (`urg -dbname`) for `hits`/`grade` | the simulation's own vdb: URG merging keeps one test |
 | Treating `uncoverable` as a hole | holes are `--holes` (status `uncovered`) |
 | Writing exclusions into the project's `.el` | `exclude --out <flow>.el` |
+| Taking covq's numbers as sign-off while an `excluded nothing` note is present | go by URG, then migrate or fix the waiver |
 
 Exit codes: 1 = usage, 2 = not found (vdb, test, scope, id), 3 = Verdi/pynpi unavailable.
