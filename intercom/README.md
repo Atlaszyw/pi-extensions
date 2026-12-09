@@ -140,6 +140,18 @@ leader 用 `intercom_group({ action: "rename_member", member: "b", name: "tester
 
 控制消息和普通消息一样写一份 `log/` 副本，聊天窗口的时间线里显示为 `a → b  [rename]  tester`。
 
+### leader 让组员重开：`new_member`
+
+leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读 docs/plan.md，然后……" })` 让组员清空上下文、开一个新会话（相当于在它的窗格里打 `/new`），`message` 是新会话的第一条指令，可以不带。检查和 `rename_member` 一样；组员核对通过后：
+
+- **空闲就马上重开，在忙就等这一轮结束**，不打断。leader 的工具结果会说是哪种（`it starts over now`、`it is busy, so it starts over when its current turn ends`、不在线时 `it starts over when it resumes (within 1 hour)`）。批处理的 `pi -p` 不重开；发出超过 1 小时的请求不执行。
+- **决定重开之后，旧会话不再收信。** 这期间到的消息（例如 leader 紧接着发的指令）留在收件箱里，归新会话；只有旧会话这一轮正在等的 `ask` 回复照常收下。
+- **新会话接班。** 名字、组员身份都带过去，leader 按原来的名字、完整 id 或短 id 都还找得到它（没起名字的组员换了 id，原来的短 id 也照样转到新会话）；旧会话收件箱里没处理的消息也移给新会话。第一条指令按 leader 的消息送到，新会话马上开始干活。组员窗格里提示 `this session took over b in group #alpha`。
+- **你自己在组员窗格里打 `/new` 也一样接班**，留在组里；`/fork`、`/resume` 不接班。
+- 旧会话还在，可以 resume，但它**已经不在组里**了（发帖会被告知不在组里）。想让它回来，在面板里把它重新勾进组：那时它以自己的身份入组，不会再被换成接班的会话。
+
+接班靠注册里的两条记录：新会话写 `predecessor`（我接替了谁），同一个 pi 进程顺手在旧会话的注册里写 `successor`（谁接替了我），都带上当时名单的版本号 `rev`。别的会话按文件名重读旧注册，下一次扫描（最多一次心跳）就能找到新会话，不受 NFS 列目录滞后的影响。名单本身不用改；聊天窗口开着时会顺手把名单里的旧 id 换成新的。
+
 ## 聊天窗口
 
 一个全屏窗口：整个文件夹里的往来放在同一条时间线上，并且让你直接给会话下指令。
@@ -237,7 +249,7 @@ zellij run -n chat -- pi --no-session --intercom-chat
 
 intercom 认的是 pi 的**会话**，不是进程：
 
-- **id** 就是 pi 的 session id。`pi -c`、`pi --resume`、`/resume` 恢复同一个会话时 id 不变，收件箱也跟着它，离线期间别人发来的消息在恢复后照常收到。`/new`、`/fork` 会得到新的 id，也就是一个新的身份。
+- **id** 就是 pi 的 session id。`pi -c`、`pi --resume`、`/resume` 恢复同一个会话时 id 不变，收件箱也跟着它，离线期间别人发来的消息在恢复后照常收到。`/new`、`/fork` 会得到新的 id，也就是一个新的身份；只有一个例外：组员 `/new` 时，新会话接替它在组里的位置、名字和收件箱（见“组和 leader”）。
 - **名字**就是 pi 的会话名（`/intercom name`、`/name`、`pi --name`），写在会话文件里，恢复后还在，所以恢复后别人仍能按原来的名字找到它。没起名字的会话显示为 id 末尾的 8 个字符（随机段，不是开头的时间戳），这一截不随主机变化：在 LSF 上从另一个节点恢复，名字和地址都不变；同时启动的两个会话也不会显示成同一个。
 - **会话会自己改名。** 同一文件夹里还有别的会话在工作时（没有退出的都算），每一轮开始时系统提示里有一段 `<intercom>`，告诉模型本会话现在叫什么（或者还没有名字）。一个会话单独工作时没有这一段，也不会被提示改名，pi 照旧用第一句话标识它（`/resume` 列表、终端标题）。模型知道了自己的角色或任务、或者角色变了，就用 `intercom rename` 改成一个简短的角色名（例如 `planner`、`reviewer`、`sim-runner`），你那边弹出一条 `session renamed: exec-a → reviewer`。你起的名字也可能被它改掉：会话之间靠 id 找人，名字只是给人看的标签。想换回来，随时 `/intercom name`。已经发出的消息上还是发送时的名字，聊天窗口里的旧消息不跟着改。
 - **进程**只用来识别“同一个会话是不是在两处同时打开”：每个 pi 进程有自己的 owner 标记，以最后启动的进程为准，旧进程停止收信并给出提示。进程号、主机名都只用来显示。

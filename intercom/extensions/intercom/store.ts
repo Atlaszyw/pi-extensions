@@ -492,6 +492,28 @@ export async function claimMessage(root: string, id: string, msgId: string, owne
 	return "bad";
 }
 
+/**
+ * Move every pending message (what listInbox lists as ready) from one session's inbox into
+ * another's, by rename within the inbox root. Claimed and temporary files stay where they are.
+ * Returns how many moved.
+ */
+export async function adoptInbox(root: string, fromId: string, toId: string): Promise<number> {
+	const { ready } = await listInbox(root, fromId);
+	if (ready.length === 0) return 0;
+	await ensureDir(inboxDir(root, toId));
+	let moved = 0;
+	for (const msgId of ready) {
+		try {
+			await rename(messagePath(root, fromId, msgId), messagePath(root, toId, msgId));
+			moved++;
+		} catch (error) {
+			// Claimed or cleaned up meanwhile.
+			if (errno(error) !== "ENOENT") throw error;
+		}
+	}
+	return moved;
+}
+
 export async function finishMessage(root: string, id: string, msgId: string, owner: string): Promise<void> {
 	await unlink(claimedPath(root, id, msgId, owner)).catch((error: unknown) => {
 		if (errno(error) !== "ENOENT") throw error;

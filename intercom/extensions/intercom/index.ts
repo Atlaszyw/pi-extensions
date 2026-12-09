@@ -30,6 +30,9 @@ import { USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
 import { WAKE } from "./wake.ts";
 import {
+	adoptInbox,
+	finishMessage,
+	isLink,
 	loadSecret,
 	newOwner,
 	openRoot,
@@ -59,6 +62,18 @@ const REPLIED_ENTRY = "intercom-replied";
 const CONTROL_ENTRY = "intercom-control";
 /** What a session that understands group leaders' control messages advertises. */
 const LEADER_CAP = "leader-ctl";
+/** A session that took another over after /new: the session record keeps the link for resumes. */
+const PREDECESSOR_ENTRY = "intercom-predecessor";
+/** The internal command a leader's new_member runs in the member: tools cannot start a new session. */
+const RESET_COMMAND = "intercom-new";
+/** Process-wide, like OWNER_KEY: what a session that /new replaced left for the one replacing it. */
+const HANDOFF_KEY = Symbol.for("pi-intercom-lite.handoff");
+
+interface Handoff {
+	fromId: string;
+	name?: string;
+	root: string;
+}
 const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
 const ASK_RESTORE_MS = 24 * 3600_000;
@@ -123,6 +138,8 @@ interface State {
 	groups?: GroupChat;
 	/** The last good roster.json: which group the user put each session in, and who leads it. */
 	roster: RosterCache;
+	/** The group leader asked this session to start over; done when it is idle. */
+	pendingReset?: { id: string; from: Message["from"]; text: string };
 	/**
 	 * When this session last asked pi for a turn (a point-to-point wake, a catch-up, a group
 	 * digest); cleared by agent_start. pi can still report idle between the request and the
@@ -387,6 +404,9 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 		refreshStatus(s);
 		return "done";
 	}
+	// About to start over: anything else is for the new session, which takes over this inbox.
+	// Throwing puts the file back; only the reply this turn is blocked on still gets through.
+	if (s.pendingReset) throw new Error("this session is about to start over; the message waits for the new session");
 
 	if (msg.kind === "ask") s.pending.add(msg, Date.now());
 	const late = msg.kind === "reply";
@@ -676,7 +696,57 @@ async function handleControl(s: State, msg: Message): Promise<"done"> {
 		notify(s.ctx, `leader ${who} renamed this session: ${old} → ${checked.name}`);
 		refreshStatus(s);
 	}
+	if (msg.op === "new") {
+		if (s.reg.mode === "print") {
+			notify(s.ctx, `intercom ignored a new request from ${who}: a batch run cannot start over`, "error");
+			return "done";
+		}
+		s.pendingReset = { id: msg.id, from: msg.from, text: msg.text };
+		// Settled now, not after this returns: the switch must not leave this request in the
+		// inbox for the new session to take over and run again.
+		await finishMessage(s.root, s.selfId, msg.id, s.owner).catch((error: unknown) => reportError(s, error));
+		if (!s.running && s.ctx.isIdle()) requestReset(s);
+		else notify(s.ctx, `leader ${who} asked this session to start over; it starts over when this turn ends`);
+	}
 	return "done";
+}
+
+/** Run the start-over command; pi dispatches it as if typed, which a tool or a receiver cannot do. */
+function requestReset(s: State): void {
+	if (s.stopped || !s.pendingReset) return;
+	s.pi.sendUserMessage(`/${RESET_COMMAND}`, { expandPromptTemplates: true });
+}
+
+/**
+ * The new session takes over the old one's place after a /new — a leader's new_member, or the
+ * user's own /new in a member's pane: the old id's roster seat, its name, and the mail left in its
+ * inbox. Only when the old session is a group member as the roster resolves now.
+ */
+async function takeSeat(s: State, handoff: Handoff): Promise<void> {
+	if (handoff.root !== s.root || handoff.fromId === s.selfId) return;
+	const roster = s.roster.current();
+	const seat = membershipOf(resolveRoster(roster, groupPeers(s)), handoff.fromId);
+	if (!seat) return;
+	const link = { id: handoff.fromId, rev: roster.rev };
+	s.pi.appendEntry(PREDECESSOR_ENTRY, link);
+	if (handoff.name) s.pi.setSessionName(handoff.name);
+	await writeReg(s.session, { predecessor: link, ...(handoff.name ? { name: handoff.name } : {}) });
+	// The old registration is this process's too (the old session exited in it a moment ago):
+	// naming the successor there lets others find it by a file they already read by name.
+	try {
+		const prev = await readRegistration(s.root, handoff.fromId);
+		if (prev !== "missing" && prev !== "invalid" && prev.reg.owner === s.owner) {
+			await writeRegistration(s.root, { ...prev.reg, successor: { id: s.selfId, rev: roster.rev }, beat: prev.reg.beat + 1 });
+		}
+	} catch (error) {
+		reportError(s, error);
+	}
+	try {
+		await adoptInbox(s.root, handoff.fromId, s.selfId);
+	} catch (error) {
+		reportError(s, error);
+	}
+	notify(s.ctx, `this session took over ${handoff.name ?? shortId(handoff.fromId)} in group #${seat.group}`);
 }
 
 /** Ids of intercom messages already written into this session's record. */
@@ -724,6 +794,7 @@ function restoreFromHistory(s: State): void {
 		const data = entry.data as { id?: unknown; replyTo?: unknown } | undefined;
 		if (entry.customType === REPLY_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
 		if (entry.customType === CONTROL_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
+		if (entry.customType === PREDECESSOR_ENTRY && isLink(entry.data)) s.reg.predecessor = { id: entry.data.id, rev: entry.data.rev };
 		if (entry.customType === REPLIED_ENTRY && typeof data?.replyTo === "string") s.pending.answered(data.replyTo);
 	}
 }
@@ -858,6 +929,7 @@ function groupHost(s: State): GroupHost {
 		// a turn. Checked in this order so a replaced session never touches its stale ctx.
 		idle: () =>
 			!s.stopped &&
+			!s.pendingReset &&
 			!s.running &&
 			s.ctx.isIdle() &&
 			!(s.wakeAt !== undefined && Date.now() - s.wakeAt < WAKE_IN_FLIGHT_MS),
@@ -891,6 +963,7 @@ async function startRuntime(
 	ctx: ExtensionContext,
 	session: Session,
 	reason: "startup" | "reload" | "new" | "resume" | "fork",
+	handoff?: Handoff,
 ): Promise<void> {
 	const env = process.env;
 	const rootResult = await openRoot(ctx.cwd, env);
@@ -1024,6 +1097,7 @@ async function startRuntime(
 	// full period away otherwise.
 	await refreshPeers(s);
 	await refreshRoster(s);
+	if (reason === "new" && handoff) await takeSeat(s, handoff);
 	if (s.stopped) return;
 	s.receiver.start();
 	s.groups.start();
@@ -1053,7 +1127,7 @@ interface ToolParams {
 }
 
 interface GroupToolParams {
-	action: "members" | "post" | "read" | "rename_member";
+	action: "members" | "post" | "read" | "rename_member" | "new_member";
 	message?: string;
 	member?: string;
 	name?: string;
@@ -1091,6 +1165,23 @@ async function renameMember(s: State, member: string, input: string): Promise<Gr
 			? `Asked ${target.label} to rename itself to ${checked.name}.`
 			: `Asked ${target.label} to rename itself to ${checked.name}; it is not running, so it renames itself when it resumes (within 1 hour).`;
 	return { text, details: { action: "rename_member", member: target.peer.reg.id, name: checked.name, delivery: sent.path } };
+}
+
+/** A leader starts a member over: the member's extension runs /new once its turn ends. */
+async function newMember(s: State, member: string, kickoff: string | undefined): Promise<GroupResult> {
+	const target = await leaderTarget(s, member);
+	if (!target.ok) return { text: target.error, details: { action: "new_member", error: true }, isError: true };
+	const sent = await sendControl(s, target.peer, "new", { text: kickoff ?? "" });
+	const when =
+		target.peer.state !== "online"
+			? "it is not running, so it starts over when it resumes (within 1 hour)."
+			: target.peer.reg.status === "busy"
+				? "it is busy, so it starts over when its current turn ends."
+				: "it starts over now.";
+	return {
+		text: `Asked ${target.label} to start over; ${when} It keeps its name and its place in #${target.group}.`,
+		details: { action: "new_member", member: target.peer.reg.id, delivery: sent.path },
+	};
 }
 
 /**
@@ -1344,6 +1435,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 			"members: the group, its leader and members. post: broadcast a message to the group. " +
 			"read: unread posts, or with history the last N posts. " +
 			"rename_member (the group's leader only): give a member a new name. " +
+			"new_member (the group's leader only): start a member over in a fresh session, with an optional first instruction; it keeps its name and its place in the group. " +
 			"The post body limit is 16 KiB; write longer content into a file in the project and post its path.",
 		promptSnippet: "Broadcast to and read the group your user put this session in (members, post, read)",
 		promptGuidelines: [
@@ -1353,13 +1445,13 @@ function install(pi: ExtensionAPI, session: Session): void {
 			"Keep group posts short; write longer content into a file in the project and post its path.",
 		],
 		parameters: Type.Object({
-			action: StringEnum(["members", "post", "read", "rename_member"] as const, {
+			action: StringEnum(["members", "post", "read", "rename_member", "new_member"] as const, {
 				description:
 					"members: the group and its leader. post: broadcast a message to the group. read: unread posts, or with history the latest ones. " +
-					"rename_member: (leader only) rename a member.",
+					"rename_member: (leader only) rename a member. new_member: (leader only) start a member over in a fresh session.",
 			}),
-			message: Type.Optional(Type.String({ description: "Post body, for post." })),
-			member: Type.Optional(Type.String({ description: "For rename_member: the member's name, id, or short id." })),
+			message: Type.Optional(Type.String({ description: "Post body, for post; for new_member, the first instruction of the fresh session." })),
+			member: Type.Optional(Type.String({ description: "For rename_member and new_member: the member's name, id, or short id." })),
 			name: Type.Optional(
 				Type.String({ description: "For rename_member: the new name, a short role name with no spaces, at most 32 characters." }),
 			),
@@ -1401,6 +1493,10 @@ function install(pi: ExtensionAPI, session: Session): void {
 						if (!p.member) return need("rename_member needs member.");
 						if (!p.name) return need("rename_member needs name.");
 						r = await renameMember(s, p.member, p.name);
+						break;
+					case "new_member":
+						if (!p.member) return need("new_member needs member.");
+						r = await newMember(s, p.member, p.message);
 						break;
 					default:
 						return need(`unknown action: ${String(p.action)}`);
@@ -1472,6 +1568,38 @@ function install(pi: ExtensionAPI, session: Session): void {
 		},
 	});
 
+	pi.registerCommand(RESET_COMMAND, {
+		description: "Start this session over because its group leader asked (used by intercom)",
+		handler: async (_args, ctx) => {
+			const s = session.current;
+			if (!s || s.stopped || !s.pendingReset) {
+				notify(ctx, "nothing to start over");
+				return;
+			}
+			const pending = s.pendingReset;
+			s.pendingReset = undefined;
+			const root = s.root;
+			await ctx.waitForIdle();
+			await ctx.newSession({
+				parentSession: ctx.sessionManager.getSessionFile(),
+				withSession: async (next) => {
+					if (!pending.text.trim()) return;
+					// The first instruction goes through the new session's inbox like any message
+					// from its leader: worded as the leader's, deduplicated, kept if it is busy.
+					await writeMessage(root, {
+						v: 1,
+						id: randomUUID(),
+						kind: "send",
+						from: pending.from,
+						to: next.sessionManager.getSessionId(),
+						text: pending.text,
+						sentAt: new Date().toISOString(),
+					});
+				},
+			});
+		},
+	});
+
 	pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
 		const details = message.details as Message | undefined;
 		const body = typeof message.content === "string" ? message.content : "";
@@ -1512,6 +1640,10 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		// Taken by this start whatever happens next: a stale handoff must never reach a later one.
+		const globals = globalThis as typeof globalThis & { [HANDOFF_KEY]?: Handoff };
+		const handoff = globals[HANDOFF_KEY];
+		globals[HANDOFF_KEY] = undefined;
 		if (session.current) await stopRuntime(session.current);
 		if (!isEnabled()) return;
 		// The chat window is not a session: no tools, no registration, no runtime. Every other
@@ -1532,7 +1664,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			return;
 		}
 		install(pi, session);
-		await startRuntime(pi, ctx, session, event.reason);
+		await startRuntime(pi, ctx, session, event.reason, event.reason === "new" ? handoff : undefined);
 	});
 
 	pi.on("agent_start", () => {
@@ -1571,6 +1703,8 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// user just stopped the run with Esc. A turn requested here starts after every settled
 		// handler has run.
 		s.groups?.settled(event.aborted === true);
+		// A leader's start-over waited for this turn; messages sent here run after the handlers.
+		if (s.pendingReset) requestReset(s);
 	});
 
 	// A message that only reached the record at the very end of the run was never seen by the
@@ -1630,6 +1764,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 	pi.on("session_shutdown", async (event) => {
 		const s = session.current;
 		if (!s) return;
+		const name = currentName(s.pi);
 		await stopRuntime(s);
 		if (event.reason === "reload") return;
 		// Bounded: pi waits for this handler with no timeout of its own, and a stuck NFS
@@ -1649,5 +1784,10 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			}).catch(() => undefined),
 			SHUTDOWN_WRITE_MS,
 		).catch(() => undefined);
+		// For the session /new starts next in this process: it may take this one's group seat.
+		if (event.reason === "new") {
+			const globals = globalThis as typeof globalThis & { [HANDOFF_KEY]?: Handoff };
+			globals[HANDOFF_KEY] = { fromId: s.selfId, ...(name ? { name } : {}), root: s.root };
+		}
 	});
 }

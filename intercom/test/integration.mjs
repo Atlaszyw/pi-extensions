@@ -49,6 +49,8 @@ const SCRIPT = {
 	MEMBERS: ["intercom_group", { action: "members" }],
 	RENAME_MEMBER_B: ["intercom_group", { action: "rename_member", member: "b", name: "tester" }],
 	RENAME_MEMBER_A: ["intercom_group", { action: "rename_member", member: "a", name: "x" }],
+	NEW_MEMBER_B: ["intercom_group", { action: "new_member", member: "b", message: "KICKOFF-1" }],
+	NEW_MEMBER_BARE: ["intercom_group", { action: "new_member", member: "b" }],
 	RENAME_REVIEWER: ["intercom", { action: "rename", name: "reviewer" }],
 	RENAME_TO_B: ["intercom", { action: "rename", name: "B" }],
 };
@@ -58,6 +60,9 @@ const ADDRESS = /address: ([^\s]+)/;
 
 /** "SEND_TO <target>" sends the fixed test message; the target is a name, id or prefix. */
 const SEND_TO = /SEND_TO ([^\s]+)/;
+
+/** "NEW_MEMBER_TO <target>" starts that member over, without a kickoff. */
+const NEW_MEMBER_TO = /NEW_MEMBER_TO ([^\s]+)/;
 
 const textOf = (content) =>
 	typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? "").join("") : "";
@@ -164,6 +169,8 @@ const server = createServer((req, res) => {
 		if (last.role === "user" && body.tools?.length) {
 			const sendMatch = SEND_TO.exec(lastText);
 			if (sendMatch) return tool("intercom", { action: "send", to: sendMatch[1], message: "hello-b" });
+			const newMatch = NEW_MEMBER_TO.exec(lastText);
+			if (newMatch) return tool("intercom_group", { action: "new_member", member: newMatch[1] });
 			const keyword = Object.keys(SCRIPT)
 				.sort((a, b) => b.length - a.length)
 				.find((k) => lastText.includes(k));
@@ -259,7 +266,13 @@ function registrations(cwd) {
 		});
 }
 
-const registrationOf = (cwd, pid) => registrations(cwd).find((r) => r.pid === pid);
+/** Every registration a process has written: after a /new, the old session's and the new one's. */
+const registrationsOfPid = (cwd, pid) => registrations(cwd).filter((r) => r.pid === pid);
+/** A process's registration; after a /new, the session it runs now (not the exited one it left). */
+const registrationOf = (cwd, pid) => {
+	const mine = registrationsOfPid(cwd, pid);
+	return mine.find((r) => r.status !== "exited") ?? mine[0];
+};
 
 /** A message file sitting in a session's inbox, by the message text it carries. */
 function inboxTexts(cwd, id) {
@@ -944,6 +957,18 @@ function recordedIntercom(sessionDir, needle) {
 						return [];
 					}
 				}),
+		);
+}
+
+/** Intercom messages recorded in one session's own file (`<time>_<id>.jsonl`) that contain `needle`. */
+function recordedIn(sessionDir, id, needle) {
+	if (!existsSync(sessionDir)) return [];
+	return readdirSync(sessionDir)
+		.filter((n) => n.endsWith(`_${id}.jsonl`))
+		.flatMap((n) =>
+			readFileSync(join(sessionDir, n), "utf8")
+				.split("\n")
+				.filter((line) => line.includes(needle) && line.includes('"customType":"intercom"')),
 		);
 }
 
@@ -2149,5 +2174,176 @@ test("leader: a control message from a session that is not the leader is refused
 		await a.stop();
 		await b.stop();
 		await c.stop();
+	}
+});
+
+/** The registration of the session that took over `oldId` in this process, once it exists. */
+const successorOf = (cwd, pid, oldId) => registrationsOfPid(cwd, pid).find((r) => r.predecessor?.id === oldId);
+const shortOf = (id) => id.replace(/-/g, "").slice(-8);
+
+/** a leads #alpha with b in it; both have followed the roster. */
+async function alphaLedByA(cwd, a, b) {
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	await waitForGroupLine(a, /group #alpha \(you lead it\)/);
+	await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+}
+
+test("leader: new_member starts the member over with its kickoff", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_B now");
+		const r = a.toolResults().at(-1);
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /Asked b to start over/);
+
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		assert.notEqual(fresh.id, oldId);
+		assert.equal(fresh.name, "b", "the name came along");
+		await eventually(() => registrations(cwd).find((x) => x.id === oldId)?.successor?.id === fresh.id, 10000, "the old registration to name its successor");
+		assert.equal(registrations(cwd).find((x) => x.id === oldId).status, "exited");
+
+		await eventually(() => b.injected().some((m) => m.text.includes("KICKOFF-1")), 15000, "the kickoff in the new session");
+		assert.match(b.injected().find((m) => m.text.includes("KICKOFF-1")).text, /the leader of your group #alpha/);
+
+		await a.prompt("MEMBERS now");
+		assert.match(a.toolResults().at(-1).text, new RegExp(`b \\(${shortOf(fresh.id)}\\)`));
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: a send right after new_member reaches the new session", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		await a.prompt("NEW_MEMBER_BARE now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await a.prompt("SEND_TO b now");
+		const sent = a.toolResults().at(-1);
+		assert.equal(sent.isError, false, sent.text);
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		// Recorded in the new session, never in the old one that /new left behind.
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "hello-b").length > 0, 15000, "hello-b in the new session's record");
+		assert.equal(recordedIn(join(cwd, ".sessions-b"), oldId, "hello-b").length, 0, "hello-b never went into the old session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: an unnamed member is still reached by its old short id", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const c = startPi({ cwd, sessionDir: join(cwd, ".sessions-c"), env });
+	try {
+		await eventually(() => registrationOf(cwd, c.pid), 15000, "c's registration");
+		const oldId = registrationOf(cwd, c.pid).id;
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, oldId] } });
+		await waitForGroupLine(a, /group #alpha \(you lead it\)/);
+		await waitForGroupLine(c, /group #alpha \(leader: a\)/);
+		const short = shortOf(oldId);
+		await a.prompt(`NEW_MEMBER_TO ${short} now`);
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => successorOf(cwd, c.pid, oldId), 15000, "c's new session");
+		const fresh = successorOf(cwd, c.pid, oldId);
+		await a.prompt(`SEND_TO ${short} now`);
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		await eventually(() => recordedIn(join(cwd, ".sessions-c"), fresh.id, "hello-b").length > 0, 15000, "hello-b in c's new session's record");
+	} finally {
+		await a.stop();
+		await c.stop();
+	}
+});
+
+test("leader: a busy member starts over only after its turn", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("NEW_MEMBER_BARE now");
+		assert.match(a.toolResults().at(-1).text, /it is busy, so it starts over when its current turn ends/);
+		// An instruction that arrives while b is about to start over is for the new session.
+		await a.prompt("SEND_TO b now");
+		assert.equal(a.toolResults().at(-1).isError, false, a.toolResults().at(-1).text);
+		while (b.settledCount() === settledBefore) {
+			assert.equal(successorOf(cwd, b.pid, oldId), undefined, "no new session while b's turn runs");
+			await sleep(50);
+		}
+		await busy;
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session after its turn");
+		const fresh = successorOf(cwd, b.pid, oldId);
+		await eventually(() => recordedIn(join(cwd, ".sessions-b"), fresh.id, "hello-b").length > 0, 15000, "hello-b in the new session's record");
+		assert.equal(recordedIn(join(cwd, ".sessions-b"), oldId, "hello-b").length, 0, "hello-b never went into the old session");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: the user's own /new in a member's pane keeps it in the group", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		const created = await b.send({ type: "new_session" });
+		assert.equal(created.success, true, JSON.stringify(created));
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		assert.equal(successorOf(cwd, b.pid, oldId).name, "b");
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("leader: a resumed old session is out of the group", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	let resumed;
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		// A model turn writes the old session's file, so it can be resumed below.
+		await b.prompt("LIST_PEERS now");
+		await a.prompt("NEW_MEMBER_B now");
+		await eventually(() => successorOf(cwd, b.pid, oldId), 15000, "b's new session");
+		await eventually(() => b.injected().some((m) => m.text.includes("KICKOFF-1")), 15000, "the kickoff");
+		await b.stop();
+
+		resumed = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env, extraArgs: ["--session-id", oldId] });
+		await eventually(() => registrationOf(cwd, resumed.pid)?.id === oldId, 15000, "the old session resumed");
+		await waitForGroupLine(resumed, /not in a group/);
+		await resumed.prompt("POST_ONE");
+		const r = resumed.toolResults().at(-1);
+		assert.equal(r.isError, true);
+		assert.match(r.text, /your user forms groups/);
+	} finally {
+		await a.stop();
+		await b.stop();
+		if (resumed) await resumed.stop();
 	}
 });

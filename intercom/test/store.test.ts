@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import {
+	adoptInbox,
 	claimMessage,
 	cleanupInbox,
 	deleteMessage,
@@ -407,4 +408,26 @@ test("validateMessage rejects a control message without a valid op or a rename w
 
 test("validateMessage drops op and name from a send", () => {
 	assert.deepEqual(validateMessage({ ...baseMsg, op: "rename", name: "x" }), baseMsg);
+});
+
+test("adoptInbox moves pending messages and leaves claimed and temp files", async () => {
+	const root = tmp();
+	await writeMessage(root, { ...msg("m1"), to: "old" });
+	await writeMessage(root, { ...msg("m2"), to: "old" });
+	await writeMessage(root, { ...msg("m3"), to: "old" });
+	const owner = newOwner();
+	assert.equal(typeof (await claimMessage(root, "old", "m3", owner)), "object");
+	const oldDir = join(root, "inbox", "old");
+	writeFileSync(join(oldDir, ".tmp-m4-abcd"), "{");
+	assert.equal(await adoptInbox(root, "old", "new"), 2);
+	assert.deepEqual((await listInbox(root, "new")).ready, ["m1", "m2"]);
+	const left = (await listInbox(root, "old"));
+	assert.deepEqual(left.ready, []);
+	assert.equal(left.claimed.length, 1);
+	assert.ok(readdirSync(oldDir).includes(".tmp-m4-abcd"));
+});
+
+test("adoptInbox of a missing inbox moves nothing", async () => {
+	const root = tmp();
+	assert.equal(await adoptInbox(root, "nobody", "new"), 0);
 });
