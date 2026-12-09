@@ -43,7 +43,8 @@ test("creating a group needs a name, two members and a leader", () => {
 	assert.equal(p.notice(), "组至少要有 2 个成员");
 	clickOn(p, "b", " b");
 	assert.deepEqual(clickOn(p, "[保存]"), { kind: "none" });
-	assert.match(p.notice() ?? "", /要指定一个 leader/);
+	// It points at what to click: the panel has no keys.
+	assert.equal(p.notice(), "要指定一个 leader（点 ☆）");
 	clickOn(p, "☆", " b");
 	assert.ok(rowOf(p, "b")?.startsWith("[x] ★ b"), rowOf(p, "b"));
 	const saved = clickOn(p, "[保存]");

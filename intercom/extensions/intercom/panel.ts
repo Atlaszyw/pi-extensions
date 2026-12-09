@@ -230,7 +230,7 @@ export class GroupPanel {
 			return NONE;
 		}
 		if (e.leader === undefined || !e.ticked.has(e.leader)) {
-			this.note = "要指定一个 leader（按 l）";
+			this.note = "要指定一个 leader（点 ☆）";
 			return NONE;
 		}
 		const moved = [...e.ticked].filter((id) => {
