@@ -6,7 +6,7 @@ import type { GroupMessage } from "../extensions/intercom/groups.ts";
 import type { Peer, PeerState } from "../extensions/intercom/peers.ts";
 import type { ResolvedRoster } from "../extensions/intercom/roster.ts";
 import type { Message, Registration } from "../extensions/intercom/store.ts";
-import { LOBBY, TabbedTimeline, groupTab, seatsFrom, seatsKey, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
+import { LOBBY, TabbedTimeline, groupTab, layoutTabs, seatsFrom, seatsKey, tabLabel, tabOf, uuidV7Ms } from "../extensions/intercom/tabs.ts";
 import { entryFromLog, entryFromPost } from "../extensions/intercom/timeline.ts";
 
 /** A UUIDv7-shaped id created at `ms`. */
@@ -209,4 +209,26 @@ test("each tab keeps at most max entries", () => {
 	assert.equal(keys(tt, "#alpha").length, 1);
 	tt.setSeats(seatsFrom(resolved({}), []));
 	assert.equal(keys(tt, LOBBY).length, 2);
+});
+
+// ------------------------------------------------------------------ the tab row
+
+test("tab labels show unread counts up to 99+", () => {
+	assert.equal(tabLabel(LOBBY, 0), "[大厅]");
+	assert.equal(tabLabel(LOBBY, 2), "[大厅 2]");
+	assert.equal(tabLabel("#alpha", 0), "[#alpha]");
+	assert.equal(tabLabel("#alpha", 3), "[#alpha 3]");
+	assert.equal(tabLabel("#alpha", 99), "[#alpha 99]");
+	assert.equal(tabLabel("#alpha", 100), "[#alpha 99+]");
+});
+
+test("tabs wrap and a label wider than the screen gets a row of its own", () => {
+	// Display width: CJK characters take two columns.
+	const measure = (s: string) => [...s].reduce((n, ch) => n + (/[\u4e00-\u9fff]/.test(ch) ? 2 : 1), 0);
+	// "[大厅]" is 6 wide, "[#alpha]" 8: 6 + 2 + 8 = 16 fits in 20; "[#beta 3]" (9) does not.
+	assert.deepEqual(layoutTabs(["[大厅]", "[#alpha]", "[#beta 3]"], 20, measure), [[0, 1], [2]]);
+	assert.deepEqual(layoutTabs(["[大厅]", "[#alpha]", "[#beta 3]"], 16, measure), [[0, 1], [2]]);
+	assert.deepEqual(layoutTabs(["[大厅]", "[#alpha]", "[#beta 3]"], 15, measure), [[0], [1], [2]]);
+	assert.deepEqual(layoutTabs(["[大厅]", "[#a-very-long-group-name]", "[#b]"], 12, measure), [[0], [1], [2]]);
+	assert.deepEqual(layoutTabs(["[大厅]"], 100, measure), [[0]]);
 });

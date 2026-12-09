@@ -3,7 +3,8 @@ import type { GroupMessage } from "./groups.ts";
 import { displayName, shortId } from "./peers.ts";
 import type { Peer } from "./peers.ts";
 import type { Message } from "./store.ts";
-import type { Target } from "./usermsg.ts";
+import type { TabKey } from "./tabs.ts";
+import type { GroupMembers, Target } from "./usermsg.ts";
 
 /**
  * Where an entry was read from, which decides the tab it is on: a group's post, or a log copy
@@ -260,17 +261,27 @@ export class Timeline {
 }
 
 /**
- * 全体, the groups, then the sessions running now (heartbeat seen); a session another one took
- * over (`replaced`) is not a target.
+ * Who a tab sends to. The lobby: 全体, then the sessions running now (heartbeat seen) that are in
+ * no group — a group's members are reached from its own tab, so what the user sends lands on the
+ * tab they are looking at. A group's tab: the group, then its members running now. A session
+ * another one took over (`replaced`) is never a target.
  */
-export function targetsFor(groups: string[], peers: Peer[], replaced: ReadonlySet<string> = new Set()): { label: string; target: Target }[] {
-	const out: { label: string; target: Target }[] = [{ label: "全体", target: { kind: "all" } }];
-	for (const g of [...groups].sort()) out.push({ label: `#${g}`, target: { kind: "group", group: g } });
+export function targetsFor(
+	tab: TabKey,
+	members: GroupMembers,
+	peers: Peer[],
+	replaced: ReadonlySet<string> = new Set(),
+): { label: string; target: Target }[] {
+	const group = tab === "lobby" ? undefined : tab.slice(1);
+	const inGroup = new Set([...members.values()].flat());
+	const wanted = group === undefined ? (id: string) => !inGroup.has(id) : (id: string) => members.get(group)?.includes(id) ?? false;
+	const first: { label: string; target: Target } =
+		group === undefined ? { label: "全体", target: { kind: "all" } } : { label: `#${group}`, target: { kind: "group", group } };
 	const sessions = peers
-		.filter((p) => p.state === "online" && !replaced.has(p.reg.id))
+		.filter((p) => p.state === "online" && !replaced.has(p.reg.id) && wanted(p.reg.id))
 		.map((p) => ({ label: displayName(p.reg), target: { kind: "direct", id: p.reg.id } as Target }))
 		.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-	return [...out, ...sessions];
+	return [first, ...sessions];
 }
 
 /** Completes the `@word` that ends at the cursor; undefined when there is nothing to add. */

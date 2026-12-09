@@ -169,21 +169,38 @@ test("Timeline drops the oldest entries past its limit", () => {
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:4", "l:5", "l:6"]);
 });
 
-test("targetsFor lists 全体, groups, then the sessions running now, each sorted", () => {
-	const out = targetsFor(["zeta", "design"], [
+test("the lobby offers 全体 and the running sessions in no group", () => {
+	const members = new Map([["design", ["id-d", "id-e"]]]);
+	const out = targetsFor("lobby", members, [
 		peer("id-c", "carol"),
 		peer("id-a", "alice"),
 		peer("bbbbbbbb-1", undefined),
+		peer("id-d", "dave"),
 		peer("id-x", "xavier", "exited"),
 		peer("id-s", "silas", "silent"),
 	]);
 	assert.deepEqual(out, [
 		{ label: "全体", target: { kind: "all" } },
-		{ label: "#design", target: { kind: "group", group: "design" } },
-		{ label: "#zeta", target: { kind: "group", group: "zeta" } },
 		{ label: "alice", target: { kind: "direct", id: "id-a" } },
 		{ label: "bbbbbbb1", target: { kind: "direct", id: "bbbbbbbb-1" } },
 		{ label: "carol", target: { kind: "direct", id: "id-c" } },
+	]);
+});
+
+test("a group tab offers the group and its running members", () => {
+	const members = new Map([["design", ["id-e", "id-d", "id-s", "id-old"]], ["ops", ["id-o"]]]);
+	const out = targetsFor("#design", members, [
+		peer("id-a", "alice"),
+		peer("id-d", "dave"),
+		peer("id-e", "erin"),
+		peer("id-s", "silas", "silent"),
+		peer("id-o", "olga"),
+		peer("id-old", "dave"),
+	], new Set(["id-old"]));
+	assert.deepEqual(out, [
+		{ label: "#design", target: { kind: "group", group: "design" } },
+		{ label: "dave", target: { kind: "direct", id: "id-d" } },
+		{ label: "erin", target: { kind: "direct", id: "id-e" } },
 	]);
 });
 
@@ -218,7 +235,7 @@ test("a control copy shows its op as the kind", () => {
 test("targetsFor leaves out sessions that were taken over", () => {
 	// Taken over and yet running again (the user resumed it): still not a target of its own.
 	const peers = [peer("aaaaaaaa-1111", "b"), peer("bbbbbbbb-2222", "b"), peer("cccccccc-3333", "c")];
-	const labels = targetsFor([], peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
+	const labels = targetsFor("lobby", new Map(), peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
 	assert.deepEqual(labels, ["全体", "b", "c"]);
 });
 
