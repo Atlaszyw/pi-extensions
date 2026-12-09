@@ -75,25 +75,24 @@ test("recipientsFor keeps sessions without caps and marks them legacy", () => {
 	assert.deepEqual(r.map((x) => [x.id, x.legacy]), [["a", false], ["b", true], ["c", true]]);
 });
 
-test("roster lists every session for the top bar, exited ones included", () => {
-	// The window's top bar shows the folder, not the send targets: an exited session is still
-	// listed (its mark is ○), it is just not sent to by an "all" or group send.
+test("roster lists only the sessions running now for the top bar", () => {
+	// The top bar shows who is at work: an exited session, or one whose heartbeat stopped (a job
+	// killed with bkill never writes "exited"), is not listed. Delivery is filtered separately.
 	const peers = [
 		peer("alice"),
 		peer("bob", {}, "exited"),
 		peer("carol", { caps: undefined }, "silent"),
+		peer("dave", { caps: undefined }),
 	];
 	assert.deepEqual(
 		roster(peers).map((x) => [x.label, x.state, x.legacy]),
 		[
 			["alice", "online", false],
-			["bob", "exited", false],
-			["carol", "silent", true],
+			["dave", "online", true],
 		],
 	);
-	// Same roster, same order as the peers; delivery is what filters.
-	assert.deepEqual(roster(peers).map((x) => x.id), peers.map((p) => p.reg.id));
-	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["alice", "carol"]);
+	// A send to everyone still reaches a silent session: a stuck node is not a dead one.
+	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["alice", "carol", "dave"]);
 });
 
 test("recipientsFor: all is every session, group is its members, direct is one id", () => {

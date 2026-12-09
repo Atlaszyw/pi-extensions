@@ -52,9 +52,13 @@ function toRecipient(p: Peer): Recipient {
 	};
 }
 
-/** The whole roster, in tracker order: what the window's top bar lists, exited sessions included. */
+/**
+ * What the window's top bar lists: the sessions running now (heartbeat seen), in tracker order.
+ * One that exited, or whose heartbeat stopped (a job killed with bkill never writes "exited"),
+ * is not shown, though a send to everyone still reaches a silent one (see recipientsFor).
+ */
 export function roster(peers: Peer[]): Recipient[] {
-	return peers.map(toRecipient);
+	return peers.filter((p) => p.state === "online").map(toRecipient);
 }
 
 /**

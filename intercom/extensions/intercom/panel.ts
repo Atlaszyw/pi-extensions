@@ -60,6 +60,8 @@ interface Editing {
 	isNew: boolean;
 	ticked: Set<string>;
 	leader?: string;
+	/** The group's members when the edit began: listed even when not running, so they can be taken out. */
+	members: Set<string>;
 }
 
 export class GroupPanel {
@@ -114,7 +116,13 @@ export class GroupPanel {
 			case "edit": {
 				const g = this.resolved.groups.find((x) => x.name === c.group);
 				if (!g) return NONE;
-				this.editing = { name: g.name, isNew: false, ticked: new Set(g.members), ...(g.leader !== undefined ? { leader: g.leader } : {}) };
+				this.editing = {
+					name: g.name,
+					isNew: false,
+					ticked: new Set(g.members),
+					members: new Set(g.members),
+					...(g.leader !== undefined ? { leader: g.leader } : {}),
+				};
 				this.view = "edit";
 				return NONE;
 			}
@@ -164,7 +172,7 @@ export class GroupPanel {
 			this.note = `已经有组 ${norm.name}`;
 			return NONE;
 		}
-		this.editing = { name: norm.name, isNew: true, ticked: new Set() };
+		this.editing = { name: norm.name, isNew: true, ticked: new Set(), members: new Set() };
 		this.view = "edit";
 		return NONE;
 	}
@@ -192,7 +200,9 @@ export class GroupPanel {
 			out.push({
 				segments: [button("[保存]", { kind: "save" }), gap, button("[取消]", { kind: "cancel" }), { text: `  ${e.isNew ? "新建组" : "编辑组"} ${e.name}`, style: "dim" }],
 			});
-			for (const s of this.sessions) {
+			// The sessions running now, and this group's own members whatever their state: a session
+			// that came and went long ago is not offered, but a member that exited can be taken out.
+			for (const s of this.sessions.filter((x) => x.state === "online" || e.members.has(x.id) || e.ticked.has(x.id))) {
 				const ticked = e.ticked.has(s.id);
 				const lead = e.leader === s.id;
 				const other = this.groupOf(s.id);

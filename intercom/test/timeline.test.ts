@@ -166,8 +166,14 @@ test("Timeline drops the oldest entries past its limit", () => {
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:4", "l:5", "l:6"]);
 });
 
-test("targetsFor lists 全体, groups, then sessions, each sorted", () => {
-	const out = targetsFor(["zeta", "design"], [peer("id-c", "carol"), peer("id-a", "alice", "exited"), peer("bbbbbbbb-1", undefined)]);
+test("targetsFor lists 全体, groups, then the sessions running now, each sorted", () => {
+	const out = targetsFor(["zeta", "design"], [
+		peer("id-c", "carol"),
+		peer("id-a", "alice"),
+		peer("bbbbbbbb-1", undefined),
+		peer("id-x", "xavier", "exited"),
+		peer("id-s", "silas", "silent"),
+	]);
 	assert.deepEqual(out, [
 		{ label: "全体", target: { kind: "all" } },
 		{ label: "#design", target: { kind: "group", group: "design" } },
@@ -207,7 +213,8 @@ test("a control copy shows its op as the kind", () => {
 });
 
 test("targetsFor leaves out sessions that were taken over", () => {
-	const peers = [peer("aaaaaaaa-1111", "b", "exited"), peer("bbbbbbbb-2222", "b"), peer("cccccccc-3333", "c")];
+	// Taken over and yet running again (the user resumed it): still not a target of its own.
+	const peers = [peer("aaaaaaaa-1111", "b"), peer("bbbbbbbb-2222", "b"), peer("cccccccc-3333", "c")];
 	const labels = targetsFor([], peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
 	assert.deepEqual(labels, ["全体", "b", "c"]);
 });

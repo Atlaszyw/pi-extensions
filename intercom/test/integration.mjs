@@ -2742,3 +2742,20 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 		await c.stop();
 	}
 });
+
+test("chat: a session that exits leaves the window's lists", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const chat = chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
+		await b.stop();
+		// The targets line is drawn again without b: "全体 / a" with nothing after it.
+		await eventually(() => /全体 \/ a(?! \/ )/.test(chat.screen()), 15000, "b to leave the targets");
+	} finally {
+		await chat.quit();
+		await a.stop();
+	}
+});

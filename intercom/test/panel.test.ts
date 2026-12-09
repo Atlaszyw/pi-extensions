@@ -148,7 +148,8 @@ test("unchanged members keep their since", () => {
 });
 
 test("a replaced session is labelled and can still be ticked", () => {
-	const p = panel(EMPTY_ROSTER, [session("a"), session("old-b", { state: "exited", replacedBy: "b" }), session("e", { legacy: true })]);
+	// Taken over, then resumed by the user: running again, so it is listed, with where its seat went.
+	const p = panel(EMPTY_ROSTER, [session("a"), session("old-b", { replacedBy: "b" }), session("e", { legacy: true })]);
 	clickOn(p, "[+ 新建组]");
 	p.submitName("alpha");
 	assert.ok(rowOf(p, "old-b")?.includes("已被 b 接替"));
@@ -203,4 +204,35 @@ test("the edit rows put the box and the star first, and buttons lead every row",
 	assert.ok(rowOf(p, "b")?.startsWith("[x] ☆ b"));
 	assert.ok(rowOf(p, "c")?.startsWith("[ ] ☆ c"));
 	assert.ok(p.hint().includes("点方框勾选"));
+});
+
+test("the edit view lists the sessions running now, plus this group's own members that are not", () => {
+	const roster: Roster = {
+		v: 1,
+		rev: 1,
+		groups: {
+			alpha: { leader: "a", members: [m("a"), m("gone")] },
+			beta: { leader: "b", members: [m("b"), m("b-gone")] },
+		},
+	};
+	const p = panel(roster, [
+		session("a"),
+		session("b"),
+		session("new"),
+		session("gone", { state: "exited" }),
+		session("b-gone", { state: "exited" }),
+		session("old", { state: "exited" }),
+		session("stuck", { state: "silent" }),
+	]);
+	clickOn(p, "[编辑]", "alpha");
+	// "[x] ★ name …": the name starts at the seventh character.
+	const nameOf = (t: string) => t.slice(6).split(" ")[0];
+	const names = texts(p).slice(1).map(nameOf);
+	assert.deepEqual(names, ["a", "b", "gone", "new"]);
+	assert.ok(rowOf(p, "gone")?.includes("○ 已退出"), "alpha's own exited member stays, so it can be taken out");
+	// A new group: only running sessions.
+	clickOn(p, "[取消]");
+	clickOn(p, "[+ 新建组]");
+	p.submitName("gamma");
+	assert.deepEqual(texts(p).slice(1).map(nameOf), ["a", "b", "new"]);
 });

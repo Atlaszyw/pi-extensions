@@ -226,12 +226,15 @@ export class Timeline {
 	}
 }
 
-/** 全体, the groups, then the sessions; a session another one took over (`replaced`) is not a target. */
+/**
+ * 全体, the groups, then the sessions running now (heartbeat seen); a session another one took
+ * over (`replaced`) is not a target.
+ */
 export function targetsFor(groups: string[], peers: Peer[], replaced: ReadonlySet<string> = new Set()): { label: string; target: Target }[] {
 	const out: { label: string; target: Target }[] = [{ label: "全体", target: { kind: "all" } }];
 	for (const g of [...groups].sort()) out.push({ label: `#${g}`, target: { kind: "group", group: g } });
 	const sessions = peers
-		.filter((p) => !replaced.has(p.reg.id))
+		.filter((p) => p.state === "online" && !replaced.has(p.reg.id))
 		.map((p) => ({ label: displayName(p.reg), target: { kind: "direct", id: p.reg.id } as Target }))
 		.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
 	return [...out, ...sessions];
