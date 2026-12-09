@@ -414,5 +414,69 @@ class Notes(unittest.TestCase):
         self.assertEqual(covq.el_printable("中文"), "中文")
 
 
+class Remap(unittest.TestCase):
+    def setUp(self):
+        _, entries = covq.parse_el(EL_SAMPLE)
+        by = {e.line: e for e in entries}
+        self.e22 = by[22]
+        self.e23 = by[23]
+        self.e18 = by[18]
+        self.e34 = by[34]
+        self.e35 = by[35]
+
+    @staticmethod
+    def _read(text):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
+        fh.write(text)
+        fh.close()
+        try:
+            return covq.read_reasons(fh.name)
+        finally:
+            os.unlink(fh.name)
+
+    def test_remap_result(self):
+        self.assertEqual(covq.remap_result([]), "gone")
+        self.assertEqual(covq.remap_result(["uncovered"]), "matched")
+        self.assertEqual(covq.remap_result(["covered"]), "now_covered")
+        self.assertEqual(covq.remap_result(["excluded"]), "already_excluded")
+        self.assertEqual(covq.remap_result(["unreachable"]), "not_a_hole")
+        self.assertEqual(covq.remap_result(["covered", "covered", "uncovered"]), "ambiguous")
+        self.assertEqual(covq.remap_result(["covered", "excluded"]), "no_hole")
+
+    def test_draft_reason_annotation(self):
+        self.assertEqual(covq.draft_reason(self.e22, "old.el"), "UNCONFIRMED: y=2 only in debug mode")
+
+    def test_draft_reason_fallback(self):
+        self.assertEqual(covq.draft_reason(self.e23, "old.el"),
+                         'UNCONFIRMED: migrated from old.el:23 (Block 25 "1324430327" "dead <= 1;")')
+
+    def test_draft_reason_replaces_tabs(self):
+        e = self.e22._replace(annotation="a\tb")
+        self.assertNotIn("\t", covq.draft_reason(e, "old.el"))
+
+    def test_draft_reason_surrogate_is_printable(self):
+        e = self.e22._replace(annotation="a\udcd6")
+        self.assertEqual(covq.draft_reason(e, "old.el"), "UNCONFIRMED: a\ufffd")
+
+    def test_unconfirmed(self):
+        self.assertTrue(covq.unconfirmed(" unconfirmed: x"))
+        self.assertFalse(covq.unconfirmed("confirmed: UNCONFIRMED: x"))
+
+    def test_read_reasons_refuses_unconfirmed(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._read("id\treason\nabc\tUNCONFIRMED: x\n")
+        self.assertEqual(cm.exception.code, 1)
+
+    def test_read_reasons_accepts_checked(self):
+        self.assertEqual(self._read("id\treason\nabc\tchecked: x\n"), [("abc", "checked: x")])
+
+    def test_drop_lines(self):
+        dropped = [(self.e22, "stale_checksum", ("1", "2")),
+                   (self.e34, "no_checksum", None),
+                   (self.e35, "unknown", None),
+                   (self.e18, "no_module", None)]
+        self.assertEqual(covq.drop_lines(dropped), [18, 22])
+
+
 if __name__ == "__main__":
     unittest.main()

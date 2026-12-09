@@ -377,6 +377,39 @@ def el_notes(shown, vdb, n_entries, dropped):
     return out
 
 
+def remap_result(statuses):
+    """The remap verdict for a (deduplicated) list of candidate statuses:
+    gone, matched, now_covered, already_excluded, not_a_hole, ambiguous,
+    no_hole."""
+    if not statuses:
+        return "gone"
+    if len(statuses) == 1:
+        s = statuses[0]
+        return {"uncovered": "matched", "covered": "now_covered",
+                "excluded": "already_excluded"}.get(s, "not_a_hole")
+    return "ambiguous" if "uncovered" in statuses else "no_hole"
+
+
+def draft_reason(e, shown):
+    """The UNCONFIRMED reason draft for a remapped entry: its annotation, or a
+    migrated-from fallback; tabs become spaces and non-UTF-8 bytes are made
+    printable."""
+    text = e.annotation or "migrated from %s:%d (%s)" % (shown, e.line, e.text.strip())
+    return "UNCONFIRMED: " + el_printable(text.replace("\t", " "))
+
+
+def unconfirmed(reason):
+    """True when a reason still carries the UNCONFIRMED: draft marker."""
+    return reason.strip().lower().startswith("unconfirmed:")
+
+
+def drop_lines(dropped):
+    """Line numbers of the dropped entries whose code needs remapping (not
+    no_checksum/unknown), ascending."""
+    return sorted(e.line for e, code, _ in dropped
+                  if code in ("stale_checksum", "no_item", "no_instance", "no_module"))
+
+
 def delta(old_rows, new_rows):
     """[(id, change)] between two items tables (lists of dicts): newly_covered,
     lost, new_item, gone_item. Cross bins have no stable name once covered
@@ -805,6 +838,9 @@ def read_reasons(path):
         if not f[1].strip():
             die(EXIT_USAGE, "no reason given for %s" % f[0])
         out.append((f[0].strip(), f[1].strip()))
+    unconf = [i for i, r in out if unconfirmed(r)]
+    if unconf:
+        die(EXIT_USAGE, "reasons still marked UNCONFIRMED for %s: check each against the current RTL, then rewrite its reason" % ", ".join(unconf))
     return out
 
 
