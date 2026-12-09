@@ -19,6 +19,16 @@ export const STALE_MS = 3_600_000;
 
 export type Target = { kind: "all" } | { kind: "group"; group: string } | { kind: "direct"; id: string };
 
+/**
+ * A direct target moved on to the session that took it over after a /new (the roster's
+ * redirects): to the user it is the same member. Other targets are returned as they are.
+ */
+export function followTakeover(target: Target, redirects: ReadonlyMap<string, string>): Target {
+	if (target.kind !== "direct") return target;
+	const now = redirects.get(target.id);
+	return now !== undefined && now !== target.id ? { kind: "direct", id: now } : target;
+}
+
 /** Each group's members as the roster resolves them now: group name → session ids. */
 export type GroupMembers = ReadonlyMap<string, readonly string[]>;
 

@@ -205,3 +205,9 @@ test("a control copy shows its op as the kind", () => {
 	assert.equal(fresh.kind, "new");
 	assert.equal(fresh.text, "start on the tests");
 });
+
+test("targetsFor leaves out sessions that were taken over", () => {
+	const peers = [peer("aaaaaaaa-1111", "b", "exited"), peer("bbbbbbbb-2222", "b"), peer("cccccccc-3333", "c")];
+	const labels = targetsFor([], peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
+	assert.deepEqual(labels, ["全体", "b", "c"]);
+});

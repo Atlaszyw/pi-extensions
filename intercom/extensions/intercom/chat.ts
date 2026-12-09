@@ -45,7 +45,7 @@ import type { Message } from "./store.ts";
 import { Timeline, completeMention, entryFromLog, entryFromPost, targetsFor } from "./timeline.ts";
 import type { Entry, Measure } from "./timeline.ts";
 import { RosterCache, foldIfNeeded, replacedBy, resolveRoster, saveRoster, type ResolvedRoster } from "./roster.ts";
-import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
+import { followTakeover, outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** Newest posts read from a group the first time it is seen. */
@@ -700,7 +700,7 @@ class ChatView implements Component, Focusable {
 	// -------------------------------------------------------------- picker and input
 
 	private targets(): { label: string; target: Target }[] {
-		return targetsFor(this.deps.feed.groups(), this.deps.feed.tracker.peers());
+		return targetsFor(this.deps.feed.groups(), this.deps.feed.tracker.peers(), new Set(this.deps.feed.resolved().redirects.keys()));
 	}
 
 	private pickerLine(width: number): string {
@@ -736,7 +736,11 @@ class ChatView implements Component, Focusable {
 
 	private submit(text: string): void {
 		if (text === "") return;
-		const target = this.selected.target;
+		// A member chosen before it started over is reached in its new session.
+		const target = followTakeover(this.selected.target, this.deps.feed.resolved().redirects);
+		if (target !== this.selected.target) {
+			this.selected = this.targets().find((t) => sameTarget(t.target, target)) ?? { label: this.selected.label, target };
+		}
 		const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
 		const bytes = Buffer.byteLength(text, "utf8");
 		// The editor empties itself before calling here: a message that does not go is put back.

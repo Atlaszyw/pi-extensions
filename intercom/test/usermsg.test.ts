@@ -10,7 +10,7 @@ import { listLogDays, listLogKeys, readLogMessage } from "../extensions/intercom
 import type { Peer, PeerState } from "../extensions/intercom/peers.ts";
 import { claimMessage, listInbox } from "../extensions/intercom/store.ts";
 import type { Message, Registration } from "../extensions/intercom/store.ts";
-import { isStale, outcomeText, parseMentions, recipientsFor, roster, sendAsUser } from "../extensions/intercom/usermsg.ts";
+import { followTakeover, isStale, outcomeText, parseMentions, recipientsFor, roster, sendAsUser } from "../extensions/intercom/usermsg.ts";
 
 const temps: string[] = [];
 after(() => {
@@ -343,4 +343,12 @@ test("a group target reaches the roster's members, not registrations that list t
 	const peers = [peer("a", { groups: ["design"] }), peer("b")];
 	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, design("b")).map((x) => x.id), ["b"]);
 	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, NONE), []);
+});
+
+test("a direct target follows a takeover; other targets stay as they are", () => {
+	const redirects = new Map([["old-b", "new-b"]]);
+	assert.deepEqual(followTakeover({ kind: "direct", id: "old-b" }, redirects), { kind: "direct", id: "new-b" });
+	assert.deepEqual(followTakeover({ kind: "direct", id: "c" }, redirects), { kind: "direct", id: "c" });
+	assert.deepEqual(followTakeover({ kind: "all" }, redirects), { kind: "all" });
+	assert.deepEqual(followTakeover({ kind: "group", group: "alpha" }, redirects), { kind: "group", group: "alpha" });
 });
