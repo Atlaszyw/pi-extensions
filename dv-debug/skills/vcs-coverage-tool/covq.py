@@ -151,6 +151,17 @@ def _el_kind(line):
     return words[0] if words else ""
 
 
+def _next_non_annotation_kind(items, start, n):
+    """Kind of the first line at/after start that is not an ANNOTATION: line;
+    Verdi writes an ANNOTATION: directly before the item it annotates, so it can
+    sit between an Fsm/coveritem header and its child."""
+    for m in range(start, n):
+        k = _el_kind(items[m][1])
+        if k != "ANNOTATION:":
+            return k
+    return None
+
+
 def _el_key(kind, text, scope, fsm_header, coveritem_header):
     """The matching key of an .el entry, or None for kinds whose key is
     decided later (Condition/Assert) or whose line is malformed."""
@@ -254,8 +265,7 @@ def parse_el(text):
             continue
 
         if kind == "Fsm":
-            nxt = items[k + 1][1] if k + 1 < n else None
-            if nxt is not None and _el_kind(nxt) in ("State", "Transition"):
+            if _next_non_annotation_kind(items, k + 1, n) in ("State", "Transition"):
                 fsm_header = line
                 coveritem_header = None
                 continue
@@ -263,8 +273,7 @@ def parse_el(text):
             coveritem_header = None
 
         if kind == "coveritem":
-            nxt = items[k + 1][1] if k + 1 < n else None
-            if nxt is not None and _el_kind(nxt) == "bins":
+            if _next_non_annotation_kind(items, k + 1, n) == "bins":
                 coveritem_header = line
                 fsm_header = None
                 continue

@@ -246,6 +246,41 @@ class ElParse(unittest.TestCase):
         self.assertIsNone(e.metric)
         self.assertIsNone(e.key)
 
+    def test_annotation_between_fsm_header_and_child(self):
+        text = "\n".join([
+            'CHECKSUM: "1836372651 315725111"',
+            "INSTANCE: covfix.u_dut",
+            'Fsm st "315725111"',
+            'ANNOTATION: "a"',
+            'State S_ERR "3"',
+        ]) + "\n"
+        header, entries = covq.parse_el(text)
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e.key, ("fsm", "st", "State", "S_ERR"))
+        self.assertEqual(e.annotation, "a")
+        self.assertEqual(e.context, (
+            'CHECKSUM: "1836372651 315725111"',
+            "INSTANCE: covfix.u_dut",
+            'Fsm st "315725111"',
+            'ANNOTATION: "a"',
+        ))
+
+    def test_annotation_between_coveritem_header_and_bins(self):
+        text = "\n".join([
+            'CHECKSUM: "3709936981 1751819096"',
+            "covergroup covfix::cg",
+            '\tcoveritem "cp_a"',
+            'ANNOTATION: "b"',
+            '\t\tbins "hi"',
+        ]) + "\n"
+        header, entries = covq.parse_el(text)
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e.key, ("group", "covfix::cg", "cp_a", '"hi"'))
+        self.assertEqual(e.annotation, "b")
+        self.assertEqual(e.context[-2:], ('\tcoveritem "cp_a"', 'ANNOTATION: "b"'))
+
     def test_entry_el_text(self):
         header, entries, _ = self._parse()
         e22 = next(e for e in entries if e.line == 22)
