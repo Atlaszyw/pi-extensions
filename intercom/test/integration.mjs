@@ -2666,3 +2666,38 @@ test("leader: right after the leader's own /new, its members know it at the defa
 		await b.stop();
 	}
 });
+
+test("chat: [下一步] leaves a pasted draft in the input box intact", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const chat = chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("全体 / a"), 20000, "the window to list a");
+		const click = async (col, row) => {
+			chat.write(`\x1b[<0;${col};${row}M`);
+			await sleep(30);
+			chat.write(`\x1b[<0;${col};${row}m`);
+			await sleep(200);
+		};
+		// A paste this long shows as a marker in the box; the text behind it must survive.
+		const lines = Array.from({ length: 15 }, (_, i) => `PASTE-LINE-${i + 1}`);
+		chat.write(`\x1b[200~${lines.join("\n")}\x1b[201~`);
+		await sleep(300);
+		await click(2, 1);
+		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
+		await click(4, 3);
+		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
+		// Not a group name: refused, and the draft must stay as it was.
+		await click(4, 2);
+		await click(2, 1);
+		chat.write("\r");
+		await eventually(() => userMessageWith(a, "PASTE-LINE-1"), 10000, "the draft to reach a");
+		const got = userMessageWith(a, "PASTE-LINE-1").text;
+		assert.match(got, /PASTE-LINE-15/, "the whole paste was sent, not a marker");
+		assert.doesNotMatch(got, /\[paste #/);
+	} finally {
+		await chat.quit();
+		await a.stop();
+	}
+});

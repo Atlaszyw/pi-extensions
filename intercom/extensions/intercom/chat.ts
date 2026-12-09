@@ -692,16 +692,19 @@ class ChatView implements Component, Focusable {
 	private onPanel(action: PanelAction): void {
 		if (action.kind === "close") this.closePanel();
 		else if (action.kind === "save") void this.savePanel(action);
-		else if (action.kind === "needName") this.submitName(this.editor.getText());
+		else if (action.kind === "needName") {
+			// [下一步]: the box still holds the text. It is emptied only when the name is taken;
+			// otherwise it is left exactly as it is (setText would drop a paste behind its marker).
+			if (this.submitName(this.editor.getExpandedText())) this.editor.setText("");
+		}
 	}
 
-	/** The group name typed into the input box: taken only when the panel accepts it; otherwise it stays to be fixed. */
-	private submitName(text: string): void {
+	/** Hand the panel a group name; true when it was taken (the panel moved on to the edit view). */
+	private submitName(text: string): boolean {
 		const panel = this.panel;
-		if (!panel) return;
+		if (!panel) return false;
 		panel.submitName(text);
-		if (panel.mode() === "edit") this.editor.setText("");
-		else this.editor.setText(text);
+		return panel.mode() === "edit";
 	}
 
 	/**
@@ -771,7 +774,8 @@ class ChatView implements Component, Focusable {
 	private submit(text: string): void {
 		// While the panel asks for a new group's name, Enter in the input box hands it the name.
 		if (this.panel?.mode() === "naming") {
-			this.submitName(text);
+			// The editor has emptied itself (and expanded any paste): put a refused name back.
+			if (!this.submitName(text)) this.editor.setText(text);
 			this.deps.tui.requestRender();
 			return;
 		}
