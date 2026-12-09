@@ -614,18 +614,24 @@ class ChatView implements Component, Focusable {
 	 * or the group).
 	 */
 	private selection(): { label: string; target: Target } {
+		return this.choose().choice;
+	}
+
+	/** The tab's send target, and the chosen one it stands in for when that one is no longer offered. */
+	private choose(): { choice: { label: string; target: Target }; lost?: { label: string; target: Target } } {
 		const list = this.targets();
 		const kept = this.selections.get(this.deps.feed.tabs.current());
 		if (kept) {
 			const same = list.find((t) => sameTarget(t.target, kept.target));
-			if (same) return same;
+			if (same) return { choice: same };
 			if (kept.target.kind === "direct") {
 				const id = seatNow(kept.target.id, this.deps.feed.tabs.seats());
 				const moved = list.find((t) => sameTarget(t.target, { kind: "direct", id }));
-				if (moved) return moved;
+				if (moved) return { choice: moved };
 			}
+			return { choice: list[0], lost: kept };
 		}
-		return list[0];
+		return { choice: list[0] };
 	}
 
 	private pickerLine(width: number): string {
@@ -668,8 +674,17 @@ class ChatView implements Component, Focusable {
 			return;
 		}
 		if (text === "") return;
-		// A member chosen before it started over is reached in its new session (see selection).
-		const target = this.selection().target;
+		// A member chosen before it started over is reached in its new session (see choose).
+		const { choice, lost } = this.choose();
+		if (lost) {
+			// The session chosen stopped or left this tab's group while the user typed: never widen a
+			// message meant for one session to the group or to everyone without a fresh Enter.
+			this.editor.setText(text);
+			this.selections.delete(this.deps.feed.tabs.current());
+			this.notice = `没有发送：${cleanLabel(lost.label)} 已经不在发送对象里，对象改为 [${cleanLabel(choice.label)}]，确认后再按 Enter`;
+			return;
+		}
+		const target = choice.target;
 		const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
 		const bytes = Buffer.byteLength(text, "utf8");
 		// The editor empties itself before calling here: a message that does not go is put back.

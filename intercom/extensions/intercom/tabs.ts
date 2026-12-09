@@ -124,7 +124,8 @@ export class TabbedTimeline {
 	private seats_: Seats = NO_SEATS;
 	private seatsSig = seatsKey(NO_SEATS);
 	private readonly lines = new Map<TabKey, Timeline>();
-	private readonly unreadCounts = new Map<TabKey, number>();
+	/** Per tab, the keys of the entries on it that arrived while another tab was on screen. */
+	private readonly unreadKeys = new Map<TabKey, Set<string>>();
 	private shown: TabKey = LOBBY;
 
 	constructor(opts: { max?: number } = {}) {
@@ -143,13 +144,17 @@ export class TabbedTimeline {
 		this.seats_ = seats;
 		this.seatsSig = sig;
 		const byTab = this.route(all);
-		for (const tab of [...this.lines.keys()]) {
-			if (this.has(tab)) continue;
-			this.lines.delete(tab);
-			this.unreadCounts.delete(tab);
-		}
-		for (const tab of this.tabs()) this.timeline(tab).replace(byTab.get(tab) ?? []);
+		// Unread news moves with its entries; what lands on the tab on screen is seen.
+		const unread = new Set([...this.unreadKeys.values()].flatMap((keys) => [...keys]));
+		this.unreadKeys.clear();
+		for (const tab of [...this.lines.keys()]) if (!this.has(tab)) this.lines.delete(tab);
 		if (!this.has(this.shown)) this.shown = LOBBY;
+		for (const tab of this.tabs()) {
+			const entries = byTab.get(tab) ?? [];
+			this.timeline(tab).replace(entries);
+			const keys = tab === this.shown ? [] : entries.filter((e) => unread.has(e.key)).map((e) => e.key);
+			if (keys.length > 0) this.unreadKeys.set(tab, new Set(keys));
+		}
 	}
 
 	/**
@@ -160,9 +165,12 @@ export class TabbedTimeline {
 		const out = new Map<TabKey, number>();
 		for (const [tab, list] of this.route(entries)) {
 			const line = this.timeline(tab);
-			const news = opts.unread && tab !== this.shown ? list.filter((e) => !e.fromUser && !line.has(e.key)).length : 0;
+			const news = opts.unread && tab !== this.shown ? list.filter((e) => !e.fromUser && !line.has(e.key)) : [];
 			out.set(tab, line.add(list));
-			if (news > 0) this.unreadCounts.set(tab, this.unread(tab) + news);
+			if (news.length === 0) continue;
+			const keys = this.unreadKeys.get(tab) ?? new Set<string>();
+			for (const e of news) keys.add(e.key);
+			this.unreadKeys.set(tab, keys);
 		}
 		return out;
 	}
@@ -192,7 +200,7 @@ export class TabbedTimeline {
 	}
 
 	unread(tab: TabKey): number {
-		return this.unreadCounts.get(tab) ?? 0;
+		return this.unreadKeys.get(tab)?.size ?? 0;
 	}
 
 	current(): TabKey {
@@ -202,7 +210,7 @@ export class TabbedTimeline {
 	show(tab: TabKey): void {
 		if (!this.has(tab)) return;
 		this.shown = tab;
-		this.unreadCounts.delete(tab);
+		this.unreadKeys.delete(tab);
 	}
 
 	private route(entries: Entry[]): Map<TabKey, Entry[]> {

@@ -2748,6 +2748,34 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 	}
 });
 
+test("chat: a message for a session that stopped meanwhile is not sent to everyone instead", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const chat = chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
+		chat.write("\t");
+		await eventually(() => plain().includes("发给: [a]"), 5000, "a chosen");
+		await a.stop();
+		await eventually(() => /全体 \/ b(?! \/ )/.test(chat.screen()), 15000, "a to leave the targets");
+		chat.write("ONLY-FOR-A");
+		await sleep(150);
+		chat.write("\r");
+		await eventually(() => plain().includes("没有发送"), 5000, "the window to say it did not send");
+		await sleep(2000);
+		assert.equal(userMessageWith(b, "ONLY-FOR-A"), undefined, "a message meant for a did not go to everyone");
+		// The text is still in the box; a second Enter, now aimed at 全体, sends it.
+		chat.write("\r");
+		await eventually(() => userMessageWith(b, "ONLY-FOR-A"), 10000, "the confirmed send to reach b");
+	} finally {
+		await chat.quit();
+		await b.stop();
+	}
+});
+
 test("chat: each group is its own tab", async () => {
 	const cwd = workdir();
 	const root = intercomRoot(cwd);

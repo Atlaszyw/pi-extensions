@@ -241,3 +241,29 @@ test("seatNow follows every takeover, whenever it happened", () => {
 	assert.equal(seatNow(X, tt.seats()), Z);
 	assert.equal(seatNow(A, tt.seats()), A);
 });
+
+test("unread counts move with their entries when the seats change", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ beta: [C, D] }), []));
+	tt.show("#beta");
+	tt.add([copy(A, B, T0 + 1000), copy(A, B, T0 + 2000)], { unread: true });
+	assert.equal(tt.unread(LOBBY), 2);
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B], beta: [C, D] }), []));
+	assert.equal(tt.unread(LOBBY), 0);
+	assert.equal(tt.unread("#alpha"), 2);
+	// Moved onto the tab on screen: seen, not unread.
+	tt.setSeats(seatsFrom(resolved({ beta: [C, D, A, B] }), []));
+	assert.equal(tt.unread("#alpha"), 0);
+	assert.equal(tt.unread("#beta"), 0);
+});
+
+test("falling back to the lobby clears its unread", () => {
+	const tt = new TabbedTimeline();
+	tt.setSeats(seatsFrom(resolved({ alpha: [A, B] }), []));
+	tt.show("#alpha");
+	tt.add([copy(X, "*", T0 + 1000), copy(X, "*", T0 + 2000), copy(X, "*", T0 + 3000)], { unread: true });
+	assert.equal(tt.unread(LOBBY), 3);
+	tt.setSeats(seatsFrom(resolved({}), []));
+	assert.equal(tt.current(), LOBBY);
+	assert.equal(tt.unread(LOBBY), 0);
+});

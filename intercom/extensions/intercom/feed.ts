@@ -111,17 +111,21 @@ export class Feed {
 		this.tabs.setSeats(seatsFrom(this.resolved(), this.tracker.peers()));
 
 		const tasks: ReadTask[] = [];
+		// A group read for the first time (new to the window, back in the roster, or listed only
+		// now after a failed listing) brings its history, not news: none of it counts as unread.
+		const history: ReadTask[] = [];
 		const dirs = (await listGroups(this.root).catch(() => undefined))?.filter((g) => inRoster.has(g));
 		for (const group of dirs ?? []) {
 			const keys = await listGroupKeys(this.root, group).catch(() => undefined);
 			if (!keys) continue;
 			this.groupKeys.set(group, keys);
 			let floor = this.floors.get(groupFloor(group));
+			const into = floor === undefined ? history : tasks;
 			if (floor === undefined) {
 				floor = keys.length > GROUP_FIRST ? keys[keys.length - GROUP_FIRST] : "";
 				this.floors.set(groupFloor(group), floor);
 			}
-			for (const key of keys) if (key >= floor) this.queue(tasks, `g:${group}:${key}`, () => this.readPost(group, key));
+			for (const key of keys) if (key >= floor) this.queue(into, `g:${group}:${key}`, () => this.readPost(group, key));
 		}
 
 		const yesterday = logDay(new Date(nowMs - DAY_MS).toISOString());
@@ -139,6 +143,7 @@ export class Feed {
 		for (const { day, key } of listed) if (key >= logFloor) this.queue(tasks, `l:${key}`, () => this.readCopy(day, key));
 
 		// Only what arrives after the first load is news.
+		this.tabs.add(await this.readAll(history), { unread: false });
 		this.tabs.add(await this.readAll(tasks), { unread: this.loaded });
 		this.loaded = true;
 	}

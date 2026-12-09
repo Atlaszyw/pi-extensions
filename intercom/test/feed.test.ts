@@ -109,6 +109,8 @@ test("a group that leaves the roster takes its posts along; its members' copies 
 	await setGroups(root, { alpha: [A, B] });
 	await feed.refresh(NOW);
 	assert.deepEqual(texts(feed, "#alpha"), ["ALPHA-POST", "A-TO-B"]);
+	// Old history read for the first time is not news.
+	assert.equal(feed.tabs.unread("#alpha"), 0);
 });
 
 test("loadOlder on a group tab reads that group's older posts; the lobby's reads only log/", async () => {
