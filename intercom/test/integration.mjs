@@ -2419,3 +2419,25 @@ test("chat: Ctrl+G creates a group and writes the roster", async () => {
 		await b.stop();
 	}
 });
+
+test("leader: a roster that cannot be read at /new does not lose the member's seat", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await alphaLedByA(cwd, a, b);
+		const oldId = registrationOf(cwd, b.pid).id;
+		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
+		const good = readFileSync(rosterPath, "utf8");
+		writeFileSync(rosterPath, "{ being edited");
+		const created = await b.send({ type: "new_session" });
+		assert.equal(created.success, true, JSON.stringify(created));
+		await eventually(() => successorOf(cwd, b.pid, oldId)?.predecessor?.rev === 1, 15000, "the new session to take the seat from the last good roster");
+		writeFileSync(rosterPath, good);
+		await waitForGroupLine(b, /group #alpha \(leader: a\)/);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});

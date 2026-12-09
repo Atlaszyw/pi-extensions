@@ -1,6 +1,6 @@
 /** Unit tests of the roster file and takeover resolution (plain node, no pi): node --test test/roster.test.ts */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -10,6 +10,7 @@ import {
 	EMPTY_ROSTER,
 	ROSTER_FILE,
 	RosterCache,
+	foldIfNeeded,
 	foldRoster,
 	membershipOf,
 	readRoster,
@@ -209,4 +210,33 @@ test("replacedBy names any successor, whatever its rev", () => {
 	assert.equal(replacedBy(peers, "a1"), "a2");
 	assert.equal(replacedBy([peer("a1", {}, "exited"), peer("a2", { predecessor: { id: "a1", rev: 9 } })], "a1"), "a2");
 	assert.equal(replacedBy(peers, "c"), undefined);
+});
+
+test("a roster file with a group that breaks the rules counts as unreadable", async () => {
+	const root = tmp();
+	const cache = new RosterCache(root);
+	await saveRoster(root, roster({ alpha: { leader: "a", members: [m("a"), m("b")] } }, 0), 0);
+	assert.equal(await cache.refresh(), "ok");
+	// A hand edit: beta's leader is not one of its members. alpha must not vanish with it.
+	writeFileSync(
+		join(root, ROSTER_FILE),
+		JSON.stringify(roster({ alpha: { leader: "a", members: [m("a"), m("b")] }, beta: { leader: "z", members: [m("c"), m("d")] } }, 2)),
+	);
+	assert.equal(await readRoster(root), "invalid");
+	assert.equal(await cache.refresh(), "invalid");
+	assert.equal(cache.current().rev, 1);
+	// An id named twice is a broken file as well.
+	writeFileSync(join(root, ROSTER_FILE), JSON.stringify(roster({ alpha: { leader: "a", members: [m("a"), m("b"), m("a")] } }, 3)));
+	assert.equal(await readRoster(root), "invalid");
+});
+
+test("foldIfNeeded leaves an unreadable roster alone", async () => {
+	const root = tmp();
+	await saveRoster(root, roster({ alpha: { leader: "a1", members: [m("a1"), m("b")] } }, 0), 0);
+	const cache = new RosterCache(root);
+	await cache.refresh();
+	writeFileSync(join(root, ROSTER_FILE), "{ broken");
+	const peers = [peer("a1", { successor: { id: "a2", rev: 1 } }, "exited"), peer("a2"), peer("b")];
+	assert.equal(await foldIfNeeded(root, cache, peers), false);
+	assert.equal(readFileSync(join(root, ROSTER_FILE), "utf8"), "{ broken");
 });

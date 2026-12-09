@@ -24,7 +24,7 @@ import { GROUP_MESSAGE_TYPE, GroupChat, NOT_IN_GROUP, type GroupHost, type Group
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
-import { RosterCache, membershipOf, resolveRoster, type Membership, type ResolvedRoster } from "./roster.ts";
+import { RosterCache, membershipOf, resolveRoster, type Membership, type ResolvedRoster, type Roster } from "./roster.ts";
 import { holdsRegistration } from "./ownership.ts";
 import { USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
@@ -73,6 +73,8 @@ interface Handoff {
 	fromId: string;
 	name?: string;
 	root: string;
+	/** The old session's last good roster, for when roster.json cannot be read at the switch. */
+	roster: Roster;
 }
 const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
@@ -1096,8 +1098,12 @@ async function startRuntime(
 	// Fill the roster before the first tool call can ask for it; the first heartbeat is one
 	// full period away otherwise.
 	await refreshPeers(s);
-	await refreshRoster(s);
-	if (reason === "new" && handoff) await takeSeat(s, handoff);
+	const rosterState = await refreshRoster(s);
+	if (reason === "new" && handoff) {
+		// roster.json may be mid-edit right now: the old session's last good roster stands in.
+		if (rosterState === "invalid" && handoff.root === s.root) s.roster.seed(handoff.roster);
+		await takeSeat(s, handoff);
+	}
 	if (s.stopped) return;
 	s.receiver.start();
 	s.groups.start();
@@ -1787,7 +1793,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// For the session /new starts next in this process: it may take this one's group seat.
 		if (event.reason === "new") {
 			const globals = globalThis as typeof globalThis & { [HANDOFF_KEY]?: Handoff };
-			globals[HANDOFF_KEY] = { fromId: s.selfId, ...(name ? { name } : {}), root: s.root };
+			globals[HANDOFF_KEY] = { fromId: s.selfId, ...(name ? { name } : {}), root: s.root, roster: s.roster.current() };
 		}
 	});
 }

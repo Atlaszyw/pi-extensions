@@ -85,6 +85,18 @@ export function validateRoster(x: unknown): Roster | undefined {
 	return { v: 1, rev: x.rev, groups };
 }
 
+/** Whether validation kept every group and every entry of the file as written. */
+function isWhole(parsed: unknown, roster: Roster): boolean {
+	if (!isRecord(parsed) || !isRecord(parsed.groups)) return false;
+	const names = Object.keys(parsed.groups);
+	if (names.length !== Object.keys(roster.groups).length) return false;
+	return names.every((name) => {
+		const raw = (parsed.groups as Record<string, unknown>)[name];
+		const kept = roster.groups[name];
+		return kept !== undefined && isRecord(raw) && Array.isArray(raw.members) && raw.members.length === kept.members.length;
+	});
+}
+
 export async function readRoster(root: string): Promise<Roster | "missing" | "invalid"> {
 	let fh;
 	try {
@@ -101,7 +113,11 @@ export async function readRoster(root: string): Promise<Roster | "missing" | "in
 		} catch {
 			return "invalid";
 		}
-		return validateRoster(parsed) ?? "invalid";
+		const roster = validateRoster(parsed);
+		// A file validation had to cut anything from is broken as a whole: dropping one bad group
+		// would silently take its members out of it, and a fold or a panel save would make that
+		// permanent. The reader keeps its last good roster instead.
+		return roster && isWhole(parsed, roster) ? roster : "invalid";
 	} finally {
 		await fh.close();
 	}
@@ -137,6 +153,11 @@ export class RosterCache {
 
 	current(): Roster {
 		return this.roster;
+	}
+
+	/** Start from a roster known to be good (handed over by the session /new replaced) until a read succeeds. */
+	seed(roster: Roster): void {
+		if (this.roster.rev === 0) this.roster = roster;
 	}
 
 	/** "invalid" (a broken file, or a read that failed) keeps the last good roster. */
@@ -314,7 +335,8 @@ export function foldRoster(roster: Roster, resolved: ResolvedRoster): Roster | u
  * tries again).
  */
 export async function foldIfNeeded(root: string, cache: RosterCache, peers: Peer[]): Promise<boolean> {
-	await cache.refresh();
+	// Never write over a file that cannot be read: the user is fixing it, or will.
+	if ((await cache.refresh()) === "invalid") return false;
 	const current = cache.current();
 	const folded = foldRoster(current, resolveRoster(current, peers));
 	if (!folded) return false;

@@ -62,7 +62,7 @@ pi install ~/Projects/pi-extensions/intercom
 
 ## 群聊
 
-**组由你来拉。** 你在聊天窗口里决定哪些会话在一个组、谁当 leader，写进 `.pi/intercom/roster.json`；会话只读这份名单，自己不能建组、入组、退组。一个会话最多在一个组里。名单变了，会话在下一次轮询（默认 2 秒）跟上：被拉进组时，组里已有的帖子都算已读（不推送历史）；被移出或组被解散时，不再收这个组的帖子。`roster.json` 坏了（例如手改出错）时，会话保留上一次读到的好名单，并提示一次 `intercom could not read roster.json; keeping the last good roster`。
+**组由你来拉。** 你在聊天窗口里决定哪些会话在一个组、谁当 leader，写进 `.pi/intercom/roster.json`；会话只读这份名单，自己不能建组、入组、退组。一个会话最多在一个组里。名单变了，会话在下一次轮询（默认 2 秒）跟上：被拉进组时，组里已有的帖子都算已读（不推送历史）；被移出或组被解散时，不再收这个组的帖子。`roster.json` 坏了（例如手改出错：解析不了，或者有一个组不合规矩，比如 leader 不在成员里、只有一个成员、同一个会话出现两次）时，整份都当作读不了：会话保留上一次读到的好名单，并提示一次 `intercom could not read roster.json; keeping the last good roster`；聊天窗口也不会去覆盖它，等你改好或者在面板里重新保存。
 
 点对点的 `send`/`ask` 是一对一、要紧的事；组里的帖子是**广播**，给不急的信息：进度、约定、公共的结论。分工是：
 
