@@ -224,6 +224,17 @@ cp $T/stale.el $T/st.el; cp $T/ok.el.reasons.tsv $T/st.el.reasons.tsv; cp $T/st.
 expect_exit "exclude refuses a stale --out" 1 $Q exclude $V --ids $T/r.tsv --out $T/st.el
 cmp -s $T/st.el $T/st.bak && pass || fail "refused --out untouched"
 $Q exclude $V --ids $T/r.tsv --out $T/st.el 2>&1 >/dev/null | grep -qF 'covq remap' && pass || fail "refusal points to remap"
+# byte-safe reading: GBK bytes in an ANNOTATION line must not break --el
+printf 'ANNOTATION: "\xd6\xd0\xce\xc4"\n' > $T/ann.txt
+L=$(grep -n "y = 2'd2;" $T/ok.el | cut -d: -f1)
+sed "$((L-1))r $T/ann.txt" $T/ok.el > $T/gbk.el
+expect_exit "gbk annotation loads" 0 $Q summary $V --el $T/gbk.el
+[ -z "$(notes $Q summary $V --el $T/gbk.el)" ] && pass || fail "gbk annotation gives no note"
+expect_row "gbk annotation same table" $'line\t61\t64\t95.3' $Q summary $V --el $T/gbk.el --metric line
+awk '{l[NR]=$0} END{for(i=1;i<=NR;i++){s=l[i]; if(s ~ /^CHECKSUM/ && l[i+1]=="INSTANCE: covfix.u_dut") sub(/"[0-9]+ /,"\"1111111111 ",s); print s}}' $T/gbk.el > $T/gbk-stale.el
+LG=$(grep -n "y = 2'd2;" $T/gbk-stale.el | cut -d: -f1)
+expect_exit "stale gbk still exits 0" 0 $Q summary $V --el $T/gbk-stale.el
+notes $Q summary $V --el $T/gbk-stale.el | grep -qF "# note: $T/gbk-stale.el:$LG excluded nothing: Block" && pass || fail "stale gbk block noted"
 rm -rf $T
 
 # ---- fsdbq's background server runs covq too: one license; daemon and direct agree

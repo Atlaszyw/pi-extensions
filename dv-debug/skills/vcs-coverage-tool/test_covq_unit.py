@@ -409,6 +409,10 @@ class Notes(unittest.TestCase):
     def test_el_notes_no_dropped(self):
         self.assertEqual(covq.el_notes("w.el", "v", 4, []), [])
 
+    def test_el_printable(self):
+        self.assertEqual(covq.el_printable("a\udcd6b"), "a\ufffdb")
+        self.assertEqual(covq.el_printable("中文"), "中文")
+
 
 if __name__ == "__main__":
     unittest.main()

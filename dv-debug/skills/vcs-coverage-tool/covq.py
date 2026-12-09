@@ -159,6 +159,12 @@ def el_quoted(s):
     return _QUOTED_RE.findall(s)
 
 
+def el_printable(s):
+    """The file text made safe for output: bytes that are not valid UTF-8 (read
+    back via surrogateescape) become U+FFFD instead of crashing the writer."""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
 def _el_kind(line):
     words = line.split()
     return words[0] if words else ""
@@ -351,7 +357,7 @@ def el_notes(shown, vdb, n_entries, dropped):
     for e, code, detail in dropped[:20]:
         scope_part = "(%s %s)" % (e.scope_kind, e.scope) if e.scope_kind is not None else "(no scope)"
         out.append("%s:%s excluded nothing: %s %s: %s"
-                   % (shown, e.line, e.text.strip(), scope_part, _drop_reason(code, e, detail)))
+                   % (shown, e.line, el_printable(e.text.strip()), scope_part, _drop_reason(code, e, detail)))
     if len(dropped) > 20:
         counts = collections.OrderedDict()
         for _, code, _ in dropped[20:]:
@@ -570,13 +576,13 @@ def check_el(db, t, path):
     """(entries, dropped) for an .el file: each entry is loaded alone and counted
     against the vdb; dropped holds (ElEntry, code, detail) for the entries that
     exclude nothing."""
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         header, entries = parse_el(fh.read())
     dropped = []
     for e in entries:
         _c(t, "unload_exclusion")
         fd, tmp = tempfile.mkstemp(suffix=".el")
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as fh:
             fh.write(entry_el_text(header, e))
         try:
             _c(t, "load_exclude_file", tmp)
