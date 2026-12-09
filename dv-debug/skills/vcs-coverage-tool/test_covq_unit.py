@@ -1,4 +1,6 @@
 """Unit tests for the pure-Python parts of covq.py (no pynpi needed)."""
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -298,6 +300,90 @@ class ElParse(unittest.TestCase):
         mangled = "\r\n".join(ln + "  " for ln in EL_SAMPLE.rstrip("\n").split("\n")) + "\r\n"
         header2, entries2 = covq.parse_el(mangled)
         self.assertEqual([(e.line, e.key, e.context, e.text) for e in entries2], orig)
+
+
+class Notes(unittest.TestCase):
+    def setUp(self):
+        covq.NOTES[:] = []
+        _, entries = covq.parse_el(EL_SAMPLE)
+        by = {e.line: e for e in entries}
+        self.e22 = by[22]
+        self.e23 = by[23]
+
+    @staticmethod
+    def _tmp(text):
+        fh = tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False)
+        fh.write(text)
+        fh.close()
+        return fh.name
+
+    def test_emit_writes_notes_then_rows_and_clears(self):
+        covq.note("a\tb")
+        covq.note("a\tb")  # duplicate: not added twice
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            covq.emit(["x"], [[1]])
+        self.assertEqual(buf.getvalue(), "# note: a b\nx\n1\n")
+        self.assertEqual(covq.NOTES, [])
+
+    def test_die_writes_notes_to_stderr(self):
+        covq.note("a\tb")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                covq.die(2, "boom")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertEqual(buf.getvalue(), "# note: a b\ncovq: boom\n")
+
+    def test_read_items_skips_note_lines(self):
+        header = "id\tmetric\tinstance\tfile\tline\tgroup\titem\tstatus\tcount\tgoal\n"
+        row = "x\tline\tu\tf.sv\t3\tb\ts\tuncovered\t0\t-\n"
+        plain = self._tmp(header + row)
+        noted = self._tmp("# note: a\n# note: b\n" + header + row)
+        try:
+            self.assertEqual(covq.read_items(noted), covq.read_items(plain))
+        finally:
+            os.unlink(plain)
+            os.unlink(noted)
+
+    def test_read_ids_skips_note_lines(self):
+        noted = self._tmp("# note: a\nid\nx\ny\n")
+        try:
+            self.assertEqual(covq.read_ids(noted), ["x", "y"])
+        finally:
+            os.unlink(noted)
+
+    def test_el_notes_single_stale_checksum(self):
+        lines = covq.el_notes("w.el", "simv.vdb", 4, [(self.e22, "stale_checksum", ("1 2", "3 4"))])
+        self.assertEqual(lines, [
+            'w.el:22 excluded nothing: Block 17 "3928107587" "y = 2\'d2;" (INSTANCE covfix.u_dut): '
+            'CHECKSUM stale (file 1 2, design 3 4): RTL changed since the waiver was written',
+            "w.el: 1 of 4 entries excluded nothing; `covq remap simv.vdb w.el` shows what they map to now",
+        ])
+
+    def test_el_notes_all_failed(self):
+        lines = covq.el_notes("w.el", "v", 2, [(self.e22, "no_checksum", None), (self.e23, "no_checksum", None)])
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[-1],
+                         "w.el: none of its 2 entries excluded anything "
+                         "(mostly: no CHECKSUM line: pynpi ignores such entries, URG still applies them)")
+
+    def test_el_notes_truncation(self):
+        dropped = [(self.e22, "no_item", None)] * 25
+        lines = covq.el_notes("w.el", "v", 25, dropped)
+        self.assertEqual(len(lines), 22)
+        self.assertEqual(lines[20], "w.el: ... and 5 more: no_item x5")
+        self.assertEqual(lines[21],
+                         "w.el: none of its 25 entries excluded anything "
+                         "(mostly: CHECKSUM matches but the item no longer exists)")
+
+    def test_el_notes_no_instance_fills_scope(self):
+        e = self.e22._replace(scope="covfix.u_nope")
+        lines = covq.el_notes("w.el", "v", 2, [(e, "no_instance", None)])
+        self.assertIn("(INSTANCE covfix.u_nope): no instance covfix.u_nope in the vdb", lines[0])
+
+    def test_el_notes_no_dropped(self):
+        self.assertEqual(covq.el_notes("w.el", "v", 4, []), [])
 
 
 if __name__ == "__main__":

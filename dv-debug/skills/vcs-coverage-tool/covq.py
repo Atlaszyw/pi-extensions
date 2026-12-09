@@ -35,7 +35,19 @@ Leaf = collections.namedtuple("Leaf", "id metric instance file line group item s
 _npi = None  # (cov, npisys) once imported and initialized
 
 
+NOTES = []  # '# note: ...' lines queued for the next emitted table or error
+
+
+def note(text):
+    """Queue a '# note: ' line for the next table/error (deduplicated)."""
+    line = "# note: " + text
+    if line not in NOTES:
+        NOTES.append(line)
+
+
 def die(code, msg):
+    for line in NOTES:
+        sys.stderr.write(line.replace("\t", " ") + "\n")
     sys.stderr.write("covq: %s\n" % msg)
     sys.stderr.flush()
     sys.exit(code)
@@ -310,6 +322,53 @@ def entry_el_text(header, e):
     return header + "\n".join(e.context + (e.text,)) + "\n"
 
 
+DROP_REASONS = {
+    "no_checksum": "no CHECKSUM line: pynpi ignores such entries, URG still applies them",
+    "no_instance": "no instance {scope} in the vdb",
+    "no_module": "no instance of module {scope} in the vdb",
+    "stale_checksum": "CHECKSUM stale (file {old}, design {new}): RTL changed since the waiver was written",
+    "no_item": "CHECKSUM matches but the item no longer exists",
+    "unknown": "covq does not recognize this entry; pynpi applied nothing for it",
+}
+
+
+def _drop_reason(code, e, detail):
+    if code == "stale_checksum":
+        return DROP_REASONS[code].format(old=detail[0], new=detail[1])
+    if code in ("no_instance", "no_module"):
+        return DROP_REASONS[code].format(scope=e.scope)
+    return DROP_REASONS[code]
+
+
+def el_notes(shown, vdb, n_entries, dropped):
+    """Note bodies (no '# note: ' prefix) for the .el entries that excluded
+    nothing; dropped holds (ElEntry, code, detail), detail is (old, new) for
+    stale_checksum and None otherwise."""
+    if not dropped:
+        return []
+    out = []
+    for e, code, detail in dropped[:20]:
+        scope_part = "(%s %s)" % (e.scope_kind, e.scope) if e.scope_kind is not None else "(no scope)"
+        out.append("%s:%s excluded nothing: %s %s: %s"
+                   % (shown, e.line, e.text.strip(), scope_part, _drop_reason(code, e, detail)))
+    if len(dropped) > 20:
+        counts = collections.OrderedDict()
+        for _, code, _ in dropped[20:]:
+            counts[code] = counts.get(code, 0) + 1
+        parts = ", ".join("%s x%d" % (code, cnt) for code, cnt in sorted(counts.items(), key=lambda kv: -kv[1]))
+        out.append("%s: ... and %d more: %s" % (shown, len(dropped) - 20, parts))
+    k = len(dropped)
+    if k == n_entries:
+        codes = [code for _, code, _ in dropped]
+        most = collections.Counter(codes).most_common(1)[0][0]
+        out.append("%s: none of its %d entries excluded anything (mostly: %s)"
+                   % (shown, n_entries, DROP_REASONS[most]))
+    else:
+        out.append("%s: %d of %d entries excluded nothing; `covq remap %s %s` shows what they map to now"
+                   % (shown, k, n_entries, vdb, shown))
+    return out
+
+
 def delta(old_rows, new_rows):
     """[(id, change)] between two items tables (lists of dicts): newly_covered,
     lost, new_item, gone_item. Cross bins have no stable name once covered
@@ -346,7 +405,7 @@ def delta(old_rows, new_rows):
 def read_items(path):
     """Rows (dicts) of an items TSV; a file with another header is a usage error."""
     with open(user_path(path), encoding="utf-8") as fh:
-        lines = [ln.rstrip("\n") for ln in fh]
+        lines = [ln.rstrip("\n") for ln in fh if not ln.startswith("#")]
     if not lines or lines[0].split("\t") != ITEM_HEADER:
         die(EXIT_USAGE, "%s is not a covq items table (header: %s)" % (path, "\t".join(ITEM_HEADER)))
     return [dict(zip(ITEM_HEADER, ln.split("\t"))) for ln in lines[1:] if ln]
@@ -566,9 +625,12 @@ def select_tests(db, names):
 
 def emit(header, rows):
     w = sys.stdout.write
+    for line in NOTES:
+        w(line.replace("\t", " ") + "\n")
     w("\t".join(header) + "\n")
     for r in rows:
         w("\t".join(str(c) for c in r) + "\n")
+    del NOTES[:]
 
 
 # ---------------------------------------------------------------- commands
@@ -585,7 +647,7 @@ def _leaves(db, a):
 def read_ids(path):
     """Ids from the first column of a TSV file (a header 'id' is skipped)."""
     with open(user_path(path), encoding="utf-8") as fh:
-        ids = [ln.split("\t")[0].strip() for ln in fh if ln.strip()]
+        ids = [ln.split("\t")[0].strip() for ln in fh if ln.strip() and not ln.startswith("#")]
     return [i for i in ids if i and i != "id"]
 
 
@@ -960,6 +1022,7 @@ def run(argv, guard=_NoGuard):
     (die, argparse). The NPI session stays up: main() ends it, fsdbq's
     background server keeps it for the next command. guard() wraps opening and
     closing the vdb (the server's block that defers a cancel)."""
+    del NOTES[:]
     a = build_parser().parse_args(argv)
     if not a.cmd:
         build_parser().print_usage(sys.stderr)
