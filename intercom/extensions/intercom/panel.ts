@@ -6,7 +6,7 @@
 
 import { normalizeGroupName } from "./groups.ts";
 import { shortId, type PeerState } from "./peers.ts";
-import type { ResolvedRoster, Roster, RosterGroup, RosterMember } from "./roster.ts";
+import { foldRoster, validateRoster, type ResolvedRoster, type Roster, type RosterGroup, type RosterMember } from "./roster.ts";
 
 export interface PanelSession {
 	id: string;
@@ -236,16 +236,19 @@ export class GroupPanel {
 		}
 
 		const next = this.roster.rev + 1;
+		// Start from the roster with every takeover written in: an old id another session took
+		// over must not stay in one group while the user puts that old session in another.
+		const base = foldRoster(this.roster, this.resolved) ?? this.roster;
 		const resolvedId = (entry: RosterMember) => this.resolved.redirects.get(entry.id) ?? entry.id;
 		const groups: Record<string, RosterGroup> = {};
-		for (const [name, group] of Object.entries(this.roster.groups)) {
+		for (const [name, group] of Object.entries(base.groups)) {
 			if (name === e.name) continue;
 			const members = group.members.filter((entry) => !moved.includes(resolvedId(entry)));
 			groups[name] = { leader: group.leader, members };
 		}
 		const members: RosterMember[] = [];
 		const used = new Set<string>();
-		for (const entry of this.roster.groups[e.name]?.members ?? []) {
+		for (const entry of base.groups[e.name]?.members ?? []) {
 			const id = resolvedId(entry);
 			if (!e.ticked.has(id) || used.has(id)) continue;
 			members.push(id === entry.id ? entry : { id, since: next });
@@ -257,12 +260,18 @@ export class GroupPanel {
 			used.add(s.id);
 		}
 		groups[e.name] = { leader: e.leader, members };
+		const roster: Roster = { v: 1, rev: this.roster.rev, groups };
+		// What readers make of the file must be exactly what the user sees saved.
+		if (!sameRoster(validateRoster(roster), roster)) {
+			this.note = "名单里有冲突，没有保存；关掉面板再打开，重新改一次";
+			return NONE;
+		}
 
 		this.note =
 			moved.length > 0
 				? moved.map((id) => `${this.label(id)} 会从 ${this.groupOf(id)} 移到 ${e.name}`).join("；")
 				: `已保存 ${e.name}`;
-		return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups }, expectedRev: this.roster.rev, clear: e.isNew ? [e.name] : [] };
+		return { kind: "save", roster, expectedRev: this.roster.rev, clear: e.isNew ? [e.name] : [] };
 	}
 
 	// -------------------------------------------------------------- helpers
@@ -280,4 +289,21 @@ export class GroupPanel {
 		const rest = members.filter((id) => id !== leader).map((id) => this.label(id));
 		return rest.length > 0 ? `${head} · ${rest.join(", ")}` : head;
 	}
+}
+
+/** Same groups, leaders and entries (group order aside). */
+function sameRoster(a: Roster | undefined, b: Roster): boolean {
+	if (!a) return false;
+	const names = Object.keys(b.groups);
+	if (Object.keys(a.groups).length !== names.length) return false;
+	return names.every((name) => {
+		const x = a.groups[name];
+		const y = b.groups[name]!;
+		return (
+			x !== undefined &&
+			x.leader === y.leader &&
+			x.members.length === y.members.length &&
+			x.members.every((m, i) => m.id === y.members[i]!.id && m.since === y.members[i]!.since)
+		);
+	});
 }

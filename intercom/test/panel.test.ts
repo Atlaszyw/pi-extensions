@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { GroupPanel, type PanelKey, type PanelSession } from "../extensions/intercom/panel.ts";
-import { EMPTY_ROSTER, resolveRoster, type Roster } from "../extensions/intercom/roster.ts";
+import { EMPTY_ROSTER, resolveRoster, validateRoster, type Roster } from "../extensions/intercom/roster.ts";
 
 function session(id: string, patch: Partial<PanelSession> = {}): PanelSession {
 	return { id, label: id, state: "online", legacy: false, ...patch };
@@ -152,4 +152,30 @@ test("escape leaves edit for the list, and the list for the chat", () => {
 	press(p, "escape");
 	assert.equal(p.mode(), "list");
 	assert.deepEqual(press(p, "escape"), { kind: "close" });
+});
+
+test("ticking a replaced session into another group keeps both seats and one id per group", () => {
+	const roster: Roster = {
+		v: 1,
+		rev: 1,
+		groups: {
+			alpha: { leader: "a", members: [m("a"), m("x1")] },
+			beta: { leader: "b", members: [m("b"), m("c")] },
+		},
+	};
+	// x1 started over as x2 (alpha's seat), then the user resumed x1.
+	const peer = (id: string, patch: Record<string, unknown> = {}) =>
+		({ reg: { v: 1, id, cwd: "/p", host: "h", pid: 1, mode: "interactive", status: "idle", startedAt: "s", beat: 1, owner: "o", tcp: null, ...patch }, state: "online", lastChangeMs: 0 }) as never;
+	const peers = [peer("a"), peer("b"), peer("c"), peer("x1", { successor: { id: "x2", rev: 1 } }), peer("x2", { predecessor: { id: "x1", rev: 1 } })];
+	const p = new GroupPanel(roster, resolveRoster(roster, peers), [session("a"), session("b"), session("c"), session("x1", { replacedBy: "x2" }), session("x2")]);
+	press(p, "down", "enter");
+	assert.match(texts(p)[0] ?? "", /编辑组 beta/);
+	to(p, "x1");
+	const saved = press(p, "space", "enter");
+	assert.equal(saved.kind, "save");
+	if (saved.kind !== "save") return;
+	assert.deepEqual(saved.roster.groups.alpha, { leader: "a", members: [m("a"), m("x2", 2)] });
+	assert.deepEqual(saved.roster.groups.beta, { leader: "b", members: [m("b"), m("c"), m("x1", 2)] });
+	// What readers will make of it is exactly what was saved.
+	assert.deepEqual(validateRoster(saved.roster), saved.roster);
 });
