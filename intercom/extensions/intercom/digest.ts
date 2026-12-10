@@ -6,13 +6,18 @@
  */
 import type { GroupMessage } from "./groups.ts";
 
-export const GROUP_DIGEST = { quietMs: 30_000, maxWaitMs: 120_000, wakeGapMs: 300_000, maxWakes: 12 } as const;
+export const GROUP_DIGEST = { quietMs: 30_000, maxWaitMs: 120_000, wakeGapMs: 300_000, maxWakes: 12, forceMs: 600_000 } as const;
 
 export interface DigestTiming {
 	quietMs: number;
 	maxWaitMs: number;
 	wakeGapMs: number;
 	maxWakes: number;
+	/**
+	 * A post unread this long is pushed whatever holds it back: into an idle session despite a
+	 * pause, an Esc hold or the wake gap, or into the turn a busy session is running.
+	 */
+	forceMs: number;
 }
 
 export interface Unread {
@@ -129,6 +134,8 @@ export interface DigestDetails {
 	sid: string;
 	seen: Record<string, string[]>;
 	summary: string;
+	/** Tells a digest pushed into a running turn apart in the record; older digests have none. */
+	id?: string;
 }
 
 function isObject(x: unknown): x is Record<string, unknown> {
@@ -178,6 +185,22 @@ export class DigestScheduler {
 		const readyAt = Math.min(Math.max(...arrivals) + this.t.quietMs, Math.min(...arrivals) + this.t.maxWaitMs);
 		const at = Math.max(readyAt, this.lastWakeAt + this.t.wakeGapMs);
 		return this.clock() >= at ? { due: true } : { due: false, reason: "waiting", at };
+	}
+
+	/**
+	 * The oldest unread post has waited `forceMs`, so it is pushed now. `since` is when the user
+	 * last stopped the session with Esc, if that hold is still on: the push then also waits
+	 * `forceMs` from that moment, so a session the user has just stopped is not woken at once.
+	 */
+	overdue(arrivals: number[], since?: number): boolean {
+		if (arrivals.length === 0) return false;
+		const from = Math.max(Math.min(...arrivals), since ?? Number.NEGATIVE_INFINITY);
+		return this.clock() >= from + this.t.forceMs;
+	}
+
+	/** A forced wake went out: the next ordinary digest waits the wake gap, the pause count is untouched. */
+	forcedSent(): void {
+		this.lastWakeAt = this.clock();
 	}
 
 	wakeSent(): { justPaused: boolean } {

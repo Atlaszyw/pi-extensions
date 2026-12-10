@@ -10,6 +10,7 @@ import { chatButton, openChat } from "./chat.ts";
 import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
+	duration,
 	identityText,
 	inboundContent,
 	listText,
@@ -20,7 +21,7 @@ import {
 	userInboundContent,
 	type SenderRole,
 } from "./format.ts";
-import { GROUP_MESSAGE_TYPE, GroupChat, NOT_IN_GROUP, type GroupHost, type GroupResult } from "./groupchat.ts";
+import { GROUP_MESSAGE_TYPE, GroupChat, NOT_IN_GROUP, recordedDigestIds, type GroupHost, type GroupResult } from "./groupchat.ts";
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
@@ -86,6 +87,10 @@ const ASK_RESTORE_MS = 24 * 3600_000;
 const ERROR_NOTIFY_MS = 60_000;
 /** A wake sent this recently whose turn has not started yet still counts as in flight. */
 const WAKE_IN_FLIGHT_MS = 10_000;
+/** A forced wake that finds the session busy, compacting or starting over looks again this much later. */
+const FORCE_RETRY_MS = 2_000;
+/** setTimeout fires at once for a longer delay, so PI_INTERCOM_FORCE_MS is capped here (24.8 days). */
+const MAX_TIMER_MS = 2_147_483_647;
 const OWNER_KEY = Symbol.for("pi-intercom-lite.process");
 
 /**
@@ -123,6 +128,16 @@ interface State {
 	pausedPeers: Set<string>;
 	/** One catch-up wake per held peer, at the moment its window frees a slot. */
 	catchTimers: Map<string, NodeJS.Timeout>;
+	/**
+	 * How long a message may sit in the conversation, or a group post unread, before it is
+	 * pushed whatever holds it back (PI_INTERCOM_FORCE_MS).
+	 */
+	forceMs: number;
+	/** The forced wake for messages put into the conversation without a turn, and when the first came. */
+	forceTimer?: NodeJS.Timeout;
+	forceSince?: number;
+	/** An instruction from the user over an hour old went in since the last turn: a forced wake must not hurry it. */
+	forceStale?: boolean;
 	/** A reply may still be in flight while the target already looks gone. */
 	deadGrace: DeadPeerGrace;
 	currentAsk?: string;
@@ -189,12 +204,17 @@ function pollMs(env: NodeJS.ProcessEnv = process.env): number {
 	return numberEnv(env, "PI_INTERCOM_POLL_MS", 2000);
 }
 
+function forceMs(env: NodeJS.ProcessEnv = process.env): number {
+	return Math.min(numberEnv(env, "PI_INTERCOM_FORCE_MS", GROUP_DIGEST.forceMs), MAX_TIMER_MS);
+}
+
 function groupTiming(env: NodeJS.ProcessEnv = process.env): DigestTiming {
 	return {
 		quietMs: numberEnv(env, "PI_INTERCOM_GROUP_QUIET_MS", GROUP_DIGEST.quietMs),
 		maxWaitMs: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAIT_MS", GROUP_DIGEST.maxWaitMs),
 		wakeGapMs: numberEnv(env, "PI_INTERCOM_GROUP_WAKE_MS", GROUP_DIGEST.wakeGapMs),
 		maxWakes: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAKES", GROUP_DIGEST.maxWakes),
+		forceMs: forceMs(env),
 	};
 }
 
@@ -387,10 +407,67 @@ function acceptIncoming(s: State): boolean {
 	return true;
 }
 
-/** Cancel every scheduled catch-up wake (any turn start, pause, or shutdown). */
+/** Cancel every scheduled catch-up wake and the forced wake (any turn start, or shutdown). */
 function clearCatchTimers(s: State): void {
 	for (const timer of s.catchTimers.values()) clearTimeout(timer);
 	s.catchTimers.clear();
+	if (s.forceTimer) clearTimeout(s.forceTimer);
+	s.forceTimer = undefined;
+	s.forceSince = undefined;
+	s.forceStale = undefined;
+}
+
+/**
+ * A message went into the conversation of an idle session without starting a turn: held by the
+ * reply-loop breaker, from a peer whose wakes are paused, or released after an Esc. The model
+ * reads it only when something starts a turn, which for a paused peer may be never. So when the
+ * session is still idle `forceMs` after the first such message, it is woken once anyway; any
+ * turn start clears this. The first message sets the time, later ones ride along.
+ */
+function scheduleForceWake(s: State): void {
+	s.forceSince ??= Date.now();
+	if (s.forceTimer) return;
+	armForceWake(s, Math.max(0, s.forceSince + s.forceMs - Date.now()));
+}
+
+function armForceWake(s: State, delay: number): void {
+	const timer = setTimeout(() => {
+		s.forceTimer = undefined;
+		forceWake(s);
+	}, delay);
+	timer.unref?.();
+	s.forceTimer = timer;
+}
+
+function forceWake(s: State): void {
+	if (s.stopped || s.forceSince === undefined) return;
+	// A turn is running or settling, a wake of ours is on its way to one, pi is compacting, or
+	// the session is about to start over. Look again shortly: a turn that really starts cancels
+	// this (agent_start), a start-over stops this runtime, and one that never comes (a start-over
+	// called off) leaves the messages unread, so the wake must not just be dropped.
+	const inFlight = s.wakeAt !== undefined && Date.now() - s.wakeAt < WAKE_IN_FLIGHT_MS;
+	if (s.pendingReset || s.switching || s.running || inFlight || !s.ctx.isIdle()) {
+		armForceWake(s, FORCE_RETRY_MS);
+		return;
+	}
+	const waited = duration(Date.now() - s.forceSince);
+	const stale = s.forceStale
+		? " An instruction from your user marked as sent long ago still needs your user's go-ahead before you act on it."
+		: "";
+	s.forceSince = undefined;
+	s.wakeAt = Date.now();
+	try {
+		s.pi.sendMessage(
+			{
+				customType: "intercom-wake",
+				content: `Intercom messages above have waited ${waited} without a turn; handle them now. Reply only if needed.${stale}`,
+				display: true,
+			},
+			{ triggerTurn: true },
+		);
+	} catch (error) {
+		reportError(s, error);
+	}
 }
 
 /**
@@ -556,6 +633,10 @@ async function deliver(s: State, msg: Message): Promise<"done" | "deferred"> {
 		// agent_settled, even when the run is aborted.
 		busy ? { triggerTurn: false } : wake ? { triggerTurn: true } : { triggerTurn: false },
 	);
+	// In the conversation of an idle session, but no turn reads it. An instruction from the user
+	// that is over an hour old waits for the user on purpose; anything else is pushed later.
+	if (!busy && !wake && staleFor === undefined) scheduleForceWake(s);
+	else if (!busy && staleFor !== undefined) s.forceStale = true;
 	refreshStatus(s);
 
 	if (busy) {
@@ -840,6 +921,31 @@ async function takeSeat(s: State, handoff: Handoff): Promise<void> {
 	notify(s.ctx, `this session took over ${handoff.name ?? shortId(handoff.fromId)} in group #${seat.group}`);
 }
 
+/**
+ * One of our messages (point-to-point, or a group digest) came after the model's last message:
+ * the model has not read it. Entries that never reach the model (state records, labels, the
+ * session name) are looked past; anything else that is a message ends the search. With
+ * `pastAborted`, so is the empty assistant message pi writes when the user stops a run: the
+ * model never answered what came before it.
+ */
+function oursAfterLastMessage(branch: unknown[], opts: { pastAborted?: boolean } = {}): boolean {
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i] as { type?: unknown; customType?: unknown; message?: { role?: unknown; stopReason?: unknown } } | undefined;
+		if (!entry || typeof entry !== "object") continue;
+		if (opts.pastAborted && entry.type === "message" && entry.message?.role === "assistant" && entry.message.stopReason === "aborted") {
+			continue;
+		}
+		if (entry.type === "custom_message") {
+			if (entry.customType === MESSAGE_TYPE || entry.customType === GROUP_MESSAGE_TYPE) return true;
+			continue;
+		}
+		if (entry.type === "custom" || entry.type === "label" || entry.type === "session_info") continue;
+		if (entry.type === "model_change" || entry.type === "thinking_level_change") continue;
+		return false;
+	}
+	return false;
+}
+
 /** Ids of intercom messages already written into this session's record. */
 function recordedMessageIds(ctx: ExtensionContext): Set<string> {
 	const ids = new Set<string>();
@@ -1027,6 +1133,9 @@ function groupHost(s: State): GroupHost {
 			!s.running &&
 			s.ctx.isIdle() &&
 			!(s.wakeAt !== undefined && Date.now() - s.wakeAt < WAKE_IN_FLIGHT_MS),
+		// Mid-turn as point-to-point delivery reads it: running, and pi not idle (a compaction
+		// outside a run has isIdle() false but running unset).
+		busy: () => !s.stopped && !s.pendingReset && !s.switching && s.running && !s.ctx.isIdle(),
 		noteWake: () => {
 			s.wakeAt = Date.now();
 		},
@@ -1042,6 +1151,14 @@ function groupHost(s: State): GroupHost {
 		notify: (text, level) => notify(s.ctx, text, level),
 		reportError: (error) => reportError(s, error),
 	};
+}
+
+function sessionBranch(ctx: ExtensionContext): unknown[] {
+	try {
+		return ctx.sessionManager.getBranch();
+	} catch {
+		return [];
+	}
 }
 
 function sessionEntries(ctx: ExtensionContext): unknown[] {
@@ -1129,6 +1246,7 @@ async function startRuntime(
 		held: new Set(),
 		pausedPeers: new Set(),
 		catchTimers: new Map(),
+		forceMs: forceMs(env),
 		deadGrace: new DeadPeerGrace(t.heartbeatMs * 3),
 		// Only an LSF job can have peers on other nodes; on a workstation the local-disk warning
 		// is noise, so it is kept (for the startup notice and the list) only inside a job.
@@ -1796,6 +1914,11 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			s.quiet.add(msgId);
 			void s.receiver.release(msgId).catch((error: unknown) => reportError(s, error));
 		}
+		// A run the user stopped with Esc: what we put into it after its last step (a group digest
+		// pushed in, a message queued for the turn's end) is in the record now, but the model never
+		// read it. Like a message released after an Esc, it gets a forced wake `forceMs` from now,
+		// unless a turn starts first.
+		if (event.aborted === true && oursAfterLastMessage(sessionBranch(s.ctx), { pastAborted: true })) scheduleForceWake(s);
 		void writeReg(session, { status: "idle" });
 		// Group posts that piled up during the turn go out now if their batch is ready, unless the
 		// user just stopped the run with Esc. A turn requested here starts after every settled
@@ -1819,9 +1942,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 	pi.on("agent_before_settle", (_event, ctx) => {
 		const s = session.current;
 		if (!s || s.stopped) return;
-		const branch = ctx.sessionManager.getBranch();
-		const last = branch[branch.length - 1] as { type?: unknown; customType?: unknown } | undefined;
-		if (last?.type === "custom_message" && last.customType === MESSAGE_TYPE) return { continue: true };
+		if (oursAfterLastMessage(ctx.sessionManager.getBranch())) return { continue: true };
 		// A message that arrived after the last turn_end is still waiting in pi's pending queue
 		// when this boundary runs (pi emits the boundary first and flushes afterwards), so the
 		// record does not show it yet. Ask for one more round: the flush happens before the
@@ -1833,6 +1954,8 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 			s.continuedFor.add(msgId);
 			return { continue: true };
 		}
+		// The same for a group digest pushed into this run.
+		if (s.groups?.needsRound(() => recordedDigestIds(sessionEntries(ctx)))) return { continue: true };
 		return;
 	});
 

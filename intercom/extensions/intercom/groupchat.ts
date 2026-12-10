@@ -66,6 +66,8 @@ export interface GroupHost {
 	print: boolean;
 	/** Not running, pi idle, and no wake sent in the last 10 s that has not started its turn yet. */
 	idle(): boolean;
+	/** A turn is running (not a compaction), and the session is not about to start over. */
+	busy(): boolean;
 	/** Record that a turn was just requested with triggerTurn. */
 	noteWake(): void;
 	stopped(): boolean;
@@ -112,6 +114,19 @@ function withValidSeen(details: unknown): unknown {
 	return { ...details, seen: Object.fromEntries(Object.entries(seen).filter(([group]) => isGroupName(group))) };
 }
 
+/** The ids of the digests in a session record (digests without one are skipped). */
+export function recordedDigestIds(entries: unknown[]): Set<string> {
+	const ids = new Set<string>();
+	for (const raw of entries) {
+		if (!raw || typeof raw !== "object") continue;
+		const entry = raw as { type?: unknown; customType?: unknown; details?: unknown };
+		if (entry.type !== "custom_message" || entry.customType !== GROUP_MESSAGE_TYPE) continue;
+		const id = (entry.details as { id?: unknown } | null | undefined)?.id;
+		if (typeof id === "string") ids.add(id);
+	}
+	return ids;
+}
+
 export class GroupChat {
 	private readonly host: GroupHost;
 	private readonly pollMs: number;
@@ -125,9 +140,16 @@ export class GroupChat {
 	private lastCleanupAt = Number.NEGATIVE_INFINITY;
 	/**
 	 * The last run ended with Esc: no digest starts a turn until the user types or a later run
-	 * settles normally. Unread posts keep counting; the status line marks them "held".
+	 * settles normally, or until a post has waited `forceMs` since then. Unread posts keep
+	 * counting; the status line marks them "held".
 	 */
 	private afterAbort = false;
+	/** When that Esc happened. */
+	private abortedAt = Number.NEGATIVE_INFINITY;
+	/** Digests pushed into the running turn; cleared when the run settles. */
+	private readonly injected = new Set<string>();
+	/** Of those, the ones already granted one more round at the settle boundary. */
+	private readonly continuedFor = new Set<string>();
 	/** Consecutive failed reads per group and key; a success or a vanished file clears the count. */
 	private readonly failures = new Map<string, Map<string, number>>();
 	/** The last roster read: a broken file warns once, when it turns broken. */
@@ -220,37 +242,87 @@ export class GroupChat {
 	}
 
 	/**
-	 * Send one digest of every unread post when the session is idle and the scheduler says it
-	 * is time. Synchronous from the idle check to sendMessage: an await in between would let a
-	 * turn start (or a point-to-point wake go out) after the check.
+	 * Send one digest of every unread post when it is time. Synchronous from the idle and busy
+	 * checks to sendMessage: an await in between would let a turn start (or a point-to-point wake
+	 * go out) after the check.
+	 *
+	 * - Idle: when the scheduler says the batch is ready, unless group wakes are paused or the
+	 *   user stopped the last run with Esc. A post unread for `forceMs` goes out anyway, waking
+	 *   the session despite the pause, the Esc hold (counted from the Esc) and the wake gap.
+	 * - Busy: nothing, until a post has been unread for `forceMs`. Then the digest is pushed
+	 *   into the running turn without starting another one: pi appends it when the current step
+	 *   ends, and the model reads it at its next step (see needsRound for the last step).
 	 */
 	deliverIfDue(): void {
 		const host = this.host;
-		if (host.stopped() || host.print || this.afterAbort || !host.idle()) return;
+		if (host.stopped() || host.print) return;
 		const unread = this.book.unread();
-		if (!this.scheduler.decide(unread.map((u) => u.arrivedAt)).due) return;
+		if (unread.length === 0) return;
+		const arrivals = unread.map((u) => u.arrivedAt);
 
-		const { text, seen, summary } = digestText(unread);
+		if (host.idle()) {
+			const ready = !this.afterAbort && this.scheduler.decide(arrivals).due;
+			if (!ready && !this.scheduler.overdue(arrivals, this.afterAbort ? this.abortedAt : undefined)) return;
+			const { text, seen, summary } = digestText(unread);
+			if (!this.send(text, seen, summary, true)) return;
+			if (!ready) {
+				this.scheduler.forcedSent();
+			} else if (this.scheduler.wakeSent().justPaused) {
+				host.notify(
+					`group chat woke this session ${this.timing.maxWakes} times without you typing; ` +
+						"group wakes are paused until you type something",
+					"warning",
+				);
+			}
+			host.refreshStatus();
+			return;
+		}
+
+		if (host.busy() && this.scheduler.overdue(arrivals)) {
+			const { text, seen, summary } = digestText(unread, { midTurnMs: this.timing.forceMs });
+			if (this.send(text, seen, summary, false)) host.refreshStatus();
+		}
+	}
+
+	/** Mark the posts seen and send the digest; `wake` starts a turn, otherwise it joins the running one. */
+	private send(text: string, seen: Record<string, string[]>, summary: string, wake: boolean): boolean {
+		const host = this.host;
 		for (const [group, keys] of Object.entries(seen)) this.book.markSeen(group, keys);
-		host.noteWake();
-		const details: DigestDetails = { v: 1, sid: host.selfId, seen, summary };
+		if (wake) host.noteWake();
+		const id = randomUUID();
+		const details: DigestDetails = { v: 1, sid: host.selfId, seen, summary, id };
+		// Registered before the send: pi may record the message before sendMessage returns.
+		if (!wake) this.injected.add(id);
 		try {
 			host.pi.sendMessage(
 				{ customType: GROUP_MESSAGE_TYPE, content: text, display: true, details },
-				{ triggerTurn: true },
+				// Explicitly false while busy, never undefined: undefined would steer the digest into
+				// the agent's queue, which an abort or clear_queue can empty.
+				{ triggerTurn: wake },
 			);
 		} catch (error) {
+			this.injected.delete(id);
 			host.reportError(error);
-			return;
+			return false;
 		}
-		if (this.scheduler.wakeSent().justPaused) {
-			host.notify(
-				`group chat woke this session ${this.timing.maxWakes} times without you typing; ` +
-					"group wakes are paused until you type something",
-				"warning",
-			);
+		return true;
+	}
+
+	/**
+	 * At the settle boundary: a digest pushed into this run that pi has not appended yet (it
+	 * arrived after the last step ended) would reach the record only after the model's last
+	 * word. True once per such digest, so the caller asks pi for one more round, in which the
+	 * model reads it. `recorded` gives the digest ids already in the session record.
+	 */
+	needsRound(recorded: () => Set<string>): boolean {
+		if (this.injected.size === 0) return false;
+		const ids = recorded();
+		for (const id of this.injected) {
+			if (ids.has(id) || this.continuedFor.has(id)) continue;
+			this.continuedFor.add(id);
+			return true;
 		}
-		host.refreshStatus();
+		return false;
 	}
 
 	/**
@@ -283,13 +355,17 @@ export class GroupChat {
 	}
 
 	/**
-	 * A run settled. One the user stopped with Esc is not followed by a digest, the same rule
-	 * point-to-point delivery keeps; a run that ends normally lifts that again. Otherwise this
-	 * is the moment posts that piled up during the turn go out.
+	 * A run settled. One the user stopped with Esc is not followed by a digest (until a post has
+	 * waited `forceMs` since the Esc), the same rule point-to-point delivery keeps; a run that
+	 * ends normally lifts that again. Otherwise this is the moment posts that piled up during
+	 * the turn go out.
 	 */
 	settled(aborted: boolean): void {
+		this.injected.clear();
+		this.continuedFor.clear();
 		const changed = this.afterAbort !== aborted;
 		this.afterAbort = aborted;
+		if (aborted) this.abortedAt = this.clock();
 		if (changed) this.host.refreshStatus();
 		this.deliverIfDue();
 	}

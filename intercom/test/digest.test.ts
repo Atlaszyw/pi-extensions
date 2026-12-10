@@ -212,3 +212,28 @@ test("a post with origin user never becomes unread", () => {
 	assert.deepEqual(book.unread(), []);
 	assert.deepEqual(book.toRead("design", ["k1"]), []);
 });
+
+test("a post unread for forceMs is overdue; an Esc moves that to forceMs after the Esc", () => {
+	const c = clock(0);
+	const s = new DigestScheduler(GROUP_DIGEST, c.now);
+	assert.equal(s.overdue([]), false);
+	c.set(GROUP_DIGEST.forceMs + 999);
+	assert.equal(s.overdue([1000, 5000]), false, "the oldest post sets the time");
+	c.set(GROUP_DIGEST.forceMs + 1000);
+	assert.equal(s.overdue([1000, 5000]), true);
+	assert.equal(s.overdue([1000], 60_000), false, "an Esc after the post");
+	c.set(GROUP_DIGEST.forceMs + 60_000);
+	assert.equal(s.overdue([1000], 60_000), true);
+});
+
+test("a forced wake is no wake for the pause count, but the next digest waits the wake gap", () => {
+	const c = clock(0);
+	const s = new DigestScheduler({ ...GROUP_DIGEST, maxWakes: 2 }, c.now);
+	s.forcedSent();
+	s.forcedSent();
+	assert.equal(s.isPaused(), false);
+	c.set(GROUP_DIGEST.wakeGapMs - 1);
+	assert.equal(s.decide([0]).due, false);
+	c.set(GROUP_DIGEST.wakeGapMs);
+	assert.deepEqual(s.decide([0]), { due: true });
+});

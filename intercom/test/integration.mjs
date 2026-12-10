@@ -1048,6 +1048,52 @@ test("two peers that always answer stop waking each other after the limit", asyn
 	}
 });
 
+test("messages from a peer whose wakes are paused still wake the session after PI_INTERCOM_FORCE_MS", async (t) => {
+	const cwd = workdir();
+	const env = {
+		...baseEnv(),
+		PI_INTERCOM_TCP: "0",
+		PI_INTERCOM_WAKE_WINDOW_MS: "3000",
+		PI_INTERCOM_WAKE_MAX: "2",
+		PI_INTERCOM_FORCE_MS: "8000",
+	};
+	const a = startPi({ cwd, sessionDir: join(cwd, ".sessions-a"), env });
+	const b = startPi({ cwd, sessionDir: join(cwd, ".sessions-b"), env });
+	const forced = (pi) => pi.injected().filter((m) => m.text.includes("without a turn; handle them now"));
+	try {
+		await a.prompt("/intercom name a");
+		await b.prompt("/intercom name b");
+		await waitUntilListed(a, "b");
+
+		// The same endless PING loop as above, until the breaker pauses one side's wakes.
+		await a.prompt("PING_B now");
+		const paused = () =>
+			[a, b].some((pi) =>
+				pi.events.some(
+					(m) => m.type === "extension_ui_request" && m.method === "notify" && /automatic wakes from it are paused/.test(m.message ?? ""),
+				),
+			);
+		await eventually(paused, 40000, "a pause");
+		const pausedAt = Date.now();
+		assert.equal(forced(a).length + forced(b).length, 0, "nothing forced before the pause");
+
+		// The paused side holds the last PING without a turn; after FORCE_MS it is woken anyway.
+		await eventually(() => forced(a).length + forced(b).length >= 1, 20000, "a forced wake");
+		const waited = Date.now() - pausedAt;
+		t.diagnostic(`forced wake ${waited} ms after the pause notice`);
+		assert.ok(waited >= 7000, `forced only ${waited} ms after the pause`);
+		const wake = [...forced(a), ...forced(b)][0];
+		assert.match(wake.text, /^Intercom messages above have waited \d+s without a turn/);
+
+		// The forced turn answers with plain text, so the two go quiet; a forced wake is no loop.
+		await loopStops([a, b], 10000, 60000);
+		assert.ok(forced(a).length + forced(b).length <= 4, `forced wakes: a ${forced(a).length}, b ${forced(b).length}`);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
 const commandNames = (response) => (response?.data?.commands ?? []).map((c) => c.name);
 
 test("/new keeps the intercom tool and command", async () => {
@@ -1424,6 +1470,112 @@ test("group: posts in a row make one digest, and the next batch waits for the wa
 		assert.match(digests(b)[1].text, /GROUP-THREE/);
 		assert.doesNotMatch(digests(b)[1].text, /GROUP-ONE|GROUP-TWO/);
 		assert.equal(digests(b).length, 2);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+/** Index of the `n`th (1-based) agent_settled event, or -1. */
+const settledAt = (pi, n) => nthEventAt(pi, "agent_settled", n);
+const digestEventAt = (pi) => pi.events.findIndex((m) => m.type === "message_end" && m.message?.customType === "intercom-group");
+const assistantAt = (pi, from, text) =>
+	pi.events.findIndex((m, i) => i > from && m.type === "message_end" && m.message?.role === "assistant" && textOf(m.message.content).includes(text));
+
+test("group: a post unread for PI_INTERCOM_FORCE_MS reaches a busy member inside its turn", async () => {
+	const cwd = workdir();
+	const env = groupEnv({ PI_INTERCOM_FORCE_MS: "1000" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await inDesign(cwd, a, b);
+
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("POST_ONE");
+		await busy;
+
+		// Pushed into the slow turn after its bash step, and read by the model in the same run.
+		const end = settledAt(b, settledBefore + 1);
+		const digest = digestEventAt(b);
+		assert.ok(digest >= 0 && digest < end, `digest at ${digest}, the turn settled at ${end}`);
+		assert.match(digests(b)[0].text, /GROUP-ONE/);
+		assert.match(digests(b)[0].text, /while you worked/);
+		const ack = assistantAt(b, digest, "ACK-GROUP");
+		assert.ok(ack > digest && ack < end, "the model answered the digest before the turn settled");
+
+		await sleep(1500);
+		assert.equal(b.settledCount(), settledBefore + 1, "no turn of its own for the digest");
+		assert.equal(digests(b).length, 1, "and no second digest");
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("group: a digest pushed during the turn's last step gets one more round", async () => {
+	const cwd = workdir();
+	const env = groupEnv({ PI_INTERCOM_FORCE_MS: "1000" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	try {
+		await inDesign(cwd, a, b);
+
+		const settledBefore = b.settledCount();
+		// One step only: a 2.5 s text reply, no tool call. The digest is pushed while it streams.
+		const slow = b.prompt("SLOWLLM").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("POST_ONE");
+		await slow;
+
+		const end = settledAt(b, settledBefore + 1);
+		const digest = digestEventAt(b);
+		assert.ok(digest >= 0 && digest < end, `digest at ${digest}, the turn settled at ${end}`);
+		assert.ok(assistantAt(b, -1, "ACK-SLOW") < digest, "the digest came after the step's reply");
+		const ack = assistantAt(b, digest, "ACK-GROUP");
+		assert.ok(ack > digest && ack < end, "one more round in the same run read it");
+		await sleep(1500);
+		assert.equal(b.settledCount(), settledBefore + 1);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("group: a digest pushed into a run the user aborts is read after PI_INTERCOM_FORCE_MS, counted from the Esc", async () => {
+	const cwd = workdir();
+	const env = groupEnv({ PI_INTERCOM_FORCE_MS: "1500" });
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const forced = () => b.injected().filter((m) => m.text.includes("without a turn; handle them now"));
+	try {
+		await inDesign(cwd, a, b);
+		const settledBefore = b.settledCount();
+		const busy = b.prompt("SLEEP3").catch(() => {});
+		await eventually(() => registrationOf(cwd, b.pid)?.status === "busy", 15000, "b to be busy");
+		await a.prompt("POST_ONE");
+		// Overdue (1.5 s) and pushed into the bash step, which still has a second or so to run.
+		await sleep(1800);
+		const aborted = await b.send({ type: "abort" });
+		assert.equal(aborted.success, true, JSON.stringify(aborted));
+		const abortedAt = Date.now();
+		await busy;
+		await eventually(() => b.settledCount() > settledBefore, 10000, "the aborted run to settle");
+
+		// pi wrote the digest into the record when the run stopped, after the model's last word.
+		const digest = digestEventAt(b);
+		assert.ok(digest >= 0 && digest < settledAt(b, settledBefore + 1), "the digest is in the aborted run");
+		assert.equal(assistantAt(b, digest, "ACK-GROUP"), -1, "unread so far");
+		assert.equal(forced().length, 0, "not woken right after the Esc");
+
+		await eventually(() => forced().length === 1, 10000, "the forced wake");
+		const waited = Date.now() - abortedAt;
+		assert.ok(waited >= 1300, `woken ${waited} ms after the Esc`);
+		await eventually(() => b.settledCount() > settledBefore + 1, 10000, "the forced turn");
+		await sleep(2000);
+		assert.equal(forced().length, 1, "once");
+		assert.equal(digests(b).length, 1, "the digest is not sent again");
 	} finally {
 		await a.stop();
 		await b.stop();

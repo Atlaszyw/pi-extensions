@@ -17,6 +17,7 @@ test("restore ignores group names that are not valid", () => {
 			selfId,
 			print: false,
 			idle: () => false,
+			busy: () => false,
 			noteWake: () => {},
 			stopped: () => false,
 			peers: () => [],
@@ -29,7 +30,7 @@ test("restore ignores group names that are not valid", () => {
 		} as unknown as GroupHost;
 		const chat = new GroupChat(host, {
 			pollMs: 1000,
-			timing: { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3 },
+			timing: { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3, forceMs: 10000 },
 		});
 		const join = (group: string) => ({
 			type: "custom",
@@ -55,12 +56,13 @@ test("restore ignores group names that are not valid", () => {
 });
 
 /**
- * A GroupChat on a temp folder with a recording host. `idle` is false unless the test says
- * otherwise, so nothing is delivered; `now` replaces the chat's clock.
+ * A GroupChat on a temp folder with a recording host. `idle` and `busy` are false unless the
+ * test says otherwise, so nothing is delivered; `now` replaces the chat's clock.
  */
 function fixture(
 	opts: {
 		idle?: () => boolean;
+		busy?: () => boolean;
 		now?: () => number;
 		refreshRoster?: () => Promise<"ok" | "missing" | "invalid">;
 	} = {},
@@ -68,7 +70,7 @@ function fixture(
 	const root = mkdtempSync(join(tmpdir(), "intercom-groupchat-"));
 	const selfId = "self-1";
 	const records: { customType: string; data: any }[] = [];
-	const sent: { content: string; options: unknown }[] = [];
+	const sent: { content: string; details: any; options: unknown }[] = [];
 	const notices: { text: string; level?: string }[] = [];
 	const errors: unknown[] = [];
 	let refreshes = 0;
@@ -78,12 +80,14 @@ function fixture(
 	const host = {
 		pi: {
 			appendEntry: (customType: string, data: unknown) => records.push({ customType, data }),
-			sendMessage: (message: { content: string }, options: unknown) => sent.push({ content: message.content, options }),
+			sendMessage: (message: { content: string; details?: unknown }, options: unknown) =>
+				sent.push({ content: message.content, details: message.details, options }),
 		},
 		root,
 		selfId,
 		print: false,
 		idle: opts.idle ?? (() => false),
+		busy: opts.busy ?? (() => false),
 		noteWake: () => {
 			wakes++;
 		},
@@ -99,7 +103,7 @@ function fixture(
 		notify: (text: string, level?: string) => notices.push({ text, level }),
 		reportError: (error: unknown) => errors.push(error),
 	} as unknown as GroupHost;
-	const timing = { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3 };
+	const timing = { quietMs: 300, maxWaitMs: 1500, wakeGapMs: 2000, maxWakes: 3, forceMs: 10000 };
 	const chat = new GroupChat(host, { pollMs: 1000, timing, ...(opts.now ? { now: opts.now } : {}) });
 	let n = 0;
 	/** A post from another session, each one a second after the last so keys sort in write order. */
@@ -444,6 +448,143 @@ test("a broken roster file keeps the group and warns once", async () => {
 		await f.chat.poll();
 		await f.chat.poll();
 		assert.equal(warned(), 2, "broken again after it was fixed: one more warning");
+	} finally {
+		f.done();
+	}
+});
+
+// ---------------------------------------------------------------- forced pushes
+
+test("a paused session still gets a post that waited forceMs, and that wake does not count", async () => {
+	let now = Date.UTC(2026, 11, 6, 12, 0, 0);
+	const f = fixture({ idle: () => true, now: () => now });
+	try {
+		await f.enter("design");
+		// Three ordinary wakes (maxWakes) pause group wakes.
+		for (let i = 0; i < f.timing.maxWakes; i++) {
+			await f.post("design", `chatter ${i}`);
+			await f.chat.poll();
+			now += f.timing.wakeGapMs;
+			f.chat.deliverIfDue();
+		}
+		assert.equal(f.sent.length, 3);
+		assert.equal(f.notices.filter((n) => n.text.includes("paused")).length, 1);
+
+		await f.post("design", "the one that matters");
+		await f.chat.poll();
+		now += f.timing.wakeGapMs;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 3, "paused: nothing yet");
+		assert.equal(f.chat.statusSuffix(), " · #design 1 paused");
+
+		now += f.timing.forceMs - f.timing.wakeGapMs - 1;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 3, "one ms short of forceMs");
+		now += 1;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 4, "pushed at forceMs");
+		assert.deepEqual(f.sent[3].options, { triggerTurn: true });
+		assert.ok(f.sent[3].content.includes("[10:00 peer] the one that matters"));
+		assert.doesNotMatch(f.sent[3].content, /while you worked/);
+		assert.equal(f.wakes(), 4);
+		assert.equal(f.notices.filter((n) => n.text.includes("paused")).length, 1, "no second pause notice");
+
+		// Still paused for ordinary digests: the next post waits for forceMs again.
+		await f.post("design", "later");
+		await f.chat.poll();
+		now += f.timing.wakeGapMs + f.timing.quietMs;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 4);
+		assert.equal(f.chat.statusSuffix(), " · #design 1 paused");
+	} finally {
+		f.done();
+	}
+});
+
+test("after Esc, a forced push waits forceMs from the Esc, not from the post", async () => {
+	let now = Date.UTC(2026, 11, 6, 12, 0, 0);
+	let idle = false;
+	const f = fixture({ idle: () => idle, now: () => now });
+	try {
+		await f.enter("design");
+		await f.post("design", "posted while the turn ran");
+		await f.chat.poll();
+		// The turn ran past forceMs (busy() is false here, so nothing was pushed into it) and the
+		// user stopped it with Esc.
+		now += f.timing.forceMs + 5000;
+		idle = true;
+		f.chat.settled(true);
+		assert.equal(f.sent.length, 0, "not woken right after the Esc");
+		assert.equal(f.chat.statusSuffix(), " · #design 1 held");
+
+		now += f.timing.forceMs - 1;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 0);
+		now += 1;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 1, "forceMs after the Esc");
+		assert.deepEqual(f.sent[0].options, { triggerTurn: true });
+		assert.equal(f.chat.statusSuffix(), "", "nothing unread is left to mark held");
+	} finally {
+		f.done();
+	}
+});
+
+test("a busy session gets an overdue digest in its running turn, without a wake", async () => {
+	let now = Date.UTC(2026, 11, 6, 12, 0, 0);
+	let busy = true;
+	const f = fixture({ busy: () => busy, now: () => now });
+	try {
+		await f.enter("design");
+		await f.post("design", "stop, the interface changed");
+		await f.chat.poll();
+		now += f.timing.forceMs - 1;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 0, "busy and not overdue: nothing");
+		assert.equal(f.chat.statusSuffix(), " · #design 1");
+
+		now += 1;
+		await f.chat.poll();
+		assert.equal(f.sent.length, 1, "the poll pushes it");
+		assert.deepEqual(f.sent[0].options, { triggerTurn: false });
+		assert.equal(f.wakes(), 0, "no wake noted");
+		assert.ok(f.sent[0].content.includes("[10:00 peer] stop, the interface changed"));
+		assert.match(f.sent[0].content, /They waited over 10s while you worked/);
+		assert.equal(f.chat.statusSuffix(), "");
+		const id = f.sent[0].details.id;
+		assert.equal(typeof id, "string");
+		assert.deepEqual(f.sent[0].details.seen, { design: [f.sent[0].details.seen.design[0]] });
+
+		// Not in the record at the settle boundary: one more round, once.
+		assert.equal(f.chat.needsRound(() => new Set()), true);
+		assert.equal(f.chat.needsRound(() => new Set()), false);
+		// Already in the record: none.
+		await f.post("design", "another");
+		await f.chat.poll();
+		now += f.timing.forceMs;
+		f.chat.deliverIfDue();
+		const second = f.sent[1].details.id;
+		assert.equal(f.chat.needsRound(() => new Set([second])), false);
+
+		busy = false;
+		f.chat.settled(false);
+		assert.equal(f.chat.needsRound(() => new Set()), false, "a settled run owes no round");
+		assert.equal(f.sent.length, 2, "nothing left to digest");
+	} finally {
+		f.done();
+	}
+});
+
+test("neither idle nor busy (compacting): nothing is pushed, however old", async () => {
+	let now = Date.UTC(2026, 11, 6, 12, 0, 0);
+	const f = fixture({ now: () => now });
+	try {
+		await f.enter("design");
+		await f.post("design", "hello");
+		await f.chat.poll();
+		now += f.timing.forceMs * 3;
+		f.chat.deliverIfDue();
+		assert.equal(f.sent.length, 0);
 	} finally {
 		f.done();
 	}
