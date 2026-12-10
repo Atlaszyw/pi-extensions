@@ -88,7 +88,7 @@ const LEADER_CAP = "leader-ctl";
 const WINDOW_HEIGHT = 0.85;
 const WINDOW_MARGIN = 1;
 /**
- * The window floats over the session like the /ps panel: centred, 90% of the width, 85% of the
+ * The window floats over the session like the bg-process panel: centred, 90% of the width, 85% of the
  * height, a free row and column around it, so the session shows at the edges.
  */
 const WINDOW_OVERLAY: { overlay: true; overlayOptions: () => OverlayOptions } = {
