@@ -257,7 +257,7 @@ export class Proc {
 	 * gets the output after line checkedLine; checkedAt is when it last saw the output.
 	 */
 	checkEveryMs = 0;
-	/** Who set the interval: the user (/ps check, the default) or the agent (checkEvery). */
+	/** Who set the interval: the user (the panel, the default) or the agent (checkEvery). */
 	checkBy: "user" | "agent" = "user";
 	checkedAt = Date.now();
 	checkedLine = 0;
@@ -1062,6 +1062,14 @@ export function parseInterval(value: string | undefined): number | undefined {
 	const n = Number(m[1]);
 	const unit = m[2]?.[0] ?? "s";
 	return unit === "h" ? n * 3600 : unit === "m" ? n * 60 : n;
+}
+
+/** "45s", "10m", "1h", "1h30m". */
+export function formatInterval(seconds: number): string {
+	if (seconds % 3600 === 0) return `${seconds / 3600}h`;
+	if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h${Math.round((seconds % 3600) / 60)}m`;
+	if (seconds % 60 === 0) return `${seconds / 60}m`;
+	return `${Math.round(seconds * 10) / 10}s`;
 }
 
 /** "1h02m", "3m05s", "12s", "850ms". */

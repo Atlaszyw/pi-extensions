@@ -3,7 +3,7 @@
  * output. Each line is classified as it arrives (error / warning / summary) into a KeyIndex
  * that covers the whole run, not only the lines still in memory; lines that differ only in
  * numbers are grouped. digest() renders the key lines with their log line numbers, then the
- * last lines, within a character budget. People see the full output in the monitor and /ps.
+ * last lines, within a character budget. People see the full output in the monitor and the panel.
  *
  * Pure code, no imports, so `node --test` can test it without pi.
  */

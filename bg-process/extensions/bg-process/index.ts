@@ -4,9 +4,12 @@
  *   tool `process`   start / list / output / wait / write / kill / clear / watch
  *   tool `bash`      pi's bash, but a command still running after PI_BG_PROCESS_AUTO_BG
  *                    seconds (default 60) moves to the background instead of blocking
- *   /ps              interactive panel (list, live output, logs, kill, clear)
- *   /ps list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>
  *   monitor          widget above the editor with the live output of running processes
+ *   bar              under the editor: [后台进程] opens the panel, [转到后台] moves running bash
+ *                    commands and process waits to the background
+ *   panel            floats over the session: list, live output, logs, stop, clear, the monitor
+ *                    and periodic checks. The bar, the monitor and the panel are driven by the
+ *                    mouse only (ui.ts): there are no keys and no commands.
  *
  * A started process runs in its own process group; its output goes to a ring buffer
  * and a log file. When it exits, or one of its watch patterns matches a line, the
@@ -17,25 +20,24 @@
  *
  * Long output reaches the model as a digest (digest.ts): error, warning and summary lines,
  * numbered as in the log file, then the last lines, within a character budget. People see
- * all of it, live, in the monitor and the /ps panel.
+ * all of it, live, in the monitor and the panel.
  *
  * Imports only node built-ins and modules pi itself provides (pi-tui, pi-ai, typebox).
  *
  * Environment:
  *   PI_BG_PROCESS_AUTO_BG=60         seconds before a bash command moves to the background;
  *                                    0 keeps pi's own bash tool untouched
- *   PI_BG_PROCESS_KEY=ctrl+shift+b   shortcut that moves running bash commands and process
- *                                    waits to the background at once (also /ps bg)
  *   PI_BG_PROCESS_ALLOW_SHELL_BG=1   do not block `cmd &` / nohup / setsid in bash
  *   PI_BG_PROCESS_SHELL=/bin/zsh     shell of the process tool (default /bin/bash, else /bin/sh)
  *   PI_BG_PROCESS_WAIT_SLICE=60      longest single process wait in interactive/RPC sessions (seconds)
  *   PI_BG_PROCESS_CHECK_EVERY=auto   periodic checks, where the agent gets the new output of a running
  *                                    process: auto (default: the agent sets an interval for long tasks),
- *                                    off, or an interval such as 10m for every process (also /ps check)
+ *                                    off, or an interval such as 10m for every process (also in the panel)
+ *   PI_BG_PROCESS_CHECK_CHOICES=5m,10m,30m   the intervals the panel offers
  *   PI_BG_PROCESS_CHECK_MIN=30       shortest interval between periodic checks (seconds)
  *   PI_BG_PROCESS_MAX_AUTO_TURNS=30  turns this extension may start between two user messages before
  *                                    it pauses periodic checks and repeating watches (0 = no limit)
- *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (/ps monitor turns it on)
+ *   PI_BG_PROCESS_MONITOR=0          start with the monitor off (the panel turns it on)
  *   PI_BG_PROCESS_MONITOR_LINES=8    output lines in the monitor, shared by up to 3 processes
  */
 import { existsSync } from "node:fs";
@@ -52,19 +54,16 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	getShellConfig,
-	type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { type Component, sliceByColumn, Text, type TUI, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import {
 	capLines,
-	classifyLine,
 	type DigestOptions,
 	digest,
 	formatLine,
 	KeyIndex,
-	type KeyKind,
 } from "./digest.ts";
 import {
 	compilePattern,
@@ -72,6 +71,7 @@ import {
 	detectOutputRedirect,
 	detectShellBackground,
 	formatDuration,
+	formatInterval,
 	type KillSignal,
 	parseInterval,
 	type Line,
@@ -83,7 +83,15 @@ import {
 	type StreamFilter,
 	type WatchSpec,
 } from "./manager.ts";
-import { type Columns, hStep, hWindow, maxOffset } from "./hscroll.ts";
+import {
+	type CheckPolicy,
+	keyCounts,
+	MonitorWidget,
+	oneLine,
+	PANEL_OVERLAY,
+	ProcessBar,
+	ProcessPanel,
+} from "./ui.ts";
 
 const NAME = "bg-process";
 const NAME_TOOL = "process";
@@ -131,7 +139,6 @@ function normalizeShellPath(path: string | undefined): string | undefined {
 	return path;
 }
 const AUTO_BG_S = parseAutoBackground(process.env.PI_BG_PROCESS_AUTO_BG);
-const BG_KEY = process.env.PI_BG_PROCESS_KEY?.trim() || "ctrl+shift+b";
 
 /** A whole number from the environment, within [min, max]; fallback when unset or not a number. */
 export function parseCount(value: string | undefined, fallback: number, min: number, max: number): number {
@@ -150,13 +157,6 @@ const CHECK_MIN_S = (() => {
 	const s = parseInterval(process.env.PI_BG_PROCESS_CHECK_MIN);
 	return s !== undefined && s > 0 ? s : 30;
 })();
-/**
- * Who decides on periodic checks of new background processes: the agent, for tasks it expects
- * to run long (auto); nobody (off, and the agent's checkEvery is ignored); or the user's interval
- * (every; an explicit checkEvery of the agent, usually passing on what the user said, wins).
- */
-type CheckPolicy = { mode: "auto" } | { mode: "off" } | { mode: "every"; seconds: number };
-
 function parseCheckPolicy(value: string | undefined, min: number): CheckPolicy {
 	const text = value?.trim().toLowerCase();
 	if (!text || text === "auto") return { mode: "auto" };
@@ -166,6 +166,19 @@ function parseCheckPolicy(value: string | undefined, min: number): CheckPolicy {
 }
 
 const CHECK_POLICY = parseCheckPolicy(process.env.PI_BG_PROCESS_CHECK_EVERY, CHECK_MIN_S);
+
+/** Intervals (seconds) the panel offers for periodic checks: "5m,10m,30m" unless set, each at least CHECK_MIN_S. */
+export function parseCheckChoices(value: string | undefined, min: number): number[] {
+	const parsed = (value ?? "")
+		.split(",")
+		.map((w) => parseInterval(w))
+		.filter((s): s is number => s !== undefined && s > 0)
+		.map((s) => Math.max(s, min));
+	const list = parsed.length ? parsed : [300, 600, 1800].map((s) => Math.max(s, min));
+	return [...new Set(list)].sort((a, b) => a - b);
+}
+
+const CHECK_CHOICES = parseCheckChoices(process.env.PI_BG_PROCESS_CHECK_CHOICES, CHECK_MIN_S);
 /** Checks in a row with nothing new before the interval starts doubling, and its cap. */
 const CHECK_QUIET_LIMIT = 3;
 const CHECK_BACKOFF_MAX_MS = 30 * 60_000;
@@ -179,14 +192,6 @@ const MAX_AUTO_TURNS = parseCount(process.env.PI_BG_PROCESS_MAX_AUTO_TURNS, 30, 
 
 /** How often due checks are looked for. */
 const CHECK_TICK_MS = Math.min(1000, CHECK_MIN_S * 500);
-
-/** "45s", "10m", "1h", "1h30m". */
-function formatInterval(seconds: number): string {
-	if (seconds % 3600 === 0) return `${seconds / 3600}h`;
-	if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h${Math.round((seconds % 3600) / 60)}m`;
-	if (seconds % 60 === 0) return `${seconds / 60}m`;
-	return `${Math.round(seconds * 10) / 10}s`;
-}
 
 function describePolicy(p: CheckPolicy): string {
 	return p.mode === "auto"
@@ -212,11 +217,11 @@ function checkHint(by: Set<"user" | "agent">): string {
 		.join(" ");
 }
 
-const CHECKS_OFF_NOTE = "Periodic checks are turned off by the user (/ps check off), so checkEvery was ignored.";
-
-const PS_SUBCOMMANDS = ["list", "logs", "kill", "clear", "bg", "monitor", "check"];
+const CHECKS_OFF_NOTE = "Periodic checks are turned off by the user, so checkEvery was ignored.";
 
 const MONITOR_KEY = "bg-process-monitor";
+/** The bar under the editor: [后台进程], [转到后台]. */
+const BAR_KEY = "bg-process-bar";
 /** Whether the monitor starts on; it only shows while there is a process to show. */
 const MONITOR_DEFAULT = !/^(0|off|false|no)$/i.test(process.env.PI_BG_PROCESS_MONITOR?.trim() ?? "");
 /** Output lines in the monitor, shared by the processes shown. */
@@ -242,7 +247,7 @@ function keepsRunning(ctx: ExtensionContext): boolean {
 /** Thrown through pi's bash tool when the command was handed over to the background. */
 class MovedToBackground extends Error {
 	readonly proc: Proc;
-	/** auto: the threshold was reached; user: the user asked (shortcut or /ps bg). */
+	/** auto: the threshold was reached; user: the user asked ([转到后台]). */
 	readonly by: "auto" | "user";
 	constructor(proc: Proc, by: "auto" | "user") {
 		super("bg-process: moved to the background");
@@ -393,10 +398,6 @@ function withoutHint<R extends { content: { type: string; text?: string }[]; det
 
 // ---------------------------------------------------------------- text helpers
 
-const oneLine = (text: string, max = 80) => {
-	const flat = text.replace(/\s+/g, " ").trim();
-	return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
-};
 
 const quote = (text: string) => JSON.stringify(text);
 
@@ -488,18 +489,6 @@ function newOutputOf(proc: Proc, from: number, view: DigestOptions, ago: string)
 	};
 }
 
-const KIND_COLOR: Record<KeyKind, "error" | "warning" | "accent"> = { error: "error", warning: "warning", summary: "accent" };
-
-/** "3 err 12 warn" in the theme's colors, or "". */
-function keyCounts(t: Theme, lines: Record<KeyKind, number>): string {
-	return [
-		lines.error ? t.fg("error", `${lines.error} err`) : "",
-		lines.warning ? t.fg("warning", `${lines.warning} warn`) : "",
-	]
-		.filter(Boolean)
-		.join(" ");
-}
-
 function describeEvent(e: ProcEvent): string {
 	const s = e.proc.snapshot();
 	if (e.kind === "exit") {
@@ -535,14 +524,18 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	/** ctx.mode of the UI in `ui`: the monitor is a TUI widget. */
 	let uiMode: ExtensionContext["mode"] | undefined;
 	let monitorOn = MONITOR_DEFAULT;
-	/** Show only this process (/ps monitor <id>). */
+	/** Show only this process (chosen in its log in the panel). */
 	let monitorPin: Proc | undefined;
 	/** The monitor widget while it is mounted. */
 	let monitor: MonitorWidget | undefined;
+	/** The bar under the editor while it is mounted. */
+	let bar: ProcessBar | undefined;
+	/** The panel is open over the session. */
+	let panelOpen = false;
 	/** The session's context, for periodic checks (is the agent idle?). */
 	let sessionCtx: ExtensionContext | undefined;
 	let checkTimer: NodeJS.Timeout | undefined;
-	/** Periodic checks of new background processes (/ps check changes it). */
+	/** Periodic checks of new background processes (the panel changes it). */
 	let checkPolicy: CheckPolicy = CHECK_POLICY;
 	/** Processes the agent is waiting for right now: no periodic check needed. */
 	const waitingOn = new Map<Proc, number>();
@@ -564,7 +557,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 				? "you stopped a turn they started"
 				: `${autoTurns} turns started by background processes since your last message`;
 		ui?.notify(
-			`bg-process: periodic checks and repeating watches paused until your next message (${reason}); exits still report. /ps check off stops the checks.`,
+			`bg-process: periodic checks and repeating watches paused until your next message (${reason}); exits still report. Periodic checks can be turned off in the bg-process panel.`,
 			"info",
 		);
 		updateStatus();
@@ -687,9 +680,24 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		const want = !!ui && uiMode === "tui" && monitorOn && monitored().length > 0;
 		if (want && !monitor) {
 			ui?.setWidget(MONITOR_KEY, (tui, theme) => {
-				const widget: MonitorWidget = new MonitorWidget(tui, theme, monitored, syncMonitor, () => {
-					if (monitor === widget) monitor = undefined;
-				});
+				const widget: MonitorWidget = new MonitorWidget(
+					tui,
+					theme,
+					{
+						procs: monitored,
+						tick: syncMonitor,
+						open: (proc) => openPanel(proc),
+						hide: () => {
+							monitorOn = false;
+							monitorPin = undefined;
+							syncMonitor();
+						},
+						onDispose: () => {
+							if (monitor === widget) monitor = undefined;
+						},
+					},
+					{ lines: MONITOR_LINES, procs: MONITOR_PROCS, frameMs: MONITOR_FRAME_MS },
+				);
 				monitor = widget;
 				return widget;
 			});
@@ -699,13 +707,43 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		}
 	}
 
+	/** A bash command runs in the foreground, or the agent waits for a process. */
+	const blocking = () => foreground.size > 0 || waits.size > 0;
+
+	/** Mount the bar under the editor while there are processes or something to move to the background. */
+	function syncBar() {
+		const want = !!ui && uiMode === "tui" && ((manager?.list().length ?? 0) > 0 || blocking());
+		if (want && !bar) {
+			ui?.setWidget(
+				BAR_KEY,
+				(tui, theme) => {
+					const widget: ProcessBar = new ProcessBar(tui, theme, {
+						procs: () => manager?.list() ?? [],
+						blocking,
+						open: () => openPanel(),
+						background: () => ui?.notify(moveToBackground(), "info"),
+						onDispose: () => {
+							if (bar === widget) bar = undefined;
+						},
+					});
+					bar = widget;
+					return widget;
+				},
+				{ placement: "belowEditor" },
+			);
+		} else if (!want && bar) {
+			bar = undefined;
+			ui?.setWidget(BAR_KEY, undefined);
+		}
+	}
+
 	function interruptWaits(why: WaitStop): number {
 		const n = waits.size;
 		for (const stop of [...waits]) stop(why);
 		return n;
 	}
 
-	/** The user's "to the background" (shortcut or /ps bg): running bash commands move, waits end. */
+	/** The user's "to the background" ([转到后台]): running bash commands move, waits end. */
 	function moveToBackground(): string {
 		const moved: string[] = [];
 		for (const run of [...foreground]) if (run.moveNow?.() && run.proc) moved.push(run.proc.id);
@@ -740,12 +778,12 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	function updateStatus() {
 		syncMonitor();
+		syncBar();
 		if (!ui) return;
 		const all = manager?.list() ?? [];
 		const running = all.filter((p) => p.alive).length;
 		const failed = all.filter((p) => p.status === "failed").length;
-		const blocking = foreground.size > 0 || waits.size > 0;
-		if (!all.length && !blocking) {
+		if (!all.length && !blocking()) {
 			ui.setStatus(NAME, undefined);
 			return;
 		}
@@ -753,7 +791,6 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		const parts: string[] = [];
 		if (all.length) parts.push(running ? t.fg("accent", `⚙ ${running} running`) : t.fg("dim", `⚙ ${all.length} finished`));
 		if (failed) parts.push(t.fg("error", `${failed} failed`));
-		if (blocking) parts.push(t.fg("dim", `${BG_KEY} → background`));
 		if (autoPaused && running) parts.push(t.fg("warning", "checks paused"));
 		ui.setStatus(NAME, parts.join(t.fg("dim", " · ")));
 	}
@@ -913,13 +950,6 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		runByUs = false;
 	});
 
-	pi.registerShortcut(BG_KEY as Parameters<ExtensionAPI["registerShortcut"]>[0], {
-		description: "bg-process: move running bash commands and process waits to the background",
-		handler: async (ctx) => {
-			ctx.ui.notify(moveToBackground(), "info");
-		},
-	});
-
 	pi.on("session_shutdown", async () => {
 		if (flushTimer) clearTimeout(flushTimer);
 		flushTimer = undefined;
@@ -928,6 +958,8 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		if (monitor) ui?.setWidget(MONITOR_KEY, undefined);
 		monitor = undefined;
 		monitorPin = undefined;
+		if (bar) ui?.setWidget(BAR_KEY, undefined);
+		bar = undefined;
 		if (checkTimer) clearInterval(checkTimer);
 		checkTimer = undefined;
 		sessionCtx = undefined;
@@ -1519,548 +1551,82 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		};
 	}
 
-	// ------------------------------------------------------------ /ps
+	// ------------------------------------------------------------ the panel
 
-	pi.registerCommand("ps", {
-		description:
-			"Background processes: panel, or list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>",
-		// While an argument menu is open, Enter in pi only fills in the selected item; so a word
-		// typed out in full gets no menu, and Enter runs the command.
-		getArgumentCompletions: (prefix: string) => {
-			const words = prefix.split(/\s+/);
-			const last = words.at(-1) ?? "";
-			if (words.length <= 1) {
-				if (PS_SUBCOMMANDS.includes(last)) return [];
-				return PS_SUBCOMMANDS.filter((w) => w.startsWith(last)).map((w) => ({ value: w, label: w }));
-			}
-			const sub = words[0];
-			if (!["logs", "kill", "clear", "monitor", "check"].includes(sub)) return [];
-			const before = words.slice(0, -1).join(" ");
-			const intervals = ["off", "5m", "10m", "30m"];
-			if (sub === "check" && (words.length > 3 || last === "auto" || parseInterval(last) !== undefined)) return [];
-			if (sub === "check" && words.length === 3) {
-				return intervals.filter((w) => w.startsWith(last)).map((w) => ({ value: `${before} ${w}`, label: w }));
-			}
-			const procs = (manager?.list() ?? []).filter((p) =>
-				sub === "kill" || sub === "check" ? p.alive : sub === "clear" ? !p.alive : true,
-			);
-			const options = sub === "monitor" ? ["on", "off", "all"] : sub === "check" ? ["auto", ...intervals] : [];
-			if (options.includes(last) || procs.some((p) => p.id === last || p.name === last)) return [];
-			return procs
-				.filter((p) => p.id.startsWith(last) || p.name.startsWith(last))
-				.map((p): { value: string; label: string; description?: string } => ({
-					value: `${before} ${p.id}`,
-					label: p.id,
-					description: `${p.name} — ${p.status}`,
-				}))
-				.concat(options.filter((w) => w.startsWith(last)).map((w) => ({ value: `${before} ${w}`, label: w })));
-		},
-		handler: async (args, ctx) => {
-			bindUi(ctx);
-			const [sub = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
-			const ref = rest.join(" ");
-			const say = (text: string, level: "info" | "warning" | "error" = "info") => ctx.ui.notify(text, level);
-			const lookup = () => {
-				const proc = ref ? manager?.get(ref) : undefined;
-				if (!proc) say(ref ? `no process ${quote(ref)}` : `usage: /ps ${sub} <id>`, "warning");
-				return proc;
-			};
-
-			switch (sub) {
-				case "":
-				case "logs": {
-					const proc = sub === "logs" ? lookup() : undefined;
-					if (sub === "logs" && !proc) return;
-					if (ctx.mode !== "tui") {
-						say(proc ? `${header(proc.snapshot())}\n${tailBlock(proc, 40)}` : listText(manager?.list() ?? []));
-						return;
-					}
-					await openPanel(ctx, proc);
-					return;
-				}
-				case "list":
-					say(listText(manager?.list() ?? []));
-					return;
-				case "kill": {
-					const proc = lookup();
-					if (!proc) return;
-					if (!proc.alive) {
-						say(`${proc.id} is not running (${describeStatus(proc.snapshot())})`, "warning");
-						return;
-					}
-					await manager?.kill(proc, "user");
-					say(`${proc.id} ${quote(proc.name)}: ${describeStatus(proc.snapshot())}`);
-					return;
-				}
-				case "bg":
-					say(moveToBackground());
-					return;
-				case "check": {
-					// /ps check: the settings. /ps check auto|off|<interval>: the policy for new background
-					// processes (off and an interval also for running ones). /ps check <id> <interval|off>.
-					const every = (p: Proc) =>
-						p.checkEveryMs > 0
-							? `every ${formatInterval(p.checkEveryMs / 1000)} (set by ${p.checkBy === "agent" ? "the agent" : "you"})`
-							: "off";
-					const running = manager?.running() ?? [];
-					const each = () => running.map((p) => `${p.id} ${every(p)}`).join(", ");
-					if (!rest.length) {
-						const paused = autoPaused ? " (paused until your next message)" : "";
-						say(
-							`periodic checks: ${describePolicy(checkPolicy)}${paused}${running.length ? `; ${each()}` : ""}. ` +
-								`Set with /ps check auto|off|<interval> or /ps check <id> <interval|off>, e.g. /ps check 10m (at least ${formatInterval(CHECK_MIN_S)})`,
-						);
-						return;
-					}
-					const word = (rest.at(-1) ?? "").toLowerCase();
-					const seconds = word === "auto" ? undefined : parseInterval(word);
-					if ((word === "auto" && rest.length > 1) || (word !== "auto" && seconds === undefined)) {
-						say("usage: /ps check auto|off|<interval>, or /ps check <id> <interval|off>; e.g. /ps check 10m, /ps check p1 off", "warning");
-						return;
-					}
-					if (!keepsRunning(ctx)) {
-						say("periodic checks need a session that stays open (interactive or RPC)", "warning");
-						return;
-					}
-					if (rest.length > 1) {
-						const name = rest.slice(0, -1).join(" ");
-						const proc = manager?.get(name);
-						if (!proc?.running) {
-							say(proc ? `${proc.id} is not running` : `no process ${quote(name)}`, "warning");
-							return;
-						}
-						setCheck(proc, seconds ?? 0, "user");
-						say(`${proc.id} ${quote(proc.name)}: periodic checks ${every(proc)}`);
-						return;
-					}
-					if (word === "auto") {
-						checkPolicy = { mode: "auto" };
-						say(`periodic checks: ${describePolicy(checkPolicy)}${running.length ? `; running ones keep theirs: ${each()}` : ""}`);
-						return;
-					}
-					checkPolicy = seconds && seconds > 0 ? { mode: "every", seconds: Math.max(seconds, CHECK_MIN_S) } : { mode: "off" };
-					for (const p of running) setCheck(p, seconds ?? 0, "user");
-					say(
-						`periodic checks: ${describePolicy(checkPolicy)} for new background processes` +
-							`${running.length ? ` and ${running.map((p) => p.id).join(", ")}` : ""}`,
-					);
-					return;
-				}
-				case "monitor": {
-					const arg = ref.toLowerCase();
-					if (arg === "off") monitorOn = false;
-					else if (arg === "on" || arg === "all") {
-						monitorOn = true;
-						monitorPin = undefined;
-					} else if (arg) {
-						const proc = lookup();
-						if (!proc) return;
-						monitorOn = true;
-						monitorPin = proc;
-					} else {
-						monitorOn = !monitorOn;
-						monitorPin = undefined;
-					}
-					if (ctx.mode !== "tui") {
-						say("the monitor is shown in the interactive TUI only; use /ps list or /ps logs <id>", "warning");
-						return;
-					}
-					syncMonitor();
-					say(
-						!monitorOn
-							? "monitor off (/ps monitor turns it on)"
-							: monitorPin
-								? `monitor: following ${monitorPin.id} ${quote(monitorPin.name)} (/ps monitor all for every process)`
-								: `monitor on: shows running background processes above the editor${monitored().length ? "" : " once one runs"}`,
-					);
-					return;
-				}
-				case "clear": {
-					if (ref && !lookup()) return;
-					const gone = manager?.clear(ref || undefined) ?? [];
-					say(gone.length ? `cleared ${gone.map((p) => p.id).join(", ")}` : "nothing to clear");
-					return;
-				}
-				default:
-					say(
-						"usage: /ps [list | logs <id> | kill <id> | clear [id] | bg | monitor [on|off|all|<id>] | check [auto|off|<interval>] | check <id> <interval|off>]",
-						"warning",
-					);
-			}
-		},
-	});
-
-	async function openPanel(ctx: ExtensionContext, focus?: Proc) {
-		await ctx.ui.custom<void>(
-			(tui, theme, keybindings, done) => {
-				const panel = new ProcessPanel(tui, theme, () => manager, {
-					kill: (p) => void manager?.kill(p, "user"),
-					clear: () => manager?.clear(),
-					close: () => done(undefined),
-					matches: (data, id) => keybindings.matches(data, id as never),
-				});
-				if (focus) panel.focusProc(focus);
-				return panel;
-			},
-			{
-				overlay: true,
-				overlayOptions: { anchor: "center", width: "90%", maxHeight: "85%", margin: 1 },
-			},
-		);
-	}
-}
-
-// ---------------------------------------------------------------- /ps panel
-
-interface PanelActions {
-	kill: (p: Proc) => void;
-	clear: () => void;
-	close: () => void;
-	matches: (data: string, id: string) => boolean;
-}
-
-const STATUS_ICON: Record<string, [string, "accent" | "success" | "error" | "warning"]> = {
-	running: ["●", "accent"],
-	exited: ["✓", "success"],
-	failed: ["✗", "error"],
-	killed: ["■", "warning"],
-};
-
-// ---------------------------------------------------------------- monitor widget
-
-/**
- * Live output of running background processes above the editor: a status line per process
- * and its last lines (an unfinished progress line included), colored by kind. Up to
- * MONITOR_PROCS processes share MONITOR_LINES lines; finished ones stay MONITOR_KEEP_MS.
- * It never takes the keyboard: the /ps panel is the interactive view.
- */
-class MonitorWidget implements Component {
-	private readonly tui: TUI;
-	private readonly theme: Theme;
-	private readonly procs: () => Proc[];
-	private readonly onDispose: () => void;
-	private readonly ticker: NodeJS.Timeout;
-	private renderTimer?: NodeJS.Timeout;
-	private lastRender = 0;
-
-	constructor(tui: TUI, theme: Theme, procs: () => Proc[], onTick: () => void, onDispose: () => void) {
-		this.tui = tui;
-		this.theme = theme;
-		this.procs = procs;
-		this.onDispose = onDispose;
-		// Once a second: running times, and removing the widget once nothing is left to show.
-		this.ticker = setInterval(() => {
-			onTick();
-			this.tui.requestRender();
-		}, 1000);
-		this.ticker.unref?.();
+	/**
+	 * The panel over the session, from the bar's [后台进程] or a process in the monitor; on this
+	 * process's log when given. Only reachable with the mouse, so only in fullscreen mode.
+	 */
+	function openPanel(focus?: Proc) {
+		const u = ui;
+		if (!u || uiMode !== "tui" || panelOpen) return;
+		panelOpen = true;
+		let closing = false;
+		void u
+			.custom<void>(
+				(tui, theme, _keybindings, done) => {
+					const close = () => {
+						if (closing) return;
+						closing = true;
+						done(undefined);
+					};
+					const panel = new ProcessPanel(tui, theme, {
+						procs: () => manager?.list() ?? [],
+						kill: (p) => void manager?.kill(p, "user"),
+						clear: () => manager?.clear().length ?? 0,
+						monitor: () => ({ on: monitorOn, pin: monitorPin }),
+						setMonitor: (on, pin) => {
+							monitorOn = on;
+							monitorPin = on ? pin : undefined;
+							syncMonitor();
+						},
+						checks: () => ({ policy: checkPolicy, paused: autoPaused !== undefined, choices: CHECK_CHOICES }),
+						setPolicy: (policy) => setPolicy(policy),
+						setCheck: (p, seconds) => {
+							setCheck(p, seconds, "user");
+							return `${p.id} 的定时检查：${seconds > 0 ? `每 ${formatInterval(p.checkEveryMs / 1000)}` : "关"}`;
+						},
+						close,
+						// Focus leaves the open panel only when the session underneath needs the user (an
+						// extension asks a question or wants a confirmation). That dialog would take what
+						// is typed while the panel hides it, so the panel steps aside. Not from inside
+						// pi's focus change: closing moves focus again.
+						focusLost: () =>
+							setTimeout(() => {
+								if (closing) return;
+								close();
+								u.notify("后台进程面板已关闭：这个会话在等你回应", "info");
+							}, 0),
+						// pi disposes the panel after done(), and also on reload or a session switch.
+						onDispose: () => {
+							closing = true;
+							panelOpen = false;
+						},
+					});
+					if (focus) panel.focusProc(focus);
+					return panel;
+				},
+				{ overlay: true, overlayOptions: PANEL_OVERLAY },
+			)
+			.catch(() => {
+				panelOpen = false;
+			});
 	}
 
-	/** New output: render again soon, at most once per MONITOR_FRAME_MS. */
-	poke(): void {
-		if (this.renderTimer) return;
-		const wait = Math.max(0, MONITOR_FRAME_MS - (Date.now() - this.lastRender));
-		this.renderTimer = setTimeout(() => {
-			this.renderTimer = undefined;
-			this.tui.requestRender();
-		}, wait);
-		this.renderTimer.unref?.();
-	}
-
-	invalidate(): void {}
-
-	render(width: number): string[] {
-		this.lastRender = Date.now();
-		const t = this.theme;
-		const all = this.procs();
-		if (!all.length || width < 12) return [];
-		const fit = (s: string) => truncateToWidth(s, width, "…");
-		const live = all.filter((p) => p.alive);
-		const shown = [...live, ...all.filter((p) => !p.alive)].slice(0, MONITOR_PROCS);
-		const per = Math.max(1, Math.floor(MONITOR_LINES / shown.length));
-
-		const title = ` bg-process · ${live.length} running · /ps for details · /ps monitor off to hide `;
-		const rule = t.fg("border", "──") + t.fg("dim", title) + t.fg("border", "─".repeat(Math.max(0, width - 2 - visibleWidth(title))));
-		const out = [truncateToWidth(rule, width, "")];
-		for (const p of shown) {
-			const s = p.snapshot();
-			const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
-			const counts = keyCounts(t, p.keys.lines);
-			out.push(
-				fit(
-					`${t.fg(color, icon)} ${t.fg("toolTitle", s.id)} ${t.bold(oneLine(s.name, 24))} ${t.fg(color, describeStatus(s))} ` +
-						`${t.fg("dim", `${formatDuration(s.runtimeMs)} · ${s.lines} lines`)}${counts ? ` ${counts}` : ""} ` +
-						t.fg("muted", oneLine(s.command, 200)),
-				),
-			);
-			const lines = p.tail(p.alive ? per : Math.min(per, 2));
-			if (!lines.length) out.push(fit(t.fg("dim", "  (no output yet)")));
-			for (const l of lines) {
-				const kind = classifyLine(l.text);
-				const text = `  ${l.text.replace(/\t/g, "    ")}`;
-				out.push(fit(kind && kind !== "summary" ? t.fg(KIND_COLOR[kind], text) : t.fg("dim", text)));
-			}
+	/**
+	 * The user's policy for periodic checks of new background processes. off and an interval apply
+	 * to the running ones too; auto leaves them as they are. What changed, for the panel to show.
+	 */
+	function setPolicy(policy: CheckPolicy): string {
+		const running = manager?.running() ?? [];
+		if (policy.mode === "auto") {
+			checkPolicy = policy;
+			return `定时检查：自动（agent 给要跑很久的任务定间隔）${running.length ? "；在跑的进程保持原样" : ""}`;
 		}
-		if (all.length > shown.length) out.push(fit(t.fg("dim", `  +${all.length - shown.length} more · /ps`)));
-		return out;
-	}
-
-	dispose(): void {
-		clearInterval(this.ticker);
-		if (this.renderTimer) clearTimeout(this.renderTimer);
-		this.renderTimer = undefined;
-		this.onDispose();
-	}
-}
-
-/** Display columns of plain text for horizontal scrolling (wide characters count as two). */
-const COLS: Columns = { width: visibleWidth, slice: (s, a, n) => sliceByColumn(s, a, n, true) };
-
-const untab = (text: string) => text.replace(/\t/g, "    ");
-
-/** Plain text from column off, one column more than view (pad() then marks a cut on the right with …). */
-function visibleSlice(text: string, off: number, view: number): string {
-	if (off <= 0 && !Number.isFinite(view)) return text;
-	return sliceByColumn(text, off, Number.isFinite(view) ? view + 1 : visibleWidth(text), true);
-}
-
-class ProcessPanel implements Component {
-	private selected = 0;
-	private mode: "list" | "logs" = "list";
-	/** Logs mode: only error, warning and summary lines. */
-	private keyOnly = false;
-	/** Logs mode: absolute number of the top line shown, or undefined to follow new output. */
-	private top: number | undefined;
-	/** Columns scrolled to the right (←/→): the command column in list mode, the lines in logs mode. */
-	private hOffset = 0;
-	/** The furthest right worth scrolling, and the scrolled width, as of the last render. */
-	private hMax = 0;
-	private hView = 0;
-	private ticker: NodeJS.Timeout;
-	private closed = false;
-	private readonly tui: TUI;
-	private readonly theme: Theme;
-	private readonly getManager: () => ProcessManager | undefined;
-	private readonly actions: PanelActions;
-
-	constructor(tui: TUI, theme: Theme, getManager: () => ProcessManager | undefined, actions: PanelActions) {
-		this.tui = tui;
-		this.theme = theme;
-		this.getManager = getManager;
-		this.actions = actions;
-		this.ticker = setInterval(() => this.tui.requestRender(), 500);
-	}
-
-	focusProc(proc: Proc) {
-		const idx = this.procs().indexOf(proc);
-		if (idx >= 0) {
-			this.selected = idx;
-			this.mode = "logs";
-			this.top = undefined;
-			this.hOffset = 0;
-		}
-	}
-
-	private procs(): Proc[] {
-		return this.getManager()?.list() ?? [];
-	}
-
-	private current(): Proc | undefined {
-		const procs = this.procs();
-		this.selected = Math.max(0, Math.min(this.selected, procs.length - 1));
-		return procs[this.selected];
-	}
-
-	/** Lines rendered: fits the overlay's 85% max height with its margin. */
-	private height(): number {
-		return Math.max(6, Math.floor(this.tui.terminal.rows * 0.85) - 2);
-	}
-
-	/** Rows of output in logs mode. */
-	private logRoom(): number {
-		return Math.max(1, this.height() - 5);
-	}
-
-	/** Lines of a process in logs mode, and the scroll position of the first one. */
-	private logLines(proc: Proc): { all: Line[]; base: number } {
-		const all = proc.recent();
-		if (this.keyOnly) return { all: all.filter((l) => classifyLine(l.text)), base: 0 };
-		return { all, base: proc.lineCount - proc.lines.length };
-	}
-
-	private scrollLogs(proc: Proc | undefined, delta: number | "top" | "bottom") {
-		if (!proc) return;
-		const { all, base } = this.logLines(proc);
-		const room = this.logRoom();
-		const last = base + Math.max(0, all.length - room); // top line of the last page
-		if (delta === "bottom") {
-			this.top = undefined;
-			return;
-		}
-		const from = this.top ?? last;
-		const next = delta === "top" ? base : Math.max(base, Math.min(last, from + delta));
-		this.top = next >= last && delta !== "top" ? undefined : next;
-	}
-
-	invalidate(): void {}
-
-	private close() {
-		if (this.closed) return;
-		this.closed = true;
-		clearInterval(this.ticker);
-		this.actions.close();
-	}
-
-	handleInput(data: string): void {
-		const is = (id: string) => this.actions.matches(data, id);
-		const proc = this.current();
-		const page = Math.max(1, this.logRoom() - 1);
-		if (is("tui.editor.cursorLeft")) {
-			this.hOffset = Math.max(0, Math.min(this.hOffset, this.hMax) - hStep(this.hView));
-		} else if (is("tui.editor.cursorRight")) {
-			this.hOffset = Math.min(this.hMax, this.hOffset + hStep(this.hView));
-		} else if (is("tui.select.cancel") || data === "q") {
-			if (this.mode === "logs") {
-				this.mode = "list";
-				this.top = undefined;
-				this.hOffset = 0;
-			} else {
-				this.close();
-				return;
-			}
-		} else if (this.mode === "list") {
-			if (is("tui.select.up") || data === "k") this.selected = Math.max(0, this.selected - 1);
-			else if (is("tui.select.down") || data === "j") this.selected++;
-			else if ((is("tui.select.confirm") || data === "l") && proc) {
-				this.mode = "logs";
-				this.top = undefined;
-				this.hOffset = 0;
-			} else if (data === "x" && proc?.alive) this.actions.kill(proc);
-			else if (data === "c") this.actions.clear();
-			else return;
-		} else {
-			if (is("tui.select.up") || data === "k") this.scrollLogs(proc, -1);
-			else if (is("tui.select.down") || data === "j") this.scrollLogs(proc, 1);
-			else if (is("tui.select.pageUp")) this.scrollLogs(proc, -page);
-			else if (is("tui.select.pageDown")) this.scrollLogs(proc, page);
-			else if (data === "g") this.scrollLogs(proc, "top");
-			else if (data === "G" || data === "f") this.scrollLogs(proc, "bottom");
-			else if (data === "e") {
-				this.keyOnly = !this.keyOnly;
-				this.top = undefined;
-			} else if (data === "x" && proc?.alive) this.actions.kill(proc);
-			else return;
-		}
-		this.tui.requestRender();
-	}
-
-	render(width: number): string[] {
-		const t = this.theme;
-		if (width < 8) return [truncateToWidth("ps", Math.max(0, width))];
-		const inner = width - 2;
-		const height = this.height();
-		const out: string[] = [];
-		const pad = (s: string) => {
-			const cut = truncateToWidth(s, inner, "…");
-			return `${t.fg("border", "│")}${cut}${" ".repeat(Math.max(0, inner - visibleWidth(cut)))}${t.fg("border", "│")}`;
-		};
-		const rule = (left: string, label = "", right = "") => {
-			const fit = label ? truncateToWidth(label, Math.max(0, inner - 3), "…") : "";
-			const text = fit ? `${t.fg("border", "─ ")}${fit}${t.fg("border", " ")}` : "";
-			const fill = Math.max(0, inner - visibleWidth(text));
-			return `${t.fg("border", left)}${text}${t.fg("border", "─".repeat(fill))}${t.fg("border", right)}`;
-		};
-
-		const procs = this.procs();
-		const proc = this.current();
-		const running = procs.filter((p) => p.alive).length;
-		out.push(rule("╭", t.fg("accent", t.bold("Background processes")) + t.fg("dim", ` ${running} running, ${procs.length} total`), "╮"));
-
-		if (this.mode === "list") {
-			const listRows = Math.min(Math.max(procs.length, 1), Math.max(1, Math.min(Math.floor(height / 3), height - 6)));
-			if (!procs.length) {
-				this.hMax = 0;
-				out.push(pad(t.fg("dim", " No background processes. The agent starts them with the process tool.")));
-			} else {
-				const start = Math.max(0, Math.min(this.selected - listRows + 1, procs.length - listRows));
-				// Fixed columns, then the whole command, which ←/→ scroll (all rows together).
-				const rows = procs.slice(start, start + listRows).map((p) => {
-					const s = p.snapshot();
-					const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
-					const mark = p === proc ? t.fg("accent", "›") : " ";
-					const prefix = `${mark}${t.fg(color, icon)} ${t.fg("toolTitle", s.id.padEnd(4))} ${t.bold(oneLine(s.name, 24).padEnd(24))} ${t.fg(color, describeStatus(s).padEnd(16))} ${t.fg("dim", formatDuration(s.runtimeMs).padStart(7))}  `;
-					const command = s.command.replace(/\s+/g, " ").trim();
-					return { p, prefix, command, view: Math.max(1, inner - visibleWidth(prefix)) };
-				});
-				this.hMax = Math.max(0, ...rows.map((r) => maxOffset(visibleWidth(r.command), r.view, COLS)));
-				this.hView = Math.min(...rows.map((r) => r.view));
-				const off = Math.min(this.hOffset, this.hMax);
-				for (const r of rows) {
-					// One column more than fits, so pad() marks a cut on the right with …
-					const row = r.prefix + t.fg("muted", hWindow(r.command, off, r.view + 1, COLS));
-					out.push(pad(r.p === proc ? t.bg("selectedBg", row) : row));
-				}
-			}
-			const label = proc ? `${proc.id} ${oneLine(proc.name, 30)} · ${proc.logPath}` : "";
-			out.push(rule("├", label ? t.fg("muted", label) : "", "┤"));
-			const room = Math.max(0, height - out.length - 3);
-			const lines = proc && room ? proc.tail(room) : [];
-			for (const l of lines) out.push(pad(this.styleLine(l)));
-			for (let i = lines.length; i < room; i++) out.push(pad(""));
-			out.push(rule("├", "", "┤"));
-			out.push(pad(t.fg("dim", " ↑↓ select · ←→ scroll · enter logs · x kill · c clear finished · esc close")));
-		} else if (proc) {
-			const s = proc.snapshot();
-			const room = this.logRoom();
-			const { all, base } = this.logLines(proc);
-			const start = this.top === undefined ? Math.max(0, all.length - room) : Math.max(0, this.top - base);
-			const slice = all.slice(start, start + room);
-			// ←/→ scroll the lines shown; the L<n> column of key lines stays.
-			const view = Math.max(1, inner - (this.keyOnly ? 9 : 1));
-			this.hView = view;
-			this.hMax = Math.max(0, ...slice.map((l) => visibleWidth(untab(l.text)) - view));
-			const off = Math.min(this.hOffset, this.hMax);
-			const range = this.keyOnly
-				? slice.length
-					? `key lines ${start + 1}-${start + slice.length} of ${all.length} in memory`
-					: "no key lines in memory"
-				: slice.length
-					? `lines ${base + start + 1}-${base + start + slice.length} of ${base + all.length}`
-					: "no output";
-			const at = off > 0 ? `${range} · col +${off}` : range;
-			const pos = this.top === undefined ? t.fg("success", ` following · ${at}`) : t.fg("warning", ` paused · ${at}`);
-			const counts = keyCounts(t, proc.keys.lines);
-			out.push(
-				rule(
-					"├",
-					`${t.fg("toolTitle", `${s.id} ${oneLine(s.name, 30)}`)} ${t.fg("muted", describeStatus(s))}${counts ? ` ${counts}` : ""}${pos}`,
-					"┤",
-				),
-			);
-			for (const l of slice) out.push(pad(this.keyOnly ? this.styleKeyLine(l, off, view) : this.styleLine(l, off, view)));
-			for (let i = slice.length; i < room; i++) out.push(pad(""));
-			out.push(rule("├", "", "┤"));
-			const filter = this.keyOnly ? "e all lines" : "e key lines";
-			out.push(pad(t.fg("dim", ` ↑↓ ←→ scroll · pgup/pgdn · g top · G follow · ${filter} · x kill · esc back   log: ${s.logPath}`)));
-		}
-		out.push(rule("╰", "", "╯"));
-		return out;
-	}
-
-	/** An output line, scrolled to column off of a view `view` columns wide. */
-	private styleLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
-		const text = ` ${visibleSlice(untab(l.text), off, view)}`;
-		return l.stream === "stderr" ? this.theme.fg("warning", text) : this.theme.fg("toolOutput", text);
-	}
-
-	/** A key line with its log line number, colored by kind. */
-	private styleKeyLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
-		const num = this.theme.fg("dim", ` ${`L${l.n ?? "…"}`.padStart(7)} `);
-		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], visibleSlice(untab(l.text), off, view));
-	}
-
-	dispose(): void {
-		this.closed = true;
-		clearInterval(this.ticker);
+		const seconds = policy.mode === "every" ? policy.seconds : 0;
+		checkPolicy = seconds > 0 ? { mode: "every", seconds: Math.max(seconds, CHECK_MIN_S) } : { mode: "off" };
+		for (const p of running) setCheck(p, seconds, "user");
+		const what = checkPolicy.mode === "every" ? `每 ${formatInterval(checkPolicy.seconds)}` : "关";
+		return `定时检查：${what}（新的后台进程${running.length ? `，以及 ${running.map((p) => p.id).join("、")}` : ""}）`;
 	}
 }

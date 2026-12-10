@@ -1,4 +1,4 @@
-/** Unit tests of the /ps panel's horizontal scrolling (plain node, no pi): node --test test/hscroll.test.ts */
+/** Unit tests of the process panel's horizontal scrolling (plain node, no pi): node --test test/hscroll.test.ts */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
