@@ -1886,46 +1886,31 @@ test("chat: a stale user message does not wake the session", async () => {
 	}
 });
 
-test("chat: --intercom-chat without a terminal exits and registers nothing", async () => {
+test("chat: /intercom chat without pi's terminal says so", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
-	const chat = startPi({
-		cwd,
-		sessionDir: join(cwd, ".sessions-chat"),
-		env,
-		extraArgs: ["--intercom-chat", "--no-session"],
-	});
+	const a = await session(cwd, "a", env);
 	try {
-		const exited = new Promise((ok) => chat.child.on("exit", (code) => ok(code)));
-		// RPC mode acts on a shutdown asked for in session_start at the next command or when
-		// stdin closes; nothing else would ever make it exit.
-		await sleep(500);
-		chat.child.stdin.end();
-		const code = await Promise.race([
-			exited,
-			sleep(10000).then(() => {
-				throw new Error(`still running 10 s after stdin closed\nstderr:\n${chat.stderr()}`);
-			}),
-		]);
-		assert.equal(code, 0, `exit code ${code}\nstderr:\n${chat.stderr()}`);
-		assert.match(chat.stderr(), /intercom chat needs an interactive terminal/);
-		assert.deepEqual(registrations(cwd), [], "no registration was written");
-		assert.equal(existsSync(intercomRoot(cwd)), false, "chat mode never opened the intercom root");
+		await a.prompt("/intercom chat");
+		assert.ok(notices(a).some((t) => /needs pi's interactive terminal/.test(t)), JSON.stringify(notices(a)));
 	} finally {
-		await chat.stop();
+		await a.stop();
 	}
 });
 
 // ---------------------------------------------------------------- chat window in a terminal
 
 /**
- * The chat window in a real terminal: script(1) gives pi a 24×100 pty and copies everything pi
- * draws into a file. pi's fullscreen renderer rewrites whole rows, so a line that comes into view
- * shows up in that file in one piece. Keys and mouse events are written to script's stdin.
+ * The chat window in a real terminal: script(1) gives an interactive pi session a 24×100 pty and
+ * copies everything pi draws into a file, and the window is opened with a click on the [群聊]
+ * button under the session's input box. pi's fullscreen renderer moves to the start of a row
+ * (`ESC[row;1H`) and rewrites it whole, so a line that comes into view shows up in that file in
+ * one piece. Keys and mouse events are written to script's stdin. The session is named zz, so the
+ * window lists it after the sessions a test starts itself.
  */
-function chatInTerminal(cwd) {
+async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	const out = join(cwd, "screen.out");
-	const args = ["--offline", "--no-mcp", "--agent-dir", agentDirFor(cwd), "--no-session", "-e", EXTENSION, "--model", "mock/main", "--intercom-chat"];
+	const args = ["--offline", "--no-mcp", "--agent-dir", agentDirFor(cwd), "--session-dir", join(cwd, ".sessions-zz"), "--name", "zz", "-e", EXTENSION, "--model", "mock/main", ...extraArgs];
 	const quoted = args.map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(" ");
 	const child = spawn("script", ["-qfec", `stty rows 24 cols 100; exec pi ${quoted}`, out], {
 		cwd,
@@ -1936,15 +1921,127 @@ function chatInTerminal(cwd) {
 	const exited = new Promise((ok) => child.on("exit", (code) => ok(code)));
 	child.on("exit", () => live.delete(child));
 	const screen = () => (existsSync(out) ? readFileSync(out, "utf8") : "");
+	/** What pi drew after `mark`, a length of screen() taken earlier. */
+	const since = (mark) => screen().slice(mark);
 	const write = (data) => child.stdin.write(data);
+	const alive = () => child.exitCode === null && child.signalCode === null;
+	/** A left click at a 1-based column and row: press, then release, as the terminal sends it. */
+	const click = async (col, row, pause = 200) => {
+		write(`\x1b[<0;${col};${row}M`);
+		await sleep(30);
+		write(`\x1b[<0;${col};${row}m`);
+		await sleep(pause);
+	};
+	/** The 1-based row `text` was last drawn on. */
+	const rowOf = (text) => {
+		const s = screen();
+		const at = s.lastIndexOf(text);
+		if (at < 0) return undefined;
+		const moves = [...s.slice(0, at).matchAll(/\x1b\[(\d+);1H/g)];
+		return moves.length > 0 ? Number(moves.at(-1)[1]) : undefined;
+	};
+	/** What was last drawn on a 1-based row. */
+	const rowText = (row) => {
+		const s = screen();
+		const moves = [...s.matchAll(/\x1b\[(\d+);1H/g)].filter((m) => Number(m[1]) === row);
+		if (moves.length === 0) return "";
+		const from = moves.at(-1).index + moves.at(-1)[0].length;
+		const next = s.slice(from).search(/\x1b\[\d+;1H/);
+		return next < 0 ? s.slice(from) : s.slice(from, from + next);
+	};
+	const openWindow = async () => {
+		await eventually(() => rowOf("[群聊]") !== undefined, 20000, "the [群聊] button under the input box");
+		const mark = screen().length;
+		await click(3, rowOf("[群聊]"));
+		await eventually(() => since(mark).includes("[返回会话]"), 10000, "the window to open");
+	};
 	const quit = async () => {
+		// Ctrl+C on the window's empty input box closes it (on the session's, it empties it);
+		// Ctrl+D on the session's empty input box ends the session.
 		write("\x03");
+		await sleep(700);
+		write("\x04");
 		const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
 		if (code === "still running") child.kill("SIGKILL");
-		assert.notEqual(code, "still running", "Ctrl+C closes the window");
+		assert.notEqual(code, "still running", "the session ends");
 	};
-	return { screen, write, quit };
+	const chat = { screen, since, write, alive, click, rowOf, rowText, open: openWindow, quit };
+	if (open) await openWindow();
+	return chat;
 }
+
+test("chat: the [群聊] button opens the window over the session, and [返回会话] goes back", async () => {
+	const cwd = workdir();
+	const chat = await chatInTerminal(cwd);
+	try {
+		await eventually(() => registrations(cwd).length === 1, 10000, "the session's registration");
+		assert.equal(registrations(cwd)[0].name, "zz", "the window registers nothing of its own");
+		// [返回会话] is the last 10 columns of the top bar.
+		const mark = chat.screen().length;
+		await chat.click(95, 1);
+		await eventually(() => chat.since(mark).includes("[群聊]"), 5000, "the session's screen again");
+		assert.ok(chat.alive(), "the session keeps running");
+		await chat.open();
+	} finally {
+		await chat.quit();
+	}
+});
+
+test("chat: Ctrl+C closes the window, and a quick second one does not reach the session", async () => {
+	const cwd = workdir();
+	const chat = await chatInTerminal(cwd, { open: false });
+	try {
+		await eventually(() => chat.rowOf("[群聊]") !== undefined, 20000, "the [群聊] button");
+		chat.write("SESSION-DRAFT");
+		await eventually(() => chat.rowOf("SESSION-DRAFT") !== undefined, 5000, "the draft in the session's input box");
+		const draftRow = chat.rowOf("SESSION-DRAFT");
+		await chat.open();
+		const mark = chat.screen().length;
+		chat.write("\x03");
+		await sleep(100);
+		// A second press this soon would empty the session's input box; a third would end the session.
+		chat.write("\x03");
+		await sleep(1500);
+		assert.ok(chat.alive(), "the session keeps running");
+		assert.ok(chat.since(mark).includes("[群聊]"), "the session's screen again");
+		assert.ok(chat.rowText(draftRow).includes("SESSION-DRAFT"), "the session's draft is still there");
+	} finally {
+		await chat.quit();
+	}
+});
+
+test("chat: the window steps aside when the session asks the user something", async () => {
+	const cwd = workdir();
+	const chat = await chatInTerminal(cwd, { extraArgs: ["-e", join(ROOT, "test", "fixtures", "ask-on-file.ts")] });
+	try {
+		const mark = chat.screen().length;
+		// Another extension in the session asks a question while the window covers the screen.
+		writeFileSync(join(cwd, "ask-now"), "");
+		await eventually(() => chat.since(mark).includes("PICK-TWO"), 10000, "the question on screen");
+		assert.ok(chat.since(mark).includes("聊天窗口已关闭"), "the session says why the window went");
+		// Keys reach the question now that it can be seen: Enter picks the first answer.
+		chat.write("\r");
+		await eventually(() => chat.since(mark).includes("PICKED-PICK-ONE"), 5000, "the answer");
+		assert.ok(chat.alive(), "the session keeps running");
+	} finally {
+		await chat.quit();
+	}
+});
+
+test("chat: /intercom chat opens the window", async () => {
+	const cwd = workdir();
+	const chat = await chatInTerminal(cwd, { open: false });
+	try {
+		await eventually(() => chat.rowOf("[群聊]") !== undefined, 20000, "the session's screen");
+		const mark = chat.screen().length;
+		chat.write("/intercom chat");
+		await sleep(300);
+		chat.write("\r");
+		await eventually(() => chat.since(mark).includes("[返回会话]"), 10000, "the window to open");
+	} finally {
+		await chat.quit();
+	}
+});
 
 /** Five short posts in #design, then one 60 lines tall: TOP-OF-LONG on its first line, END-OF-LONG on its last. */
 async function seedLongPost(cwd) {
@@ -1963,7 +2060,7 @@ async function seedLongPost(cwd) {
 async function openOnLongPost() {
 	const cwd = workdir();
 	await seedLongPost(cwd);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[大厅]  ").
 	await eventually(() => chat.screen().includes("[#design]"), 20000, "the tab row");
 	chat.write("\x1b[<0;10;2M");
@@ -2389,7 +2486,7 @@ test("chat: clicking [组] creates a group and writes the roster", async () => {
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "the window to list a and b as targets");
 		const aId = registrationOf(cwd, a.pid).id;
@@ -2432,7 +2529,7 @@ test("chat: clicking [组] creates a group and writes the roster", async () => {
 
 test("chat: no key opens the group panel", async () => {
 	const cwd = workdir();
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("intercom ·"), 20000, "the window");
 		chat.write("\x07");
@@ -2676,7 +2773,7 @@ test("chat: [下一步] leaves a pasted draft in the input box intact", async ()
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("全体 / a"), 20000, "the window to list a");
 		const click = async (col, row) => {
@@ -2713,7 +2810,7 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	const c = await session(cwd, "c", env);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("全体 / a / b / c"), 20000, "the window to list a, b and c");
 		const press = (col, row) => chat.write(`\x1b[<0;${col};${row}M`);
@@ -2753,14 +2850,14 @@ test("chat: a message for a session that stopped meanwhile is not sent to everyo
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 	try {
 		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
 		chat.write("\t");
 		await eventually(() => plain().includes("发给: [a]"), 5000, "a chosen");
 		await a.stop();
-		await eventually(() => /全体 \/ b(?! \/ )/.test(chat.screen()), 15000, "a to leave the targets");
+		await eventually(() => /全体 \/ b \/ zz(?! \/ )/.test(chat.screen()), 15000, "a to leave the targets");
 		chat.write("ONLY-FOR-A");
 		await sleep(150);
 		chat.write("\r");
@@ -2785,7 +2882,7 @@ test("chat: each group is its own tab", async () => {
 		writeGroupMessage(root, { v: 1, id: randomUUID(), kind: "group", group, from: { id: from, name: "x", host: "h" }, text, sentAt: new Date(Date.now() - ago).toISOString() });
 	await post("alpha", id(1), "ALPHA-POST", 60_000);
 	await post("beta", id(3), "BETA-POST", 50_000);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("[#beta]"), 20000, "the tab row");
 		// Give the first load time to draw: the lobby shows neither group's post.
@@ -2811,12 +2908,12 @@ test("chat: a session that exits leaves the window's lists", async () => {
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
-	const chat = chatInTerminal(cwd);
+	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
 		await b.stop();
-		// The targets line is drawn again without b: "全体 / a" with nothing after it.
-		await eventually(() => /全体 \/ a(?! \/ )/.test(chat.screen()), 15000, "b to leave the targets");
+		// The targets line is drawn again without b: "全体 / a / zz" (zz is the window's own session).
+		await eventually(() => /全体 \/ a \/ zz(?! \/ )/.test(chat.screen()), 15000, "b to leave the targets");
 	} finally {
 		await chat.quit();
 		await a.stop();

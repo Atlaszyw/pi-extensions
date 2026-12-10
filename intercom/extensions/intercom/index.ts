@@ -6,7 +6,7 @@ import { hostname } from "node:os";
 import { Type } from "typebox";
 
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
-import { runChat } from "./chat.ts";
+import { chatButton, openChat } from "./chat.ts";
 import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
@@ -55,6 +55,8 @@ const MESSAGE_TYPE = "intercom";
 const TOOL_NAME = "intercom";
 const GROUP_TOOL_NAME = "intercom_group";
 const STATUS_KEY = "intercom";
+/** The [群聊] button under the input box. */
+const CHAT_WIDGET = "intercom-chat";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
 const REPLY_ENTRY = "intercom-reply";
 const REPLIED_ENTRY = "intercom-replied";
@@ -160,6 +162,8 @@ interface State {
 	 * turn's start, and a group digest must not ride along in a turn woken for something else.
 	 */
 	wakeAt?: number;
+	/** The chat window is open over this session's screen. */
+	chatOpen: boolean;
 	stopped: boolean;
 	lastErrorAt: number;
 }
@@ -262,6 +266,49 @@ function clearStatus(ctx: ExtensionContext): void {
 	} catch {
 		// Session being replaced.
 	}
+}
+
+/** Only pi's own terminal can show the chat window; print, JSON and RPC runs cannot. */
+function canShowChat(ctx: ExtensionContext): boolean {
+	return ctx.mode === "tui" && ctx.hasUI;
+}
+
+/** The [群聊] button under the input box, in a session that can show the window. */
+function showChatButton(s: State): void {
+	if (!canShowChat(s.ctx)) return;
+	try {
+		s.ctx.ui.setWidget(CHAT_WIDGET, chatButton(() => openChatWindow(s, s.ctx)), { placement: "belowEditor" });
+	} catch {
+		// The button is a convenience; /intercom chat still opens the window.
+	}
+}
+
+function clearChatButton(ctx: ExtensionContext): void {
+	try {
+		if (canShowChat(ctx)) ctx.ui.setWidget(CHAT_WIDGET, undefined);
+	} catch {
+		// Session being replaced.
+	}
+}
+
+/**
+ * Opens the chat window over this session's screen; the session keeps working underneath. Not
+ * awaited by anyone: a command or a click must not wait for the window to close.
+ */
+function openChatWindow(s: State, ctx: ExtensionContext): void {
+	if (s.stopped || s.chatOpen) return;
+	if (!canShowChat(ctx)) {
+		notify(ctx, "the intercom chat window needs pi's interactive terminal", "warning");
+		return;
+	}
+	s.chatOpen = true;
+	const closed = () => {
+		s.chatOpen = false;
+	};
+	void openChat(ctx, { root: s.root, secret: s.secret, onClosed: closed }).catch((error: unknown) => {
+		closed();
+		notify(ctx, `intercom 聊天窗口无法打开：${error instanceof Error ? error.message : String(error)}`, "error");
+	});
 }
 
 /**
@@ -912,6 +959,7 @@ async function stopRuntime(s: State): Promise<void> {
 	if (s.stopped) return;
 	s.stopped = true;
 	clearStatus(s.ctx);
+	clearChatButton(s.ctx);
 	if (s.heartbeat) clearInterval(s.heartbeat);
 	s.heartbeat = undefined;
 	clearCatchTimers(s);
@@ -1098,6 +1146,7 @@ async function startRuntime(
 		quiet: new Set(),
 		roster: new RosterCache(rootResult.root),
 		switching: false,
+		chatOpen: false,
 		lastErrorAt: 0,
 	};
 
@@ -1170,6 +1219,7 @@ async function startRuntime(
 		);
 	}
 	refreshStatus(s);
+	showChatButton(s);
 }
 
 // ------------------------------------------------------------------ tool
@@ -1564,7 +1614,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 	});
 
 	pi.registerCommand("intercom", {
-		description: "Intercom: list peers and this session's group, name this session, or send a message",
+		description: "Intercom: list peers and this session's group, name this session, send a message, or open the chat window",
 		handler: async (args, ctx) => {
 			const s = session.current;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => notify(ctx, text, level);
@@ -1600,6 +1650,11 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
+			if (sub === "chat") {
+				openChatWindow(s, ctx);
+				return;
+			}
+
 			if (sub === "send") {
 				const edge = rest.search(/\s/);
 				const to = edge === -1 ? "" : rest.slice(0, edge);
@@ -1619,7 +1674,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
-			say("usage: /intercom [name <name> | send <peer> <message>]", "warning");
+			say("usage: /intercom [name <name> | send <peer> <message> | chat]", "warning");
 		},
 	});
 
@@ -1708,12 +1763,6 @@ function install(pi: ExtensionAPI, session: Session): void {
 export default function intercomExtension(pi: ExtensionAPI): void {
 	const session: Session = {};
 
-	pi.registerFlag("intercom-chat", {
-		description: "Open the intercom chat window instead of a coding session",
-		type: "boolean",
-		default: false,
-	});
-
 	pi.on("session_start", async (event, ctx) => {
 		// Taken by this start whatever happens next: a stale handoff must never reach a later one.
 		const globals = globalThis as typeof globalThis & { [HANDOFF_KEY]?: Handoff };
@@ -1721,23 +1770,6 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		globals[HANDOFF_KEY] = undefined;
 		if (session.current) await stopRuntime(session.current);
 		if (!isEnabled()) return;
-		// The chat window is not a session: no tools, no registration, no runtime. Every other
-		// handler below finds session.current undefined and does nothing.
-		if (pi.getFlag("intercom-chat") === true) {
-			if (ctx.mode !== "tui" || !ctx.hasUI) {
-				console.error("intercom chat needs an interactive terminal");
-				ctx.shutdown();
-				return;
-			}
-			// Not awaited: pi's startup must not wait for the window to close. The catch is not
-			// optional — a rejection here would leave the process running with no window, no
-			// message and no way out, since install() below never ran.
-			void runChat(pi, ctx).catch((error: unknown) => {
-				console.error(`intercom chat failed: ${error instanceof Error ? error.message : String(error)}`);
-				ctx.shutdown();
-			});
-			return;
-		}
 		install(pi, session);
 		await startRuntime(pi, ctx, session, event.reason, event.reason === "new" ? handoff : undefined);
 	});

@@ -1,10 +1,13 @@
 /**
- * The chat window (`pi --intercom-chat`): one full-screen timeline of every group post and
- * direct message in this folder, a "send to" picker and an input box that sends as the user.
+ * The chat window: one full-screen timeline of every group post and direct message in this
+ * folder, a "send to" picker and an input box that sends as the user. Any interactive session
+ * opens it over its own screen (the [群聊] button under its input box, or `/intercom chat`);
+ * closing it goes back to that session, which kept working underneath all along.
  *
- * The window is not a session: it never registers, never receives, joins no group. It only
- * reads the group directories, `log/` and the registrations, and only writes other sessions'
- * inboxes, group posts and log copies (through usermsg.ts).
+ * The window is not the session it opens in: it speaks as the user, never as that session, and
+ * keeps nothing of it but the intercom root and the doorbell secret. It only reads the group
+ * directories, `log/` and the registrations, and only writes sessions' inboxes, group posts and
+ * log copies (through usermsg.ts) and roster.json.
  *
  * Only this file and index.ts import pi. The data model is timeline.ts and the sending is
  * usermsg.ts, both plain node; what is here is file polling and drawing.
@@ -13,7 +16,7 @@
 import { hostname } from "node:os";
 import { basename } from "node:path";
 
-import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
 	Key,
@@ -41,7 +44,7 @@ import { GROUP_LIMITS, removeGroupDir } from "./groups.ts";
 import { hitAt, lineHits, type Hit } from "./hits.ts";
 import { GroupPanel, type PanelAction, type PanelClick, type PanelLine, type PanelSegment, type PanelSession } from "./panel.ts";
 import { PeerTracker, timing, displayName } from "./peers.ts";
-import { LIMITS, loadSecret, openRoot } from "./store.ts";
+import { LIMITS } from "./store.ts";
 import type { Message } from "./store.ts";
 import { completeMention, targetsFor } from "./timeline.ts";
 import type { Entry, Measure, Timeline } from "./timeline.ts";
@@ -50,6 +53,11 @@ import { LOBBY, layoutTabs, seatNow, tabLabel, TAB_GAP, type TabKey } from "./ta
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
+/**
+ * After Ctrl+C closed the window, Ctrl+C presses this soon after are dropped: they would land in the
+ * session's input box, where one clears it and two in a row end the session.
+ */
+const CLOSE_KEY_GUARD_MS = 500;
 /** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
 const OLDER_QUIET_MS = 2000;
 const LOADING_OLDER = "正在加载更早的消息…";
@@ -58,14 +66,18 @@ const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点标签切换群聊 · 点顶栏的 [组] 管理组 · Ctrl+C 退出";
+const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点标签切换群聊 · 点顶栏的 [组] 管理组 · 点 [返回会话] 或 Ctrl+C 回到会话";
 /** The top bar's button that opens and closes the group panel, at its first columns. */
 const GROUP_BUTTON = "[组]";
+/** The top bar's button that closes the window, at its right end. */
+const CLOSE_BUTTON = "[返回会话]";
+/** The button under a session's input box that opens the window. */
+const OPEN_BUTTON = "[群聊]";
 /** Panel rows are drawn this far in from the left edge. */
 const PANEL_INDENT = 2;
 
 /** What a click on the window can be for. */
-type WindowClick = { kind: "panel-toggle" } | { kind: "panel"; click: PanelClick } | { kind: "tab"; tab: TabKey };
+type WindowClick = { kind: "panel-toggle" } | { kind: "close" } | { kind: "panel"; click: PanelClick } | { kind: "tab"; tab: TabKey };
 /** What a session advertises when it understands a group leader's control messages. */
 const LEADER_CAP = "leader-ctl";
 /**
@@ -189,7 +201,10 @@ interface ViewDeps {
 	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
 	/** Reads the folder again now instead of at the next poll. */
 	refreshSoon: () => void;
-	exit: () => void;
+	/** Closes the window; `byKey` when Ctrl+C did it rather than a click. */
+	exit: (byKey: boolean) => void;
+	/** Keyboard focus moved away from the window while it is on screen. */
+	focusLost: () => void;
 	dispose: () => void;
 }
 
@@ -242,8 +257,10 @@ class ChatView implements Component, Focusable {
 	}
 
 	set focused(value: boolean) {
+		const lost = this.isFocused && !value;
 		this.isFocused = value;
 		this.editor.focused = value;
+		if (lost) this.deps.focusLost();
 	}
 
 	invalidate(): void {
@@ -261,7 +278,7 @@ class ChatView implements Component, Focusable {
 		this.notice = undefined;
 		if (kb.matches(data, "app.clear")) {
 			if (this.editor.getText() === "") {
-				this.deps.exit();
+				this.deps.exit(true);
 				return;
 			}
 			this.editor.setText("");
@@ -280,7 +297,7 @@ class ChatView implements Component, Focusable {
 	}
 
 	/**
-	 * Clicks on the [组] button, the tabs, and the group panel's buttons and rows are this window's; the
+	 * Clicks on the [组] and [返回会话] buttons, the tabs, and the group panel's buttons and rows are this window's; the
 	 * wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. Every
 	 * other mouse event still goes to pi, so text selection keeps working.
 	 */
@@ -295,6 +312,10 @@ class ChatView implements Component, Focusable {
 			const hit = hitAt(this.hits, event.x, event.y);
 			if (hit === undefined) return undefined;
 			this.notice = undefined;
+			if (hit.kind === "close") {
+				this.deps.exit(false);
+				return { handled: true };
+			}
 			if (hit.kind === "panel-toggle") {
 				if (this.panel) this.closePanel();
 				else this.openPanel();
@@ -343,8 +364,19 @@ class ChatView implements Component, Focusable {
 				return `${group?.leader === r.id ? "★ " : ""}${cleanLabel(r.label)} ${mark}`;
 			});
 		const button = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
-		const header = headerLine(`${button}  ${theme.bold(`intercom · ${this.deps.folder}`)}`, sessions, width);
+		const left = `${button}  ${theme.bold(`intercom · ${this.deps.folder}`)}`;
 		this.hits = [{ row: 0, start: 0, end: Math.min(visibleWidth(GROUP_BUTTON), width), action: { kind: "panel-toggle" } }];
+		// [返回会话] at the right end, after the sessions; a window too narrow for it still closes with Ctrl+C.
+		const closeWidth = visibleWidth(CLOSE_BUTTON);
+		let header: string;
+		if (width >= closeWidth + 2 + visibleWidth(GROUP_BUTTON) + 8) {
+			const main = headerLine(left, sessions, width - closeWidth - 2);
+			const start = visibleWidth(main) + 2;
+			header = `${main}  ${theme.fg("accent", CLOSE_BUTTON)}`;
+			this.hits.push({ row: 0, start, end: start + closeWidth, action: { kind: "close" } });
+		} else {
+			header = headerLine(left, sessions, width);
+		}
 		const tabs = this.tabLines(width);
 		const said = this.notice ?? this.panel?.notice();
 		const notice = said ? [truncateToWidth(theme.fg("warning", said), width, "…")] : [];
@@ -725,104 +757,160 @@ class ChatView implements Component, Focusable {
 	}
 }
 
-// ------------------------------------------------------------------ entry point
+// ------------------------------------------------------------------ entry points
 
-export async function runChat(_pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+/** What the window needs from the session it opens in. */
+export interface ChatHost {
+	/** The intercom root the session runs on. */
+	root: string;
+	/** The doorbell secret, to ring the sessions it writes to. */
+	secret: Buffer;
+	/**
+	 * Called once when the window is gone: the user closed it, or pi removed it (reload or a
+	 * session switch, which leave the promise of openChat pending).
+	 */
+	onClosed: () => void;
+}
+
+/**
+ * Opens the chat window over the screen of the session whose `ctx` this is, and resolves when the
+ * user closes it. The session keeps running underneath. The caller checks for an interactive
+ * terminal first.
+ */
+export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<void> {
 	const env = process.env;
-	const fail = (reason: string) => {
-		const text = `intercom 聊天窗口无法打开：${reason}`;
-		ctx.ui.notify(text, "error");
-		// Fullscreen mode drops the screen on exit: say it again once the terminal is back.
-		process.once("exit", () => console.error(text));
-		ctx.shutdown();
-	};
-
-	// Not a rejection-free call: mkdir and the .gitignore write can fail (EACCES, EIO, ENOSPC).
-	// Whatever goes wrong before the window is open has to say so and end the process.
-	let opened: Awaited<ReturnType<typeof openRoot>>;
-	try {
-		opened = await openRoot(ctx.cwd, env);
-	} catch (error) {
-		fail(`建不了收件目录（${errorText(error)}）`);
-		return;
-	}
-	if (!opened.ok) {
-		fail(opened.reason);
-		return;
-	}
-	let secret: Buffer;
-	try {
-		secret = await loadSecret(opened.root);
-	} catch (error) {
-		fail(`读不了 secret（${errorText(error)}）`);
-		return;
-	}
-	const root = opened.root;
+	const { root, secret } = host;
 	const client = env.PI_INTERCOM_TCP === "0" ? undefined : new DoorbellClient({ secret });
 	const ring = client
 		? async (id: string, tcp: { port: number; addrs: string[] }, msg: Message) => (await client.ring(id, tcp, msg)).ok
 		: undefined;
 	const feed = new Feed(root, new PeerTracker(timing(env)));
-	const host = hostname();
+	const machine = hostname();
 	const folder = basename(ctx.cwd) || ctx.cwd;
 
+	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+		let timer: NodeJS.Timeout | undefined;
+		const stop = () => {
+			if (timer) clearInterval(timer);
+			timer = undefined;
+		};
+		let busy = false;
+		const tick = async () => {
+			if (busy || !timer) return;
+			busy = true;
+			try {
+				await feed.serial(() => feed.refresh());
+			} catch {
+				// Every read in refresh is already guarded; nothing here is worth stopping for.
+			} finally {
+				busy = false;
+				tui.requestRender();
+			}
+		};
+		/** Set once the window is on its way out, however it goes. */
+		let closing = false;
+		let disposed = false;
+		const close = (byKey: boolean) => {
+			if (closing) return;
+			closing = true;
+			stop();
+			done();
+			if (byKey) guardCloseKey(ctx, keybindings);
+		};
+		const view = new ChatView({
+			tui,
+			theme,
+			keybindings,
+			feed,
+			folder,
+			root,
+			send: (target, text, sentAt) =>
+				sendAsUser({
+					root,
+					peers: feed.tracker.peers(),
+					members: feed.members(),
+					target,
+					text,
+					host: machine,
+					...(env.LSB_JOBID ? { job: env.LSB_JOBID } : {}),
+					...(ring ? { ring } : {}),
+					now: () => sentAt,
+				}),
+			refreshSoon: () => void tick(),
+			exit: close,
+			// Focus leaves an open window only when the session underneath needs the user: an
+			// extension asks a question or wants a confirmation. That dialog would take every key
+			// typed here (an Enter picks its first answer) while the window hides it, so the window
+			// steps aside. Not from inside pi's focus change: closing moves focus again.
+			focusLost: () => {
+				setTimeout(() => {
+					if (closing) return;
+					close(false);
+					try {
+						ctx.ui.notify("聊天窗口已关闭：这个会话在等你回应", "info");
+					} catch {
+						// The session is being replaced.
+					}
+				}, 0);
+			},
+			// pi disposes the component after done(), and also on reload or a session switch without
+			// calling done() (its focus moves first: the closing flag keeps focusLost quiet then).
+			dispose: () => {
+				stop();
+				closing = true;
+				if (disposed) return;
+				disposed = true;
+				host.onClosed();
+			},
+		});
+		timer = setInterval(() => void tick(), pollMs(env));
+		timer.unref();
+		void tick();
+		return view;
+	}, WINDOW_OVERLAY);
+}
+
+/** Drops the Ctrl+C presses that follow the one that closed the window (see CLOSE_KEY_GUARD_MS). */
+function guardCloseKey(ctx: ExtensionContext, keybindings: KeybindingsManager): void {
+	const until = Date.now() + CLOSE_KEY_GUARD_MS;
+	let off: (() => void) | undefined;
 	try {
-		// The footer (model, tokens) means nothing here, and the window wants the whole screen.
-		ctx.ui.setFooter(() => ({ render: () => [], invalidate() {} }));
-		await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-			let timer: NodeJS.Timeout | undefined;
-			const stop = () => {
-				if (timer) clearInterval(timer);
-				timer = undefined;
-			};
-			let busy = false;
-			const tick = async () => {
-				if (busy || !timer) return;
-				busy = true;
-				try {
-					await feed.serial(() => feed.refresh());
-				} catch {
-					// Every read in refresh is already guarded; nothing here is worth stopping for.
-				} finally {
-					busy = false;
-					tui.requestRender();
-				}
-			};
-			const view = new ChatView({
-				tui,
-				theme,
-				keybindings,
-				feed,
-				folder,
-				root,
-				send: (target, text, sentAt) =>
-					sendAsUser({
-						root,
-						peers: feed.tracker.peers(),
-						members: feed.members(),
-						target,
-						text,
-						host,
-						...(env.LSB_JOBID ? { job: env.LSB_JOBID } : {}),
-						...(ring ? { ring } : {}),
-						now: () => sentAt,
-					}),
-				refreshSoon: () => void tick(),
-				exit: () => {
-					stop();
-					done();
-				},
-				// pi disposes the component after done(), and also on reload without calling done().
-				dispose: stop,
-			});
-			timer = setInterval(() => void tick(), pollMs(env));
-			timer.unref();
-			void tick();
-			return view;
-		}, WINDOW_OVERLAY);
-	} catch (error) {
-		fail(errorText(error));
+		off = ctx.ui.onTerminalInput((data) =>
+			Date.now() < until && keybindings.matches(data, "app.clear") ? { consume: true } : undefined,
+		);
+	} catch {
+		// The session is being replaced; there is no input box left to protect.
 		return;
 	}
-	ctx.shutdown();
+	setTimeout(() => off?.(), CLOSE_KEY_GUARD_MS).unref();
+}
+
+/**
+ * The one-line widget under a session's input box: a [群聊] button that opens the window. pi only
+ * hands the mouse over in fullscreen mode; in regular mode the line says to type the command.
+ */
+export function chatButton(open: () => void): (tui: TUI, theme: Theme) => Component {
+	const pad = 1;
+	const onButton = (event: TuiMouseEvent) =>
+		event.button === "left" && event.y === 0 && event.x >= pad && event.x < pad + visibleWidth(OPEN_BUTTON);
+	return (tui, theme) => ({
+		render(width: number): string[] {
+			// pi passes a handle that follows the renderer, so a switch of mode in /settings shows here.
+			const line =
+				tui.mode === "fullscreen"
+					? `${" ".repeat(pad)}${theme.fg("accent", OPEN_BUTTON)}`
+					: `${" ".repeat(pad)}${theme.fg("dim", "群聊：输入 /intercom chat 打开")}`;
+			return [truncateToWidth(line, width, "…")];
+		},
+		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+			if (!onButton(event)) return undefined;
+			// The press is ours too, so pi turns the release into a click here instead of starting a
+			// text selection.
+			if (event.type === "press") return { handled: true, render: false };
+			if (event.type !== "click") return undefined;
+			open();
+			return { handled: true };
+		},
+		invalidate() {},
+	});
 }
