@@ -763,3 +763,145 @@ test("parseInterval: seconds from plain numbers and s/m/h units, 0 for off", () 
 	assert.equal(parseInterval("-5m"), undefined);
 	assert.equal(parseInterval("10d"), undefined);
 });
+
+// ---------------------------------------------------------------- external (pane) processes
+
+function fakeDriver() {
+	const calls: string[] = [];
+	return {
+		calls,
+		driver: {
+			signal: (sig: string) => void calls.push(`signal ${sig}`),
+			write: (input: string | undefined, end: boolean) => void calls.push(`write ${JSON.stringify(input)} ${end}`),
+		},
+	};
+}
+
+test("adopt: output fed from a pane is split into lines, its end is an exit event with the code", async () => {
+	const { m, events } = makeManager();
+	const { driver } = fakeDriver();
+	const dir = mkdtempSync(join(root, "pane-"));
+	const p = m.adopt({ command: "make sim", cwd: "/nowhere/remote", logPath: join(dir, "p1.log") }, driver);
+	assert.equal(p.external, true);
+	assert.equal(p.startedBy, "agent");
+	p.feed(Buffer.from("a\r\nb"));
+	p.feed(Buffer.from("\r\nc\r\n"));
+	p.end(2);
+	await until(() => events.some((e) => e.kind === "exit"));
+	assert.deepEqual(p.lines.map((l) => l.text), ["a", "b", "c"]);
+	assert.equal(p.status, "failed");
+	assert.equal(p.exitCode, 2);
+	assert.equal(readFileSync(p.logPath, "utf8"), "a\nb\nc\n");
+	assert.equal(p.snapshot().startedBy, "agent");
+});
+
+test("adopt: kill goes through the driver, SIGTERM then SIGKILL after the grace time", async () => {
+	const { m } = makeManager();
+	const { driver, calls } = fakeDriver();
+	const p = m.adopt({ command: "sleep 30", cwd: "/", logPath: join(mkdtempSync(join(root, "pane-")), "p1.log") }, driver);
+	const killed = m.kill(p, "agent", "SIGTERM", 200);
+	await sleep(400);
+	assert.deepEqual(calls, ["signal SIGTERM", "signal SIGKILL"]);
+	p.end(null);
+	await killed;
+	assert.equal(p.status, "killed");
+	assert.equal(p.killedBy, "agent");
+});
+
+test("adopt: write goes to the driver", () => {
+	const { m } = makeManager();
+	const { driver, calls } = fakeDriver();
+	const p = m.adopt({ command: "python3", cwd: "/", logPath: join(mkdtempSync(join(root, "pane-")), "p1.log") }, driver);
+	p.write("1+1\n", false);
+	p.write(undefined, true);
+	assert.deepEqual(calls, ['write "1+1\\n" false', "write undefined true"]);
+});
+
+test("adopt: shutdown leaves a pane process running and does not signal it", async () => {
+	const { m } = makeManager();
+	const { driver, calls } = fakeDriver();
+	const p = m.adopt({ command: "sleep 30", cwd: "/", logPath: join(mkdtempSync(join(root, "pane-")), "p1.log") }, driver);
+	await m.shutdown(100);
+	assert.equal(p.status, "running");
+	assert.deepEqual(calls, []);
+});
+
+test("adopt: exit 130 that the agent did not ask for is a stop by the user", async () => {
+	const { m } = makeManager();
+	const p = m.adopt({ command: "sleep 30", cwd: "/", logPath: join(mkdtempSync(join(root, "pane-")), "p1.log") }, fakeDriver().driver);
+	p.end(130);
+	await p.finished;
+	assert.equal(p.status, "killed");
+	assert.equal(p.killedBy, "user");
+	const q = m.adopt({ command: "x", cwd: "/", logPath: join(mkdtempSync(join(root, "pane-")), "p2.log") }, fakeDriver().driver);
+	q.end(0, { userStop: true });
+	await q.finished;
+	assert.equal(q.killedBy, "user");
+});
+
+test("adopt: a given id is kept and later ids follow it; startedBy user is recorded", () => {
+	const { m } = makeManager();
+	const dir = mkdtempSync(join(root, "pane-"));
+	const p = m.adopt({ id: "p7", command: "x", cwd: "/", logPath: join(dir, "p7.log"), startedBy: "user" }, fakeDriver().driver);
+	assert.equal(p.id, "p7");
+	assert.equal(p.snapshot().startedBy, "user");
+	const q = m.start({ command: "true", cwd: root });
+	assert.equal(q.id, "p8");
+});
+
+test("adopt: a log from a keepFrom dir moves to .pi/log when the process ends", async () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const m = new ProcessManager({ projectDir: proj, logParent: root, onEvent: () => {} });
+	m.start({ command: "true", cwd: root }); // makes the session's own log dir
+	const dir = mkdtempSync(join(root, "pane-"));
+	m.keepFrom(dir);
+	const p = m.adopt({ command: "x", cwd: "/", logPath: join(dir, "p9.log") }, fakeDriver().driver);
+	p.feed(Buffer.from("kept\n"));
+	p.end(0);
+	await p.finished;
+	await until(() => p.logPath.includes(join(".pi", "log")));
+	assert.equal(readFileSync(p.logPath, "utf8"), "kept\n");
+});
+
+test("adopt: when pi exits without shutdown, a pane process is not signalled and its log stays in place", () => {
+	const proj = mkdtempSync(join(root, "proj-"));
+	const pane = mkdtempSync(join(root, "pane-"));
+	const marker = join(pane, "signalled");
+	const manager = new URL("../extensions/bg-process/manager.ts", import.meta.url).href;
+	const script = `
+		import { writeFileSync } from "node:fs";
+		import { ProcessManager } from ${JSON.stringify(manager)};
+		const m = new ProcessManager({ projectDir: ${JSON.stringify(proj)}, logParent: ${JSON.stringify(root)}, onEvent: () => {} });
+		m.keepFrom(${JSON.stringify(pane)});
+		const driver = { signal: (s) => writeFileSync(${JSON.stringify(marker)}, s), write: () => {} };
+		const p = m.adopt({ command: "sim", cwd: "/", logPath: ${JSON.stringify(join(pane, "p1.log"))} }, driver);
+		m.start({ command: "sleep 30", cwd: ${JSON.stringify(proj)} });
+		p.feed(Buffer.from("still running\\n"));
+		setTimeout(() => process.exit(0), 300);
+	`;
+	const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+	assert.equal(r.status, 0, r.stderr);
+	assert.ok(!existsSync(marker), "the pane process was signalled");
+	assert.equal(readFileSync(join(pane, "p1.log"), "utf8"), "still running\n");
+});
+
+test("adopt: with logDir the log is named after the id; lineBase continues the line numbers of a log", async () => {
+	const { m } = makeManager();
+	const dir = mkdtempSync(join(root, "pane-"));
+	writeFileSync(join(dir, "p3.log"), "one\ntwo\n");
+	const p = m.adopt({ id: "p3", command: "x", cwd: "/", logDir: dir, lineBase: 2 }, fakeDriver().driver);
+	assert.equal(p.logPath, join(dir, "p3.log"));
+	p.feed(Buffer.from("three\n"));
+	assert.equal(p.lineCount, 3);
+	assert.deepEqual(p.recent().map((l) => [l.n, l.text]), [[3, "three"]]);
+	assert.equal(readFileSync(p.logPath, "utf8"), "one\ntwo\nthree\n");
+});
+
+test("reserveIds: ids already used by an earlier pi of the session are not handed out again", () => {
+	const { m } = makeManager();
+	assert.equal(m.lastId, 0);
+	m.reserveIds(5);
+	assert.equal(m.start({ command: "true", cwd: root }).id, "p6");
+	m.reserveIds(2); // never goes back
+	assert.equal(m.lastId, 6);
+});
