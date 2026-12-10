@@ -279,7 +279,7 @@ function showChatButton(s: State): void {
 	try {
 		s.ctx.ui.setWidget(CHAT_WIDGET, chatButton(() => openChatWindow(s, s.ctx)), { placement: "belowEditor" });
 	} catch {
-		// The button is a convenience; /intercom chat still opens the window.
+		// Without the button there is no window in this session; intercom itself still works.
 	}
 }
 
@@ -293,14 +293,10 @@ function clearChatButton(ctx: ExtensionContext): void {
 
 /**
  * Opens the chat window over this session's screen; the session keeps working underneath. Not
- * awaited by anyone: a command or a click must not wait for the window to close.
+ * awaited: the click must not wait for the window to close.
  */
 function openChatWindow(s: State, ctx: ExtensionContext): void {
-	if (s.stopped || s.chatOpen) return;
-	if (!canShowChat(ctx)) {
-		notify(ctx, "the intercom chat window needs pi's interactive terminal", "warning");
-		return;
-	}
+	if (s.stopped || s.chatOpen || !canShowChat(ctx)) return;
 	s.chatOpen = true;
 	const closed = () => {
 		s.chatOpen = false;
@@ -1614,7 +1610,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 	});
 
 	pi.registerCommand("intercom", {
-		description: "Intercom: list peers and this session's group, name this session, send a message, or open the chat window",
+		description: "Intercom: list peers and this session's group, name this session, or send a message",
 		handler: async (args, ctx) => {
 			const s = session.current;
 			const say = (text: string, level: "info" | "warning" | "error" = "info") => notify(ctx, text, level);
@@ -1650,11 +1646,6 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
-			if (sub === "chat") {
-				openChatWindow(s, ctx);
-				return;
-			}
-
 			if (sub === "send") {
 				const edge = rest.search(/\s/);
 				const to = edge === -1 ? "" : rest.slice(0, edge);
@@ -1674,7 +1665,7 @@ function install(pi: ExtensionAPI, session: Session): void {
 				return;
 			}
 
-			say("usage: /intercom [name <name> | send <peer> <message> | chat]", "warning");
+			say("usage: /intercom [name <name> | send <peer> <message>]", "warning");
 		},
 	});
 

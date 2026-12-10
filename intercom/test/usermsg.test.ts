@@ -221,7 +221,7 @@ test("only exited sessions: nothing is written, and the text says who was skippe
 	for (const d of ["inbox", "groups", "log"]) assert.equal(existsSync(join(root, d)), false);
 	assert.equal(
 		outcomeText(all, { kind: "all" }),
-		"没有在运行的会话；跳过已退出的 carol，可以按 Tab 单独发给它",
+		"没有在运行的会话；跳过已退出的 carol",
 	);
 
 	const groupRoot = tmp();
@@ -232,7 +232,7 @@ test("only exited sessions: nothing is written, and the text says who was skippe
 	assert.equal(existsSync(join(groupRoot, "groups")), false, "no group post for nobody");
 	assert.equal(
 		outcomeText(group, { kind: "group", group: "design" }),
-		"#design 没有在运行的成员；跳过已退出的 carol，可以按 Tab 单独发给它",
+		"#design 没有在运行的成员；跳过已退出的 carol",
 	);
 });
 

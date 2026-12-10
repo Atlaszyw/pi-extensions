@@ -227,8 +227,8 @@ const RESERVED_NAMES = ["全体", "你", "user", ...ALL_WORDS];
 /**
  * A name this session may take (trimmed), or why not. Sessions find each other by id; a name is
  * a label for people, so it must not be mistaken for anything else: a group (#), a mention (@),
- * the user or everyone in the chat window, another running session (the window's Tab and @ tell
- * sessions apart by name), or part of another session's id — `resolveTarget` tries names first
+ * the user or everyone in the chat window, another running session (the window's send targets
+ * and @ tell sessions apart by name), or part of another session's id — `resolveTarget` tries names first
  * and without case, so such a name would take that session's messages.
  */
 export function checkName(input: string, peers: Peer[], selfId: string): { ok: true; name: string } | { ok: false; error: string } {

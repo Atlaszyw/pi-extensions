@@ -1886,18 +1886,6 @@ test("chat: a stale user message does not wake the session", async () => {
 	}
 });
 
-test("chat: /intercom chat without pi's terminal says so", async () => {
-	const cwd = workdir();
-	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
-	const a = await session(cwd, "a", env);
-	try {
-		await a.prompt("/intercom chat");
-		assert.ok(notices(a).some((t) => /needs pi's interactive terminal/.test(t)), JSON.stringify(notices(a)));
-	} finally {
-		await a.stop();
-	}
-});
-
 // ---------------------------------------------------------------- chat window in a terminal
 
 /**
@@ -1907,7 +1895,17 @@ test("chat: /intercom chat without pi's terminal says so", async () => {
  * (`ESC[row;1H`) and rewrites it whole, so a line that comes into view shows up in that file in
  * one piece. Keys and mouse events are written to script's stdin. The session is named zz, so the
  * window lists it after the sessions a test starts itself.
+ *
+ * The window floats in the middle of the screen inside a frame. click(col, row) counts from the
+ * first cell inside the frame, 1-based: (1, 1) is the [组] button's first column.
  */
+/** A row as drawn, without escape sequences (colours, links, the cursor marker). */
+const plainRow = (text) =>
+	text.replace(/\x1b\][^\x07]*\x07/g, "").replace(/\x1b_[^\x07]*\x07/g, "").replace(/\x1b\[[0-9;?<>=]*[A-Za-z]/g, "");
+/** Terminal columns of text: CJK and fullwidth characters take two. */
+const cellWidth = (text) =>
+	[...text].reduce((n, ch) => n + (/[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(ch) ? 2 : 1), 0);
+
 async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	const out = join(cwd, "screen.out");
 	const args = ["--offline", "--no-mcp", "--agent-dir", agentDirFor(cwd), "--session-dir", join(cwd, ".sessions-zz"), "--name", "zz", "-e", EXTENSION, "--model", "mock/main", ...extraArgs];
@@ -1925,8 +1923,8 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	const since = (mark) => screen().slice(mark);
 	const write = (data) => child.stdin.write(data);
 	const alive = () => child.exitCode === null && child.signalCode === null;
-	/** A left click at a 1-based column and row: press, then release, as the terminal sends it. */
-	const click = async (col, row, pause = 200) => {
+	/** A left click at a 1-based screen column and row: press, then release, as the terminal sends it. */
+	const clickScreen = async (col, row, pause = 200) => {
 		write(`\x1b[<0;${col};${row}M`);
 		await sleep(30);
 		write(`\x1b[<0;${col};${row}m`);
@@ -1949,15 +1947,67 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		const next = s.slice(from).search(/\x1b\[\d+;1H/);
 		return next < 0 ? s.slice(from) : s.slice(from, from + next);
 	};
+	/** The 1-based screen column and row where `text` was last drawn. */
+	const posOf = (text) => {
+		const row = rowOf(text);
+		if (row === undefined) return undefined;
+		const shown = plainRow(rowText(row));
+		const at = shown.indexOf(text);
+		return at < 0 ? undefined : { col: cellWidth(shown.slice(0, at)) + 1, row };
+	};
+	/** A window position (1-based, inside the frame) on the screen; the frame's top edge carries "intercom ·". */
+	const abs = (col, row) => {
+		const edge = posOf("intercom ·");
+		const corner = edge && plainRow(rowText(edge.row)).lastIndexOf("╭");
+		assert.ok(edge && corner >= 0, "the window's frame is on screen");
+		return { col: cellWidth(plainRow(rowText(edge.row)).slice(0, corner)) + 1 + col, row: edge.row + row };
+	};
+	const click = async (col, row, pause = 200) => {
+		const at = abs(col, row);
+		await clickScreen(at.col, at.row, pause);
+	};
+	/** A click on the second column of `text` where it was last drawn. */
+	const clickText = async (text) => {
+		const at = posOf(text);
+		assert.ok(at, `${text} is on screen`);
+		await clickScreen(at.col + 1, at.row);
+	};
+	/** One notch of the wheel, up, over a window position. */
+	const wheelUp = (col, row) => {
+		const at = abs(col, row);
+		write(`\x1b[<64;${at.col};${at.row}M`);
+	};
 	const openWindow = async () => {
-		await eventually(() => rowOf("[群聊]") !== undefined, 20000, "the [群聊] button under the input box");
+		await eventually(() => posOf("[群聊]") !== undefined, 20000, "the [群聊] button under the input box");
 		const mark = screen().length;
-		await click(3, rowOf("[群聊]"));
+		await clickText("[群聊]");
 		await eventually(() => since(mark).includes("[返回会话]"), 10000, "the window to open");
 	};
+	/** The window is on screen: its [返回会话] was drawn after the session's [群聊] (which it covers). */
+	const isOpen = () => screen().lastIndexOf("[返回会话]") > screen().lastIndexOf("[群聊]");
+	/** The send targets the window offers, as drawn last ("全体 / a / zz"), and the one chosen. */
+	const targetRow = () => {
+		// "发给" and two spaces: the help line under the input box names "发给" too.
+		const row = rowOf("发给  ");
+		return row === undefined ? "" : plainRow(rowText(row));
+	};
+	const targets = () => [...targetRow().matchAll(/\((?:•| )\) (\S+)/g)].map((m) => m[1]).join(" / ");
+	/** A click on [发送] in the "发给" row (a notice above it can name [发送] too). */
+	const clickSend = async () => {
+		const row = rowOf("发给  ");
+		const shown = row === undefined ? "" : plainRow(rowText(row));
+		const at = shown.indexOf("[发送]");
+		assert.ok(at >= 0, "[发送] in the 发给 row");
+		await clickScreen(cellWidth(shown.slice(0, at)) + 2, row);
+	};
+	const chosen = () => /\(•\) (\S+)/.exec(targetRow())?.[1];
 	const quit = async () => {
-		// Ctrl+C on the window's empty input box closes it (on the session's, it empties it);
-		// Ctrl+D on the session's empty input box ends the session.
+		// The window closes with a click only; then Ctrl+C empties the session's input box and,
+		// once pi's double-press time is over, Ctrl+D on the empty box ends the session.
+		if (isOpen()) {
+			await clickText("[返回会话]");
+			await sleep(300);
+		}
 		write("\x03");
 		await sleep(700);
 		write("\x04");
@@ -1965,7 +2015,7 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		if (code === "still running") child.kill("SIGKILL");
 		assert.notEqual(code, "still running", "the session ends");
 	};
-	const chat = { screen, since, write, alive, click, rowOf, rowText, open: openWindow, quit };
+	const chat = { screen, since, write, alive, click, clickText, clickSend, wheelUp, rowOf, rowText, isOpen, targets, chosen, open: openWindow, quit };
 	if (open) await openWindow();
 	return chat;
 }
@@ -1976,9 +2026,8 @@ test("chat: the [群聊] button opens the window over the session, and [返回�
 	try {
 		await eventually(() => registrations(cwd).length === 1, 10000, "the session's registration");
 		assert.equal(registrations(cwd)[0].name, "zz", "the window registers nothing of its own");
-		// [返回会话] is the last 10 columns of the top bar.
 		const mark = chat.screen().length;
-		await chat.click(95, 1);
+		await chat.clickText("[返回会话]");
 		await eventually(() => chat.since(mark).includes("[群聊]"), 5000, "the session's screen again");
 		assert.ok(chat.alive(), "the session keeps running");
 		await chat.open();
@@ -1987,7 +2036,7 @@ test("chat: the [群聊] button opens the window over the session, and [返回�
 	}
 });
 
-test("chat: Ctrl+C closes the window, and a quick second one does not reach the session", async () => {
+test("chat: no key closes the window, and none reaches the session under it", async () => {
 	const cwd = workdir();
 	const chat = await chatInTerminal(cwd, { open: false });
 	try {
@@ -1996,14 +2045,17 @@ test("chat: Ctrl+C closes the window, and a quick second one does not reach the 
 		await eventually(() => chat.rowOf("SESSION-DRAFT") !== undefined, 5000, "the draft in the session's input box");
 		const draftRow = chat.rowOf("SESSION-DRAFT");
 		await chat.open();
-		const mark = chat.screen().length;
-		chat.write("\x03");
-		await sleep(100);
-		// A second press this soon would empty the session's input box; a third would end the session.
-		chat.write("\x03");
-		await sleep(1500);
+		// Ctrl+C twice (in the session it would empty the box, then end the session), Esc, Tab, PgUp.
+		for (const key of ["\x03", "\x03", "\x1b", "\t", "\x1b[5~"]) {
+			chat.write(key);
+			await sleep(100);
+		}
+		await sleep(1000);
 		assert.ok(chat.alive(), "the session keeps running");
-		assert.ok(chat.since(mark).includes("[群聊]"), "the session's screen again");
+		assert.ok(chat.isOpen(), "the window is still open");
+		const mark = chat.screen().length;
+		await chat.clickText("[返回会话]");
+		await eventually(() => chat.since(mark).includes("[群聊]"), 5000, "the session's screen again");
 		assert.ok(chat.rowText(draftRow).includes("SESSION-DRAFT"), "the session's draft is still there");
 	} finally {
 		await chat.quit();
@@ -2023,21 +2075,6 @@ test("chat: the window steps aside when the session asks the user something", as
 		chat.write("\r");
 		await eventually(() => chat.since(mark).includes("PICKED-PICK-ONE"), 5000, "the answer");
 		assert.ok(chat.alive(), "the session keeps running");
-	} finally {
-		await chat.quit();
-	}
-});
-
-test("chat: /intercom chat opens the window", async () => {
-	const cwd = workdir();
-	const chat = await chatInTerminal(cwd, { open: false });
-	try {
-		await eventually(() => chat.rowOf("[群聊]") !== undefined, 20000, "the session's screen");
-		const mark = chat.screen().length;
-		chat.write("/intercom chat");
-		await sleep(300);
-		chat.write("\r");
-		await eventually(() => chat.since(mark).includes("[返回会话]"), 10000, "the window to open");
 	} finally {
 		await chat.quit();
 	}
@@ -2063,9 +2100,7 @@ async function openOnLongPost() {
 	const chat = await chatInTerminal(cwd);
 	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[大厅]  ").
 	await eventually(() => chat.screen().includes("[#design]"), 20000, "the tab row");
-	chat.write("\x1b[<0;10;2M");
-	await sleep(30);
-	chat.write("\x1b[<0;10;2m");
+	await chat.click(10, 2);
 	await eventually(() => chat.screen().includes("END-OF-LONG"), 20000, "the window to show the end of the long post");
 	assert.ok(!chat.screen().includes("TOP-OF-LONG"), "the start of the long post is above the window at first");
 	return chat;
@@ -2074,25 +2109,16 @@ async function openOnLongPost() {
 test("chat: the mouse wheel scrolls to the start of a post taller than the window", async () => {
 	const chat = await openOnLongPost();
 	try {
-		// SGR wheel-up at column 10, row 5; more than enough to reach the top and run into it.
+		// Wheel-up over the timeline; more than enough to reach the top and run into it.
 		for (let i = 0; i < 40; i++) {
-			chat.write("\x1b[<64;10;5M");
+			chat.wheelUp(10, 5);
 			await sleep(20);
 		}
 		await eventually(() => chat.screen().includes("TOP-OF-LONG"), 5000, "the wheel to bring the start of the long post into view");
-	} finally {
-		await chat.quit();
-	}
-});
-
-test("chat: PgUp pages to the start of a post taller than the window", async () => {
-	const chat = await openOnLongPost();
-	try {
-		for (let i = 0; i < 4; i++) {
-			chat.write("\x1b[5~");
-			await sleep(100);
-		}
-		await eventually(() => chat.screen().includes("TOP-OF-LONG"), 5000, "PgUp to bring the start of the long post into view");
+		// The "↓" row under the timeline goes back to the newest message.
+		const mark = chat.screen().length;
+		await chat.clickText("↓ ");
+		await eventually(() => chat.since(mark).includes("END-OF-LONG"), 5000, "a click on ↓ to bring the end back");
 	} finally {
 		await chat.quit();
 	}
@@ -2488,16 +2514,10 @@ test("chat: clicking [组] creates a group and writes the roster", async () => {
 	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "the window to list a and b as targets");
+		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "the window to list a and b as targets");
 		const aId = registrationOf(cwd, a.pid).id;
 		const bId = registrationOf(cwd, b.pid).id;
-		/** A left click at a 1-based column and row: press, then release, as the terminal sends it. */
-		const click = async (col, row) => {
-			chat.write(`\x1b[<0;${col};${row}M`);
-			await sleep(30);
-			chat.write(`\x1b[<0;${col};${row}m`);
-			await sleep(200);
-		};
+		const click = chat.click;
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
 		// No group yet: [+ 新建组] is the row under [关闭] (the tab row is row 2).
@@ -2775,13 +2795,8 @@ test("chat: [下一步] leaves a pasted draft in the input box intact", async ()
 	const a = await session(cwd, "a", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.screen().includes("全体 / a"), 20000, "the window to list a");
-		const click = async (col, row) => {
-			chat.write(`\x1b[<0;${col};${row}M`);
-			await sleep(30);
-			chat.write(`\x1b[<0;${col};${row}m`);
-			await sleep(200);
-		};
+		await eventually(() => chat.targets().includes("全体 / a"), 20000, "the window to list a");
+		const click = chat.click;
 		// A paste this long shows as a marker in the box; the text behind it must survive.
 		const lines = Array.from({ length: 15 }, (_, i) => `PASTE-LINE-${i + 1}`);
 		chat.write(`\x1b[200~${lines.join("\n")}\x1b[201~`);
@@ -2812,15 +2827,8 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 	const c = await session(cwd, "c", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.screen().includes("全体 / a / b / c"), 20000, "the window to list a, b and c");
-		const press = (col, row) => chat.write(`\x1b[<0;${col};${row}M`);
-		const release = (col, row) => chat.write(`\x1b[<0;${col};${row}m`);
-		const click = async (col, row, pause = 200) => {
-			press(col, row);
-			await sleep(30);
-			release(col, row);
-			await sleep(pause);
-		};
+		await eventually(() => chat.targets().includes("全体 / a / b / c"), 20000, "the window to list a, b and c");
+		const click = chat.click;
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
 		await click(4, 4);
@@ -2853,19 +2861,20 @@ test("chat: a message for a session that stopped meanwhile is not sent to everyo
 	const chat = await chatInTerminal(cwd);
 	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 	try {
-		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
-		chat.write("\t");
-		await eventually(() => plain().includes("发给: [a]"), 5000, "a chosen");
+		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "a and b as targets");
+		await chat.clickText("( ) a");
+		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
 		await a.stop();
-		await eventually(() => /全体 \/ b \/ zz(?! \/ )/.test(chat.screen()), 15000, "a to leave the targets");
+		await eventually(() => chat.targets() === "全体 / b / zz", 15000, "a to leave the targets");
 		chat.write("ONLY-FOR-A");
 		await sleep(150);
 		chat.write("\r");
 		await eventually(() => plain().includes("没有发送"), 5000, "the window to say it did not send");
 		await sleep(2000);
 		assert.equal(userMessageWith(b, "ONLY-FOR-A"), undefined, "a message meant for a did not go to everyone");
-		// The text is still in the box; a second Enter, now aimed at 全体, sends it.
-		chat.write("\r");
+		// The text is still in the box; [发送], now aimed at 全体, sends it.
+		assert.equal(chat.chosen(), "全体");
+		await chat.clickSend();
 		await eventually(() => userMessageWith(b, "ONLY-FOR-A"), 10000, "the confirmed send to reach b");
 	} finally {
 		await chat.quit();
@@ -2889,11 +2898,9 @@ test("chat: each group is its own tab", async () => {
 		await sleep(1500);
 		assert.ok(!chat.screen().includes("ALPHA-POST"), "the lobby does not show #alpha's post");
 		// "[大厅]" is 6 columns, then two spaces: [#alpha] starts at column 9.
-		chat.write("\x1b[<0;10;2M");
-		await sleep(30);
-		chat.write("\x1b[<0;10;2m");
+		await chat.click(10, 2);
 		await eventually(() => chat.screen().includes("ALPHA-POST"), 5000, "#alpha's post on its tab");
-		await eventually(() => chat.screen().includes("Tab: #alpha"), 5000, "#alpha as the tab's send target");
+		await eventually(() => chat.chosen() === "#alpha", 5000, "#alpha as the tab's send target");
 		await post("beta", id(3), "BETA-NEW", 0);
 		await eventually(() => chat.screen().includes("[#beta 1]"), 10000, "an unread count on #beta");
 		assert.ok(!chat.screen().includes("BETA-POST"), "#beta's posts never showed");
@@ -2910,10 +2917,10 @@ test("chat: a session that exits leaves the window's lists", async () => {
 	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.screen().includes("全体 / a / b"), 20000, "a and b as targets");
+		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "a and b as targets");
 		await b.stop();
-		// The targets line is drawn again without b: "全体 / a / zz" (zz is the window's own session).
-		await eventually(() => /全体 \/ a \/ zz(?! \/ )/.test(chat.screen()), 15000, "b to leave the targets");
+		// The targets are drawn again without b (zz is the window's own session).
+		await eventually(() => chat.targets() === "全体 / a / zz", 15000, "b to leave the targets");
 	} finally {
 		await chat.quit();
 		await a.stop();

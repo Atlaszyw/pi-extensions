@@ -1,8 +1,9 @@
 /**
  * The chat window: one full-screen timeline of every group post and direct message in this
  * folder, a "send to" picker and an input box that sends as the user. Any interactive session
- * opens it over its own screen (the [群聊] button under its input box, or `/intercom chat`);
- * closing it goes back to that session, which kept working underneath all along.
+ * opens it floating over its screen with the [群聊] button under its input box; [返回会话] goes
+ * back to that session, which kept working underneath all along. Everything in it is done with
+ * the mouse: it has no keys of its own.
  *
  * The window is not the session it opens in: it speaks as the user, never as that session, and
  * keeps nothing of it but the intercom root and the doorbell secret. It only reads the group
@@ -19,8 +20,6 @@ import { basename } from "node:path";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	Editor,
-	Key,
-	matchesKey,
 	replaceControlCharacters,
 	stripTerminalSequences,
 	truncateToWidth,
@@ -31,7 +30,6 @@ import type {
 	Component,
 	EditorTheme,
 	Focusable,
-	KeybindingsManager,
 	OverlayOptions,
 	TUI,
 	TuiMouseEvent,
@@ -46,18 +44,13 @@ import { GroupPanel, type PanelAction, type PanelClick, type PanelLine, type Pan
 import { PeerTracker, timing, displayName } from "./peers.ts";
 import { LIMITS } from "./store.ts";
 import type { Message } from "./store.ts";
-import { completeMention, targetsFor } from "./timeline.ts";
+import { targetsFor } from "./timeline.ts";
 import type { Entry, Measure, Timeline } from "./timeline.ts";
 import { replacedBy, saveRoster } from "./roster.ts";
 import { LOBBY, layoutTabs, seatNow, tabLabel, TAB_GAP, type TabKey } from "./tabs.ts";
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
-/**
- * After Ctrl+C closed the window, Ctrl+C presses this soon after are dropped: they would land in the
- * session's input box, where one clears it and two in a row end the session.
- */
-const CLOSE_KEY_GUARD_MS = 500;
 /** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
 const OLDER_QUIET_MS = 2000;
 const LOADING_OLDER = "正在加载更早的消息…";
@@ -66,30 +59,50 @@ const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "Enter 发送 · Shift+Enter 换行 · Tab 切换对象（输入 @ 时补全名字）· 滚轮 / PgUp / PgDn 翻看 · 点标签切换群聊 · 点顶栏的 [组] 管理组 · 点 [返回会话] 或 Ctrl+C 回到会话";
+const HELP = "点“发给”里的对象选发给谁 · 点 [发送] 或按 Enter 发送 · Shift+Enter 换行 · 滚轮翻看 · 点标签切换群聊 · 点 [组] 管理组 · 点 [返回会话] 回到会话";
 /** The top bar's button that opens and closes the group panel, at its first columns. */
 const GROUP_BUTTON = "[组]";
 /** The top bar's button that closes the window, at its right end. */
 const CLOSE_BUTTON = "[返回会话]";
 /** The button under a session's input box that opens the window. */
 const OPEN_BUTTON = "[群聊]";
+/** The button at the right of the "send to" row that sends what is in the input box. */
+const SEND_BUTTON = "[发送]";
+/** In front of the send targets. */
+const PICKER_LEAD = "发给  ";
 /** Panel rows are drawn this far in from the left edge. */
 const PANEL_INDENT = 2;
 
 /** What a click on the window can be for. */
-type WindowClick = { kind: "panel-toggle" } | { kind: "close" } | { kind: "panel"; click: PanelClick } | { kind: "tab"; tab: TabKey };
+type WindowClick =
+	| { kind: "panel-toggle" }
+	| { kind: "close" }
+	| { kind: "panel"; click: PanelClick }
+	| { kind: "tab"; tab: TabKey }
+	| { kind: "target"; choice: { label: string; target: Target } }
+	| { kind: "send" }
+	| { kind: "bottom" };
 /** What a session advertises when it understands a group leader's control messages. */
 const LEADER_CAP = "leader-ctl";
+/** Share of the terminal's height the window takes, and the free rows left around it. */
+const WINDOW_HEIGHT = 0.85;
+const WINDOW_MARGIN = 1;
 /**
- * The window is an overlay that paints every row, not a component in pi's editor slot: in
- * fullscreen mode pi keeps a transcript row above that slot (plus a spacer row), and whatever
- * pi printed before the window opened — its startup notices, a changelog, the model-scope
- * hint — stayed visible in it. Painting the whole screen leaves nothing of pi's own layout.
+ * The window floats over the session like the /ps panel: centred, 90% of the width, 85% of the
+ * height, a free row and column around it, so the session shows at the edges.
  */
 const WINDOW_OVERLAY: { overlay: true; overlayOptions: () => OverlayOptions } = {
 	overlay: true,
-	overlayOptions: () => ({ row: 0, col: 0, width: "100%", maxHeight: "100%" }),
+	overlayOptions: () => ({ anchor: "center", width: "90%", maxHeight: `${WINDOW_HEIGHT * 100}%`, margin: WINDOW_MARGIN }),
 };
+
+/**
+ * Rows the window gets: what pi allows the overlay (it cuts off whatever is past that, which
+ * would be the input box), all of it, so the window keeps its size as messages come and go.
+ */
+function windowRows(terminalRows: number): number {
+	return Math.max(1, Math.min(Math.floor(terminalRows * WINDOW_HEIGHT), terminalRows - 2 * WINDOW_MARGIN));
+}
 
 function pollMs(env: NodeJS.ProcessEnv): number {
 	const value = Number(env.PI_INTERCOM_POLL_MS);
@@ -166,20 +179,6 @@ function sameTarget(a: Target, b: Target): boolean {
 	return true;
 }
 
-/** Start of the whitespace-delimited word that ends at the cursor. */
-function wordStart(text: string, cursor: number): number {
-	let start = cursor;
-	while (start > 0 && !/\s/.test(text[start - 1])) start--;
-	return start;
-}
-
-/** Editor position (line, column) as an offset into `lines.join("\n")`. */
-function offsetOf(lines: string[], cursor: { line: number; col: number }): number {
-	let offset = 0;
-	for (let i = 0; i < cursor.line && i < lines.length; i++) offset += lines[i].length + 1;
-	return offset + cursor.col;
-}
-
 // ------------------------------------------------------------------ the window
 
 interface Note {
@@ -193,7 +192,6 @@ interface Note {
 interface ViewDeps {
 	tui: TUI;
 	theme: Theme;
-	keybindings: KeybindingsManager;
 	feed: Feed;
 	folder: string;
 	/** The intercom root: the panel writes roster.json and removes group directories here. */
@@ -201,15 +199,18 @@ interface ViewDeps {
 	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
 	/** Reads the folder again now instead of at the next poll. */
 	refreshSoon: () => void;
-	/** Closes the window; `byKey` when Ctrl+C did it rather than a click. */
-	exit: (byKey: boolean) => void;
+	/** Closes the window ([返回会话]). */
+	exit: () => void;
 	/** Keyboard focus moved away from the window while it is on screen. */
 	focusLost: () => void;
 	dispose: () => void;
 }
 
 class ChatView implements Component, Focusable {
-	/** Fullscreen PgUp/PgDn come here instead of scrolling pi's own transcript. */
+	/**
+	 * Fullscreen viewport keys (PgUp, PgDn) come here, to the input box, instead of scrolling the
+	 * session's transcript under the window.
+	 */
 	readonly capturesViewportInput = true;
 	private readonly deps: ViewDeps;
 	private readonly editor: Editor;
@@ -232,8 +233,10 @@ class ChatView implements Component, Focusable {
 	private panel: GroupPanel | undefined;
 	/** The first panel line drawn (the wheel scrolls a panel taller than the window). */
 	private panelScroll = 0;
-	/** Where each clickable thing was drawn at the last render. */
+	/** Where each clickable thing was drawn at the last render, inside the frame. */
 	private hits: Hit<WindowClick>[] = [];
+	/** Columns and rows the frame took on the left and the top at the last render (0 when there was no room for one). */
+	private frame = 0;
 
 	constructor(deps: ViewDeps) {
 		this.deps = deps;
@@ -272,51 +275,51 @@ class ChatView implements Component, Focusable {
 		this.deps.dispose();
 	}
 
+	/**
+	 * The window has no keys of its own: everything is done with the mouse. Every key goes to the
+	 * input box, where Enter sends (as [发送] does) and Shift+Enter starts a new line; Ctrl+C, Tab
+	 * and the rest do nothing there, and never reach the session under the window.
+	 */
 	handleInput(data: string): void {
-		const kb = this.deps.keybindings;
-		// A notice answers the last key only; what this key does may set a new one.
+		// A notice answers the last thing done only.
 		this.notice = undefined;
-		if (kb.matches(data, "app.clear")) {
-			if (this.editor.getText() === "") {
-				this.deps.exit(true);
-				return;
-			}
-			this.editor.setText("");
-		} else if (kb.matches(data, "tui.editor.pageUp")) {
-			this.scroll(-this.pageLines());
-		} else if (kb.matches(data, "tui.editor.pageDown")) {
-			this.scroll(this.pageLines());
-		} else if (kb.matches(data, "tui.input.tab")) {
-			if (!this.complete()) this.cycle(1);
-		} else if (matchesKey(data, Key.shift("tab"))) {
-			this.cycle(-1);
-		} else {
-			this.editor.handleInput(data);
-		}
+		this.editor.handleInput(data);
 		this.deps.tui.requestRender();
 	}
 
 	/**
-	 * Clicks on the [组] and [返回会话] buttons, the tabs, and the group panel's buttons and rows are this window's; the
+	 * Clicks on the buttons ([组], [返回会话], [发送]), the tabs, the send targets, the "↓" row and the group panel's buttons and rows are this window's; the
 	 * wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. Every
 	 * other mouse event still goes to pi, so text selection keeps working.
 	 */
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		// pi gives the position within the window; the regions are recorded inside its frame.
+		const x = event.x - this.frame;
+		const y = event.y - this.frame;
 		// A press on something clickable is ours from the start: pi then turns the release into a
 		// click for this window instead of starting a text selection (a second quick press on the
 		// same spot would otherwise select a word and swallow the click).
-		if (event.type === "press" && event.button === "left" && hitAt(this.hits, event.x, event.y) !== undefined) {
+		if (event.type === "press" && event.button === "left" && hitAt(this.hits, x, y) !== undefined) {
 			return { handled: true, render: false };
 		}
 		if (event.type === "click" && event.button === "left") {
-			const hit = hitAt(this.hits, event.x, event.y);
+			const hit = hitAt(this.hits, x, y);
 			if (hit === undefined) return undefined;
 			this.notice = undefined;
 			if (hit.kind === "close") {
-				this.deps.exit(false);
+				this.deps.exit();
 				return { handled: true };
 			}
-			if (hit.kind === "panel-toggle") {
+			if (hit.kind === "target") {
+				this.selections.set(this.deps.feed.tabs.current(), hit.choice);
+			} else if (hit.kind === "send") {
+				// What Enter in the input box does: the text with pastes expanded, trimmed, the box emptied.
+				const text = this.editor.getExpandedText().trim();
+				this.editor.setText("");
+				this.submit(text);
+			} else if (hit.kind === "bottom") {
+				this.timeline().toBottom();
+			} else if (hit.kind === "panel-toggle") {
 				if (this.panel) this.closePanel();
 				else this.openPanel();
 			} else if (hit.kind === "tab") {
@@ -336,14 +339,34 @@ class ChatView implements Component, Focusable {
 		return { handled: true };
 	}
 
+	/** The window: a rounded frame with the folder in its top edge, around what inside() draws. */
 	render(width: number): string[] {
-		const { tui, theme, feed } = this.deps;
+		const { tui, theme } = this.deps;
+		const rows = windowRows(tui.terminal.rows > 0 ? tui.terminal.rows : 24);
+		// Too small for a frame: the inside alone.
+		if (width < 12 || rows < 6) {
+			this.frame = 0;
+			return this.inside(width, rows);
+		}
+		this.frame = 1;
+		const inner = width - 2;
+		const edge = (text: string) => theme.fg("border", text);
+		const title = truncateToWidth(theme.bold(theme.fg("accent", `intercom · ${cleanLabel(this.deps.folder)}`)), inner - 4, "…");
+		const top = `${edge("╭─ ")}${title}${edge(` ${"─".repeat(Math.max(0, inner - 3 - visibleWidth(title)))}╮`)}`;
+		const sides = this.inside(inner, rows - 2).map((line) => {
+			const fit = visibleWidth(line) > inner ? truncateToWidth(line, inner, "…") : line;
+			return `${edge("│")}${fit}${" ".repeat(Math.max(0, inner - visibleWidth(fit)))}${edge("│")}`;
+		});
+		return [top, ...sides, edge(`╰${"─".repeat(inner)}╯`)];
+	}
+
+	/** Everything inside the frame, `rows` lines of `width` columns. */
+	private inside(width: number, rows: number): string[] {
+		const { theme, feed } = this.deps;
 		if (width !== this.cacheWidth) {
 			this.lineCache.clear();
 			this.cacheWidth = width;
 		}
-		const terminalRows = tui.terminal.rows > 0 ? tui.terminal.rows : 24;
-		const rows = terminalRows;
 
 		// The tab on screen went away (its group was dissolved here or in another window): the
 		// feed is on the lobby now; say why.
@@ -363,10 +386,11 @@ class ChatView implements Component, Focusable {
 				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");
 				return `${group?.leader === r.id ? "★ " : ""}${cleanLabel(r.label)} ${mark}`;
 			});
-		const button = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
-		const left = `${button}  ${theme.bold(`intercom · ${this.deps.folder}`)}`;
+		// The folder is in the frame's top edge; this row has the buttons and the sessions.
+		const left = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
 		this.hits = [{ row: 0, start: 0, end: Math.min(visibleWidth(GROUP_BUTTON), width), action: { kind: "panel-toggle" } }];
-		// [返回会话] at the right end, after the sessions; a window too narrow for it still closes with Ctrl+C.
+		// [返回会话] at the right end, after the sessions. It is the only way out, so a window too narrow
+		// for the rest still has it.
 		const closeWidth = visibleWidth(CLOSE_BUTTON);
 		let header: string;
 		if (width >= closeWidth + 2 + visibleWidth(GROUP_BUTTON) + 8) {
@@ -375,18 +399,22 @@ class ChatView implements Component, Focusable {
 			header = `${main}  ${theme.fg("accent", CLOSE_BUTTON)}`;
 			this.hits.push({ row: 0, start, end: start + closeWidth, action: { kind: "close" } });
 		} else {
-			header = headerLine(left, sessions, width);
+			this.hits = [{ row: 0, start: 0, end: Math.min(closeWidth, width), action: { kind: "close" } }];
+			header = truncateToWidth(theme.fg("accent", CLOSE_BUTTON), width, "");
 		}
 		const tabs = this.tabLines(width);
 		const said = this.notice ?? this.panel?.notice();
 		const notice = said ? [truncateToWidth(theme.fg("warning", said), width, "…")] : [];
-		const picker = this.pickerLine(width);
+		const choices = this.targets();
+		const pickerRows = layoutTabs(choices.map((c) => this.choiceLabel(c)), this.pickerRoom(width), visibleWidth);
 		const editor = this.editor.render(width);
 		const help = truncateToWidth(theme.fg("dim", this.panel ? this.panel.hint() : HELP), width, "…");
-		const fixed = 1 + tabs.length + notice.length + 1 + editor.length + 1;
+		const fixed = 1 + tabs.length + notice.length + pickerRows.length + editor.length + 1;
 		const height = Math.max(1, rows - fixed);
-		const body = this.panel ? this.panelBody(this.panel, width, height, 1 + tabs.length) : this.body(width, height);
-		return [header, ...tabs, ...body, ...notice, picker, ...editor, help];
+		const top = 1 + tabs.length;
+		const body = this.panel ? this.panelBody(this.panel, width, height, top) : this.body(width, height, top);
+		const picker = this.pickerLines(width, choices, pickerRows, top + body.length + notice.length);
+		return [header, ...tabs, ...body, ...notice, ...picker, ...editor, help];
 	}
 
 	/**
@@ -474,7 +502,8 @@ class ChatView implements Component, Focusable {
 			.join("");
 	}
 
-	private body(width: number, height: number): string[] {
+	/** The timeline in `height` rows, the first of them at window row `top`. */
+	private body(width: number, height: number, top: number): string[] {
 		const { theme, feed } = this.deps;
 		const timeline = this.timeline();
 		const entries = timeline.entries();
@@ -502,8 +531,14 @@ class ChatView implements Component, Focusable {
 		const shown = lines.slice(view.skip, view.skip + rows);
 		const out = [...Array<string>(rows - shown.length).fill(""), ...shown];
 		if (!timeline.atBottom()) {
+			// The whole row is a button back to the newest message.
 			const unseen = timeline.unseenBelow();
-			out.push(unseen > 0 ? theme.fg("accent", `↓ ${unseen} 条新消息`) : theme.fg("dim", "↓ 下面还有消息，往下滚或按 PgDn 回到最新"));
+			this.hits.push({ row: top + out.length, start: 0, end: width, action: { kind: "bottom" } });
+			out.push(
+				unseen > 0
+					? theme.fg("accent", `↓ ${unseen} 条新消息（点这里回到最新）`)
+					: theme.fg("dim", "↓ 下面还有消息，往下滚或点这里回到最新"),
+			);
 		}
 		return out;
 	}
@@ -518,11 +553,6 @@ class ChatView implements Component, Focusable {
 	private measure(width: number): Measure {
 		const entries = this.timeline().entries();
 		return (i) => this.blockOf(entries, i, width).length;
-	}
-
-	/** PgUp/PgDn: a screen less two lines, so the reader keeps their place. */
-	private pageLines(): number {
-		return Math.max(1, this.bodyRows - 2);
 	}
 
 	/** Moves the timeline by lines; running into the top of what is loaded reads older entries. */
@@ -666,35 +696,47 @@ class ChatView implements Component, Focusable {
 		return { choice: list[0] };
 	}
 
-	private pickerLine(width: number): string {
+	/** A send target as the "send to" rows show it: a radio button and its name. */
+	private choiceLabel(choice: { label: string; target: Target }): string {
+		return `${sameTarget(choice.target, this.selection().target) ? "(•)" : "( )"} ${cleanLabel(choice.label)}`;
+	}
+
+	/** Columns the targets may take on a "send to" row, after the lead-in and before [发送]. */
+	private pickerRoom(width: number): number {
+		return Math.max(1, width - visibleWidth(PICKER_LEAD) - visibleWidth(SEND_BUTTON) - 2);
+	}
+
+	/**
+	 * The "send to" rows from window row `top`: every target of this tab is a radio button to click
+	 * (wrapped onto more rows when they do not fit, none cut), and [发送] is at the right of the first.
+	 */
+	private pickerLines(width: number, choices: { label: string; target: Target }[], rows: number[][], top: number): string[] {
 		const { theme } = this.deps;
-		const list = this.targets();
 		const current = this.selection();
-		const choices = list.map((t) => cleanLabel(t.label)).join(" / ");
-		return truncateToWidth(`发给: ${theme.bold(theme.fg("accent", `[${cleanLabel(current.label)}]`))}  ${theme.fg("dim", `Tab: ${choices}`)}`, width, "…");
-	}
-
-	private cycle(step: 1 | -1): void {
-		const list = this.targets();
-		const at = list.findIndex((t) => sameTarget(t.target, this.selection().target));
-		this.selections.set(this.deps.feed.tabs.current(), list[at < 0 ? 0 : (at + step + list.length) % list.length]);
-	}
-
-	/** Completes an `@name` at the cursor; false when the cursor is not on one. */
-	private complete(): boolean {
-		const text = this.editor.getText();
-		const cursor = offsetOf(this.editor.getLines(), this.editor.getCursor());
-		const start = wordStart(text, cursor);
-		if (!text.slice(start, cursor).startsWith("@")) return false;
-		const names = recipientsFor(this.selection().target, this.deps.feed.tracker.peers(), this.deps.feed.members()).map((r) => r.label);
-		const done = completeMention(text, cursor, names);
-		if (!done) return true;
-		const typed = text.slice(start, cursor);
-		const replacement = done.input.slice(start, done.cursor);
-		// Usually only letters are added at the cursor; a different case rewrites the whole text.
-		if (replacement.startsWith(typed)) this.editor.insertTextAtCursor(replacement.slice(typed.length));
-		else this.editor.setText(done.input);
-		return true;
+		const lead = visibleWidth(PICKER_LEAD);
+		return rows.map((row, r) => {
+			const segments: { text: string; click?: WindowClick }[] = [{ text: r === 0 ? PICKER_LEAD : " ".repeat(lead) }];
+			const drawn: string[] = [r === 0 ? theme.fg("dim", PICKER_LEAD) : " ".repeat(lead)];
+			for (const [n, i] of row.entries()) {
+				if (n > 0) {
+					segments.push({ text: " ".repeat(TAB_GAP) });
+					drawn.push(" ".repeat(TAB_GAP));
+				}
+				const label = this.choiceLabel(choices[i]);
+				segments.push({ text: label, click: { kind: "target", choice: choices[i] } });
+				drawn.push(sameTarget(choices[i].target, current.target) ? theme.bold(theme.fg("accent", label)) : theme.fg("muted", label));
+			}
+			this.hits.push(...lineHits(top + r, 0, segments, width, visibleWidth));
+			let line = drawn.join("");
+			if (r === 0) {
+				const used = visibleWidth(line);
+				const sendWidth = visibleWidth(SEND_BUTTON);
+				const start = Math.max(used + 1, width - sendWidth);
+				line = `${line}${" ".repeat(start - used)}${theme.fg("accent", SEND_BUTTON)}`;
+				this.hits.push({ row: top, start, end: Math.min(start + sendWidth, width), action: { kind: "send" } });
+			}
+			return truncateToWidth(line, width, "…");
+		});
 	}
 
 	private submit(text: string): void {
@@ -713,7 +755,7 @@ class ChatView implements Component, Focusable {
 			// message meant for one session to the group or to everyone without a fresh Enter.
 			this.editor.setText(text);
 			this.selections.delete(this.deps.feed.tabs.current());
-			this.notice = `没有发送：${cleanLabel(lost.label)} 已经不在发送对象里，对象改为 [${cleanLabel(choice.label)}]，确认后再按 Enter`;
+			this.notice = `没有发送：${cleanLabel(lost.label)} 已经不在发送对象里，对象改为 [${cleanLabel(choice.label)}]，确认后再点 [发送]`;
 			return;
 		}
 		const target = choice.target;
@@ -788,7 +830,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 	const machine = hostname();
 	const folder = basename(ctx.cwd) || ctx.cwd;
 
-	await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+	await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
 		let timer: NodeJS.Timeout | undefined;
 		const stop = () => {
 			if (timer) clearInterval(timer);
@@ -810,17 +852,15 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 		/** Set once the window is on its way out, however it goes. */
 		let closing = false;
 		let disposed = false;
-		const close = (byKey: boolean) => {
+		const close = () => {
 			if (closing) return;
 			closing = true;
 			stop();
 			done();
-			if (byKey) guardCloseKey(ctx, keybindings);
 		};
 		const view = new ChatView({
 			tui,
 			theme,
-			keybindings,
 			feed,
 			folder,
 			root,
@@ -845,7 +885,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 			focusLost: () => {
 				setTimeout(() => {
 					if (closing) return;
-					close(false);
+					close();
 					try {
 						ctx.ui.notify("聊天窗口已关闭：这个会话在等你回应", "info");
 					} catch {
@@ -870,24 +910,10 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 	}, WINDOW_OVERLAY);
 }
 
-/** Drops the Ctrl+C presses that follow the one that closed the window (see CLOSE_KEY_GUARD_MS). */
-function guardCloseKey(ctx: ExtensionContext, keybindings: KeybindingsManager): void {
-	const until = Date.now() + CLOSE_KEY_GUARD_MS;
-	let off: (() => void) | undefined;
-	try {
-		off = ctx.ui.onTerminalInput((data) =>
-			Date.now() < until && keybindings.matches(data, "app.clear") ? { consume: true } : undefined,
-		);
-	} catch {
-		// The session is being replaced; there is no input box left to protect.
-		return;
-	}
-	setTimeout(() => off?.(), CLOSE_KEY_GUARD_MS).unref();
-}
-
 /**
  * The one-line widget under a session's input box: a [群聊] button that opens the window. pi only
- * hands the mouse over in fullscreen mode; in regular mode the line says to type the command.
+ * hands the mouse over in fullscreen mode, and the window cannot be used (or closed) without it;
+ * in regular mode the line says so.
  */
 export function chatButton(open: () => void): (tui: TUI, theme: Theme) => Component {
 	const pad = 1;
@@ -899,7 +925,7 @@ export function chatButton(open: () => void): (tui: TUI, theme: Theme) => Compon
 			const line =
 				tui.mode === "fullscreen"
 					? `${" ".repeat(pad)}${theme.fg("accent", OPEN_BUTTON)}`
-					: `${" ".repeat(pad)}${theme.fg("dim", "群聊：输入 /intercom chat 打开")}`;
+					: `${" ".repeat(pad)}${theme.fg("dim", "群聊窗口用鼠标操作，要在 pi 的全屏模式下用（/settings 里的 TUI mode）")}`;
 			return [truncateToWidth(line, width, "…")];
 		},
 		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

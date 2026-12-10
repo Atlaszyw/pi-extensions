@@ -256,8 +256,7 @@ export function outcomeText(outcome: SendOutcome, target: Target): string {
 		const group = target.kind === "group";
 		if (outcome.skipped.length === 0) return group ? `#${target.group} 目前没有成员` : "目前没有会话";
 		const who = outcome.skipped.join("、");
-		const it = outcome.skipped.length === 1 ? "它" : "它们";
-		return `${group ? `#${target.group} 没有在运行的成员` : "没有在运行的会话"}；跳过已退出的 ${who}，可以按 Tab 单独发给${it}`;
+		return `${group ? `#${target.group} 没有在运行的成员` : "没有在运行的会话"}；跳过已退出的 ${who}`;
 	}
 	const parts: string[] = [];
 	if (outcome.delivered.length > 0) parts.push(`已送达 ${outcome.delivered.join("、")}`);
