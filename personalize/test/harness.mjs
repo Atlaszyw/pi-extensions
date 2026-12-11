@@ -1,4 +1,4 @@
-/** Drive a real pi process in RPC mode with the compaction-model extension loaded. */
+/** Drive a real pi process in RPC mode with the personalize extension loaded. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-export const EXTENSION = join(ROOT, "extensions", "compaction-model", "index.ts");
+export const EXTENSION = join(ROOT, "extensions", "personalize", "index.ts");
 
 /**
  * @param {{ agentDir: string, workDir: string, model: string, args?: string[], env?: Record<string,string>, timeoutMs?: number }} opts

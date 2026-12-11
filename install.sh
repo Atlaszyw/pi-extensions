@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install every pi package in this folder into pi, in place (compaction-model,
+# Install every pi package in this folder into pi, in place (personalize,
 # subagents, bg-process, dv-*, ...). pi loads them from here, so afterwards you
 # only replace this folder's contents, run this again (for new packages and the
 # MCP x bits below), then restart pi or /reload. Packages pi already has (as

@@ -1,18 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { test } from "node:test";
 
 import {
 	collectPreviousFileLists,
 	formatModelRef,
-	loadConfig,
 	parseModelRef,
 	resolveModelSpec,
-	saveConfig,
 	supportedThinkingLevels,
-} from "../extensions/compaction-model/config.ts";
+} from "../extensions/personalize/model-ref.ts";
 
 test("parseModelRef: provider/model", () => {
 	assert.deepEqual(parseModelRef("deepseek/deepseek-flash"), {
@@ -60,41 +55,6 @@ test("formatModelRef round-trips", () => {
 	for (const spec of ["a/b", "a/b/c", "a/b:high", "ollama/llama3:8b"]) {
 		assert.equal(formatModelRef(parseModelRef(spec)), spec);
 	}
-});
-
-test("loadConfig: missing file yields empty config", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cm-"));
-	assert.deepEqual(loadConfig(join(dir, "nope.json")), {});
-});
-
-test("saveConfig + loadConfig round-trip, creating parent dirs", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cm-"));
-	const file = join(dir, "nested", "compaction-model.json");
-	saveConfig(file, { model: "deepseek/deepseek-flash" });
-	assert.deepEqual(loadConfig(file), { model: "deepseek/deepseek-flash" });
-	assert.ok(readFileSync(file, "utf8").endsWith("\n"));
-});
-
-test("saveConfig with no model writes an empty object", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cm-"));
-	const file = join(dir, "c.json");
-	saveConfig(file, { model: "a/b" });
-	saveConfig(file, {});
-	assert.deepEqual(loadConfig(file), {});
-});
-
-test("loadConfig: invalid JSON throws a message naming the file", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cm-"));
-	const file = join(dir, "bad.json");
-	writeFileSync(file, "{ not json");
-	assert.throws(() => loadConfig(file), (err: Error) => err.message.includes(file));
-});
-
-test("loadConfig: non-string model is rejected", () => {
-	const dir = mkdtempSync(join(tmpdir(), "cm-"));
-	const file = join(dir, "bad.json");
-	writeFileSync(file, JSON.stringify({ model: 42 }));
-	assert.throws(() => loadConfig(file), /model/);
 });
 
 test("resolveModelSpec: flag beats env beats config", () => {

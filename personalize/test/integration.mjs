@@ -11,7 +11,7 @@
  * Run: node test/integration.mjs
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -190,7 +190,8 @@ after(() => server.close());
 beforeEach(() => {
 	requests = [];
 	anthropicFails = false;
-	writeFileSync(join(agentDir, "compaction-model.json"), "{}\n");
+	writeFileSync(join(agentDir, "personalize.json"), "{}\n");
+	rmSync(join(agentDir, "compaction-model.json"), { force: true });
 });
 
 test("conversation stays on main model; compaction uses the chosen provider (flag)", async () => {
@@ -265,13 +266,13 @@ test("chosen provider errors: falls back to pi default and still compacts", asyn
 });
 
 test("/compaction-model command persists the choice and reset clears it", async () => {
-	const file = join(agentDir, "compaction-model.json");
+	const file = join(agentDir, "personalize.json");
 	let pi = startPi();
 	try {
 		await pi.prompt("/compaction-model mock-compact/compact-model");
-		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { model: "mock-compact/compact-model" });
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { compactionModel: "mock-compact/compact-model" });
 		await pi.prompt("/compaction-model status");
-		assert.ok(pi.notifications().some((m) => m.includes("mock-compact/compact-model") && m.includes("配置文件")));
+		assert.ok(pi.notifications().some((m) => m.includes("mock-compact/compact-model") && m.includes("personalize.json")));
 	} finally {
 		await pi.stop();
 	}
@@ -315,7 +316,7 @@ test("file lists survive consecutive extension compactions", async () => {
 });
 
 test("/compaction-model rejects unknown models without touching the config", async () => {
-	const file = join(agentDir, "compaction-model.json");
+	const file = join(agentDir, "personalize.json");
 	const pi = startPi();
 	try {
 		await pi.prompt("/compaction-model nope/missing");
@@ -325,4 +326,42 @@ test("/compaction-model rejects unknown models without touching the config", asy
 		await pi.stop();
 	}
 	assert.ok(existsSync(file));
+});
+
+test("a compaction model saved by older versions in compaction-model.json is used, and moved on the next save", async () => {
+	const legacy = join(agentDir, "compaction-model.json");
+	const file = join(agentDir, "personalize.json");
+	rmSync(file);
+	writeFileSync(legacy, JSON.stringify({ model: "mock-compact/compact-model" }));
+	const pi = startPi();
+	try {
+		const data = await twoTurnsThenCompact(pi);
+		assert.equal(data.details.compactionModel, "mock-compact/compact-model");
+		await pi.prompt("/capsule block");
+		assert.equal(existsSync(legacy), false, "legacy file folded in and removed");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+			compactionModel: "mock-compact/compact-model",
+			capsule: { enabled: true, style: "block" },
+		});
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/capsule saves the style, turns it off, reports status and rejects unknown words", async () => {
+	const file = join(agentDir, "personalize.json");
+	const pi = startPi();
+	try {
+		await pi.prompt("/capsule half");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: true, style: "half" } });
+		await pi.prompt("/capsule off");
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: false, style: "half" } });
+		await pi.prompt("/capsule status");
+		assert.ok(pi.notifications().some((m) => m.includes("胶囊标签：关") && m.includes("personalize.json")));
+		await pi.prompt("/capsule square");
+		assert.ok(pi.notifications().some((m) => m.includes("不认识 square")));
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: false, style: "half" } });
+	} finally {
+		await pi.stop();
+	}
 });

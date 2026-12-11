@@ -1,16 +1,17 @@
 {
-  "name": "pi-compaction-model",
-  "version": "0.1.0",
+  "name": "pi-personalize",
+  "version": "0.2.0",
   "private": true,
-  "description": "Pi extension: run context compaction with a provider/model of your choice.",
+  "description": "Pi extension: personal customizations — compaction on a model of your choice, bracket labels drawn as capsules.",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extensions/compaction-model/index.ts"]
+    "extensions": ["./extensions/personalize/index.ts"]
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
     "test:integration": "node test/integration.mjs",
+    "test:tui": "node test/capsule-tui.mjs",
     "test:real": "node test/real-deepseek.mjs",
     "setup:deepseek": "node scripts/setup-deepseek.mjs"
   }

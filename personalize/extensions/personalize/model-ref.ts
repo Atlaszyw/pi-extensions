@@ -1,9 +1,7 @@
 /**
- * Pure helpers for the compaction-model extension: no pi imports, so they can be
+ * Pure helpers for the compaction-model feature: no pi imports, so they can be
  * unit-tested with plain `node --test`.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -49,42 +47,6 @@ export function parseModelRef(input: string): ModelRef {
 export function formatModelRef(ref: ModelRef): string {
 	const base = `${ref.provider}/${ref.modelId}`;
 	return ref.thinkingLevel ? `${base}:${ref.thinkingLevel}` : base;
-}
-
-/** On-disk schema of `<agentDir>/compaction-model.json`. */
-export interface StoredConfig {
-	/** `provider/model[:thinking]`; absent means "use the conversation model" (pi default). */
-	model?: string;
-}
-
-export function loadConfig(file: string): StoredConfig {
-	let raw: string;
-	try {
-		raw = readFileSync(file, "utf8");
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code === "ENOENT") return {};
-		throw err;
-	}
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(raw);
-	} catch (err) {
-		throw new Error(`Cannot parse ${file}: ${(err as Error).message}`);
-	}
-	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-		throw new Error(`Cannot parse ${file}: expected a JSON object`);
-	}
-	const model = (parsed as Record<string, unknown>).model;
-	if (model !== undefined && typeof model !== "string") {
-		throw new Error(`Invalid ${file}: "model" must be a string`);
-	}
-	return model === undefined ? {} : { model };
-}
-
-export function saveConfig(file: string, config: StoredConfig): void {
-	mkdirSync(dirname(file), { recursive: true });
-	const data: StoredConfig = config.model ? { model: config.model } : {};
-	writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`);
 }
 
 export type SpecSource = "flag" | "env" | "config" | "default";

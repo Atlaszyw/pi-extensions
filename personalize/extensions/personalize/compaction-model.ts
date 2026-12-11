@@ -1,5 +1,5 @@
 /**
- * compaction-model — run pi's context compaction with a provider/model of your choice.
+ * Feature: run pi's context compaction with a provider/model of your choice.
  *
  * pi normally summarizes with the current conversation model. This extension hooks
  * `session_before_compact` and calls pi's own `compact()` with another model, so the
@@ -8,29 +8,26 @@
  * Selection (first match wins):
  *   1. CLI flag            pi --compaction-model provider/model[:thinking]
  *   2. Environment         PI_COMPACTION_MODEL=provider/model[:thinking]
- *   3. Config file         <agentDir>/compaction-model.json, set with /compaction-model
+ *   3. Settings file       "compactionModel" in <agentDir>/personalize.json, set with /compaction-model
  *   4. Nothing set         pi's default (conversation model)
  *
  * If the chosen model is missing, has no credentials, or its request fails, the
  * extension warns and lets pi fall back to the default compaction.
  */
-import { join } from "node:path";
-
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { compact, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { compact } from "@earendil-works/pi-coding-agent";
 
 import {
 	collectPreviousFileLists,
 	formatModelRef,
-	loadConfig,
 	type ModelRef,
 	parseModelRef,
 	resolveModelSpec,
 	type SpecSource,
-	saveConfig,
 	supportedThinkingLevels,
 	type ThinkingLevel,
-} from "./config.ts";
+} from "./model-ref.ts";
+import type { SettingsStore } from "./settings.ts";
 
 const NAME = "compaction-model";
 const ENV_VAR = "PI_COMPACTION_MODEL";
@@ -42,14 +39,13 @@ const RESET_WORDS = new Set(["default", "reset", "off", "none", "clear"]);
 const SOURCE_LABEL: Record<SpecSource, string> = {
 	flag: `--${NAME} 参数`,
 	env: `${ENV_VAR} 环境变量`,
-	config: "配置文件",
+	config: "personalize.json",
 	default: "未设置",
 };
 
 type Model = NonNullable<ExtensionContext["model"]>;
 
-export default function compactionModelExtension(pi: ExtensionAPI) {
-	const configPath = () => join(getAgentDir(), `${NAME}.json`);
+export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) {
 	/** Model refs offered by argument completion; refreshed whenever we see a context. */
 	let completionRefs: string[] = [];
 
@@ -59,7 +55,7 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 	});
 
 	function readConfiguredSpec(): string | undefined {
-		return loadConfig(configPath()).model;
+		return store.load().compactionModel;
 	}
 
 	function currentSpec(): { spec: string | undefined; source: SpecSource } {
@@ -100,7 +96,7 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 		try {
 			readConfiguredSpec();
 		} catch (err) {
-			configNote = `\n配置文件无效：${(err as Error).message}`;
+			configNote = `\n设置文件无效：${(err as Error).message}`;
 		}
 		const { spec, source } = currentSpec();
 		if (!spec) return `压缩模型：跟随当前对话模型（pi 默认）${configNote}`;
@@ -225,9 +221,9 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 			}
 
 			try {
-				saveConfig(configPath(), { model: next });
+				store.update({ compactionModel: next });
 			} catch (err) {
-				ctx.ui.notify(`[${NAME}] 写入 ${configPath()} 失败：${(err as Error).message}`, "error");
+				ctx.ui.notify(`[${NAME}] 写入 ${store.file()} 失败：${(err as Error).message}`, "error");
 				return;
 			}
 			updateStatus(ctx);

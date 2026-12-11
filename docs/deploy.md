@@ -2,7 +2,7 @@
 
 这个仓库就是一个可以整体拷走的文件夹：
 
-- 所有扩展（compaction-model、subagents、bg-process、intercom、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
+- 所有扩展（personalize、subagents、bg-process、intercom、dv-rampup、dv-vp、dv-debug）都在仓库里，`git clone` / `git pull` 就是最新的。它们都没有 npm 依赖。
 - 仓库不再下载第三方扩展（原来的 `sync.sh` / `third-party.conf` 已删除）。需要第三方扩展时自己装，见下面的“注意”。
 - 整个文件夹拷到服务器后，`./install.sh` 对每个包执行一次 `pi install <目录>`。pi 直接从这个文件夹加载，以后只需要更新文件夹的内容。
 
@@ -41,11 +41,13 @@ cd ~/pi-extensions
 
 然后：
 
-- 配好服务器上能用的模型 provider（仓库里不带任何 key），再用 `/compaction-model` 选一个压缩用的模型。
+- 配好服务器上能用的模型 provider（仓库里不带任何 key），再用 `/compaction-model` 选一个压缩用的模型（personalize 包提供）。
 - dv-debug 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-debug: connected, 28 tools (deferred)`。
 - 在服务器上跑行为检查器流程时，执行 `dv-debug/scripts/install-tools.sh`，把工具装到它默认用的 `~/Tools/fsdb_tool`。
 
 **以后更新**：用新文件夹替换旧的，保持路径不变，再运行一次 `./install.sh`，然后重启 pi，或在会话里执行 `/reload`。`pi list` 里已经有的包会跳过，只装新增的（`--uninstall` 也只卸掉确实装着的）；已装的包也会检查 MCP 用到的文件有没有可执行权限，缺了就补上。拷贝文件夹（zip、不带 `-p` 的 scp、有的共享盘）可能丢掉可执行位，这时 MCP server 起不来，或者调用工具时报 Permission denied。
+
+**compaction-model 改名为 personalize（2026-12-11）**：之前装过 `compaction-model` 的服务器，更新文件夹后先执行 `pi remove <文件夹>/compaction-model`（写 `pi list` 里显示的那个路径），再运行 `./install.sh` 装上 `personalize`。否则 pi 的设置里会留下一个指向已不存在目录的包。原来 `~/.pi/agent/compaction-model.json` 里的压缩模型会照常生效，第一次用 `/compaction-model` 或 `/capsule` 保存时会并入 `personalize.json`。
 
 install.sh 的选项：`--list`（同时显示哪些已经装了）、`--only a,b`、`--skip a,b`、`--dry-run`、`--uninstall`、`--pi /path/to/pi`。pi 的配置目录取 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
 
