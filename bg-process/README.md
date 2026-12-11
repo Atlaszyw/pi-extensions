@@ -203,16 +203,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 
 ### 你在 zellij 里做什么
 
-- **看和打字**：zellij 0.46 的提醒收件箱（`Ctrl o` 再按 `i`）列出各个 session 里需要注意的 pane，选中能看实时画面，点进去就能打字。`Ctrl o` 再按 `n` 跳到下一个需要注意的 pane，`Ctrl o` 再按 `Tab` 跳回原处。也可以点标签栏上的 `[ ✗ 1 failed · 2 running ▾ ]`，或者 `zellij attach <session 名>`。
-- **快捷键要自己加**：配置里写了 `keybinds clear-defaults=true` 时，0.46 新增的这三个键不会自动出现，要在 `session { … }` 里加上：
-  ```kdl
-  bind "i" { ToggleSessionCard; SwitchToMode "normal"; }
-  bind "n" { GoToNextAttention; SwitchToMode "normal"; }
-  bind "Tab" { ToggleSession; SwitchToMode "normal"; }
-  ```
-- **只在收件箱里看，不算 attach**：`list-clients` 看不到在收件箱里看实时画面的人，回车切进 pane 之后才算。所以：
-  - 你在收件箱里往 shell 里打字时，扩展是从 shell 的回显里看出有人在打字，从而避开这个 shell；
-  - 只是看着、没有打字时，"有人 attach 就保留 session"这条规则看不到你。
+- **看和打字**：zellij 0.46 的提醒收件箱（`Ctrl o` 再按 `i`）列出各个 session 里需要注意的 pane，选中能看实时画面，点进去就能打字。`Ctrl o` 再按 `n` 跳到下一个需要注意的 pane，`Ctrl o` 再按 `Tab` 跳回原处。也可以 `zellij attach <session 名>`。
 - **pane 名字**：pane 名字显示状态：在跑时是 `<名字> ▶`，成功后是 `<名字> ✓ 3m12s`，失败是 `<名字> ✗ exit 1`。扩展同时写 OSC 7501 状态：在跑、完成、出错（消息里带第一类错误行）、等密码（`blocked:auth`），所以收件箱里能看出来。模型看过结果后，pane 被标为已读，名字恢复成 `s1` 这样的 shell 名。
 - **你自己敲的命令**：超过 2 秒的命令登记为进程，标为用户启动。它结束时按 `PI_BG_PROCESS_USER_COMMANDS`（默认 `context`）附在下一轮对话里，不单独叫醒模型。2 秒内结束的不登记。
 - **停止和关 pane**：你按 Ctrl-C 停掉模型的命令，或者关掉它的 pane，都算"被用户停止"，模型没有要求就不会重跑。
