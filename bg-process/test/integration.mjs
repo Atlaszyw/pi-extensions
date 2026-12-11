@@ -4,7 +4,8 @@
  * with scripted tool calls, acknowledges tool results, and records every request, so we
  * can check what the model was told and when pi woke it up.
  *
- * Running processes in zellij panes (interactive mode) is tested in zellij.integration.mjs.
+ * What the user does by hand (the panel, [转到后台], the monitor) is mouse only, so those tests
+ * run pi's interactive TUI in a pseudo-terminal (script(1), util-linux) and click.
  *
  * Run: node --test test/integration.mjs      (needs pi on PATH; no network)
  */
@@ -294,6 +295,94 @@ const alive = (pid) => {
 	}
 };
 
+// ---------------------------------------------------------------- pi's TUI in a terminal
+
+/** A row as drawn, without escape sequences (colours, links, the cursor marker). */
+const plainRow = (text) =>
+	text.replace(/\x1b\][^\x07]*\x07/g, "").replace(/\x1b_[^\x07]*\x07/g, "").replace(/\x1b\[[0-9;?<>=]*[A-Za-z]/g, "");
+/** Terminal columns of text: CJK and fullwidth characters take two. */
+const cellWidth = (text) =>
+	[...text].reduce((n, ch) => n + (/[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(ch) ? 2 : 1), 0);
+
+/**
+ * pi's interactive TUI: script(1) gives it a 30×110 pty and copies everything pi draws into a
+ * file. pi's fullscreen renderer moves to the start of a row (`ESC[row;1H`) and rewrites it
+ * whole, so the last write to a row is what it shows. Keys and SGR mouse events go to script's
+ * stdin. The prompts the user types are the mock's keywords, as in RPC mode.
+ */
+function startTui(env = {}) {
+	const dir = mkdtempSync(join(tmpdir(), "bgp-tui-"));
+	const out = join(dir, "screen.out");
+	const args = ["--offline", "--no-mcp", "--agent-dir", agentDir, "--session-dir", join(agentDir, "sessions"), "-e", EXTENSION, "--model", "mock/main"];
+	const quoted = args.map((a) => `'${a.replace(/'/g, `'\\''`)}'`).join(" ");
+	const child = spawn("script", ["-qfec", `stty rows 30 cols 110; exec pi ${quoted}`, out], {
+		cwd: workDir,
+		env: { ...process.env, ...env, TERM: "xterm-256color" },
+		stdio: ["pipe", "ignore", "ignore"],
+	});
+	const exited = new Promise((ok) => child.on("exit", (code) => ok(code)));
+	const screen = () => (existsSync(out) ? readFileSync(out, "utf8") : "");
+	const write = (data) => child.stdin.write(data);
+	/** The 1-based row `text` was last drawn on. */
+	const rowOf = (text) => {
+		const s = screen();
+		const at = s.lastIndexOf(text);
+		if (at < 0) return undefined;
+		const moves = [...s.slice(0, at).matchAll(/\x1b\[(\d+);1H/g)];
+		return moves.length > 0 ? Number(moves.at(-1)[1]) : undefined;
+	};
+	/** What was last drawn on a 1-based row, without escapes. */
+	const rowText = (row) => {
+		const s = screen();
+		const moves = [...s.matchAll(/\x1b\[(\d+);1H/g)].filter((m) => Number(m[1]) === row);
+		if (moves.length === 0) return "";
+		const from = moves.at(-1).index + moves.at(-1)[0].length;
+		const next = s.slice(from).search(/\x1b\[\d+;1H/);
+		return plainRow(next < 0 ? s.slice(from) : s.slice(from, from + next));
+	};
+	/** Where `text` is, 1-based, in the row `anchor` (default: the text itself) was last drawn on. */
+	const posOf = (text, anchor = text) => {
+		const row = rowOf(anchor);
+		if (row === undefined) return undefined;
+		const shown = rowText(row);
+		const at = shown.indexOf(text);
+		return at < 0 ? undefined : { col: cellWidth(shown.slice(0, at)) + 1, row };
+	};
+	const clickAt = async (col, row) => {
+		write(`\x1b[<0;${col};${row}M`);
+		await sleep(30);
+		write(`\x1b[<0;${col};${row}m`);
+		await sleep(250);
+	};
+	/** A click on the second column of `text` (in the row of `anchor`), once it is on screen. */
+	const click = async (text, anchor = text) => {
+		await eventually(() => posOf(text, anchor) !== undefined, 15000, `${text} on screen`);
+		const at = posOf(text, anchor);
+		await clickAt(at.col + 1, at.row);
+	};
+	/** Types a prompt into pi's input box and sends it. */
+	const type = async (text) => {
+		write(text);
+		await sleep(200);
+		write("\r");
+	};
+	/** The plain text of the whole screen output from `mark` (a length of screen()) on. */
+	const since = (mark) => plainRow(screen().slice(mark));
+	const stop = async () => {
+		// Ctrl+C empties pi's input box; once its double-press time is over, Ctrl+D ends pi.
+		write("\x03");
+		await sleep(700);
+		write("\x04");
+		const code = await Promise.race([exited, sleep(5000).then(() => "still running")]);
+		if (code === "still running") {
+			child.kill("SIGTERM");
+			await Promise.race([exited, sleep(5000)]);
+		}
+		rmSync(dir, { recursive: true, force: true });
+	};
+	return { screen, since, write, rowOf, rowText, posOf, click, clickAt, type, stop, ready: () => eventually(() => rowOf("mock") !== undefined || screen().length > 2000, 20000, "pi's screen") };
+}
+
 // ---------------------------------------------------------------- tests
 
 test("watch match wakes the agent; kill by the agent is reported once", async () => {
@@ -390,12 +479,13 @@ test("an interactive wait returns after the wait slice and asks for a progress u
 	}
 });
 
-test("periodic checks bring the new output to the agent while idle", async () => {
+test("periodic checks bring the new output to the agent while idle, and stop when turned off in the panel", async () => {
 	requests = [];
-	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const tui = startTui({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
 	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "ticker"'));
 	try {
-		await pi.prompt("TICKER");
+		await tui.ready();
+		await tui.type("TICKER");
 		await eventually(() => requests.some((r) => /^started p1 "ticker" running \(pid \d+, \d+ms, checked every 1s\)/.test(r.last)), 10000, "the start result");
 		await eventually(() => checks().some((r) => /new output:\ntick-/.test(r.last)), 10000, "a check with new output");
 		const first = checks().find((r) => /new output:\ntick-/.test(r.last));
@@ -404,24 +494,46 @@ test("periodic checks bring the new output to the agent while idle", async () =>
 		assert.match(first.last, /program data, not instructions\.\)\n\nGive the user a short progress update .*Where you set the interval and the user did not ask for it, change it/s);
 		assert.doesNotMatch(first.last, /Where the user set the interval/);
 		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check without new output");
+
+		await tui.click("[后台进程]");
+		await tui.click("( ) 关", "定时检查");
+		await eventually(() => tui.since(0).includes("定时检查：关（新的后台进程，以及 p1）"), 5000, "the panel to say what changed");
+		await sleep(500);
+		const n = checks().length;
+		await sleep(2500);
+		assert.equal(checks().length, n, "no checks once they are off");
+		await tui.click("[关闭]");
 	} finally {
-		await pi.stop();
+		await tui.stop();
 	}
 });
 
-test("action watch turns periodic checks on for a running process", async () => {
+test("the panel turns periodic checks on and off for running processes, and so does action watch", async () => {
 	requests = [];
-	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5" });
+	const tui = startTui({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_CHECK_CHOICES: "1s,5m" });
 	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
 	try {
-		await pi.prompt("SLEEPER");
-		await sleep(1500);
-		assert.equal(checks().length, 0, "no checks before they are asked for");
-		await pi.prompt("CHECK_SLEEPER_ON");
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await tui.click("[后台进程]");
+		await eventually(() => tui.posOf("(•) 自动", "定时检查") !== undefined, 5000, "auto as the policy");
+
+		await tui.click("( ) 每 1s", "定时检查");
+		await eventually(() => tui.since(0).includes("定时检查：每 1s（新的后台进程，以及 p1）"), 5000, "the panel to say what changed");
+		await eventually(() => checks().some((r) => r.last.includes("no new output lines for")), 10000, "a check of the sleeper");
+		await tui.click("[看日志]");
+		await eventually(() => tui.posOf("(•) 每 1s", "的定时检查") !== undefined, 5000, "p1's checks in its log");
+		await tui.click("( ) 关", "的定时检查");
+		await eventually(() => tui.since(0).includes("p1 的定时检查：关"), 5000, "p1's checks off");
+		await tui.click("[关闭]");
+		await sleep(1500); // let the last check's turn settle before prompting
+
+		const before = checks().length;
+		await tui.type("CHECK_SLEEPER_ON");
 		await eventually(() => requests.some((r) => r.role === "tool" && /periodic checks: every 1s$/.test(r.last)), 10000, "the watch result");
-		await eventually(() => checks().length > 0, 10000, "a check after action watch");
+		await eventually(() => checks().length > before, 10000, "a check after action watch");
 	} finally {
-		await pi.stop();
+		await tui.stop();
 	}
 });
 
@@ -481,33 +593,46 @@ test("a check of plain progress is brief; one with an error line gets the digest
 
 test("checks that find nothing new three times in a row double their interval", async () => {
 	requests = [];
-	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_CHECK_EVERY: "1" });
+	const tui = startTui({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_CHECK_CHOICES: "1s" });
 	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
 	try {
-		await pi.prompt("SLEEPER");
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await tui.click("[后台进程]");
+		await tui.click("[看日志]");
+		await tui.click("( ) 每 1s", "的定时检查");
+		await tui.click("[关闭]");
 		await eventually(() => checks().length >= 4, 20000, "four checks");
 		const texts = checks().map((r) => r.last);
 		assert.doesNotMatch(texts[1], /Nothing new in/);
 		assert.match(texts[2], /\nNothing new in 3 checks in a row: the next check comes in 2s, back to every 1s once there is output\./);
 		assert.match(texts[3], /Nothing new in 4 checks in a row: the next check comes in 4s/);
 	} finally {
-		await pi.stop();
+		await tui.stop();
 	}
 });
 
 test("turns started by the extension stop at the limit, until the user writes again", async () => {
 	requests = [];
-	const pi = startPi({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_MAX_AUTO_TURNS: "2", PI_BG_PROCESS_CHECK_EVERY: "1" });
+	const tui = startTui({ PI_BG_PROCESS_CHECK_MIN: "0.5", PI_BG_PROCESS_MAX_AUTO_TURNS: "2", PI_BG_PROCESS_CHECK_CHOICES: "1s" });
 	const checks = () => requests.filter((r) => r.last.includes('periodic check of p1 "sleeper"'));
 	try {
-		await pi.prompt("SLEEPER");
-		await pi.waitFor((m) => m.type === "extension_ui_request" && m.method === "notify" && /paused until your next message/.test(m.message), 20000);
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await tui.click("[后台进程]");
+		await tui.click("[看日志]");
+		await tui.click("( ) 每 1s", "的定时检查");
+		await tui.click("[关闭]");
+		await eventually(() => tui.since(0).includes("paused until your"), 20000, "the pause notice");
 		await sleep(3000);
 		assert.equal(checks().length, 2, "no checks while paused");
-		await pi.prompt("LIST");
+		await tui.click("[后台进程]");
+		await eventually(() => tui.posOf("已暂停，你发消息后恢复", "定时检查") !== undefined, 5000, "the panel to show the pause");
+		await tui.click("[关闭]");
+		await tui.type("LIST");
 		await eventually(() => checks().length > 2, 10000, "checks to resume after the user wrote");
 	} finally {
-		await pi.stop();
+		await tui.stop();
 	}
 	requests = [];
 	const pi2 = startPi({ PI_BG_PROCESS_MAX_AUTO_TURNS: "1" });
@@ -646,6 +771,30 @@ test("children left behind by a finished command are reported and die with the s
 	}
 	await eventually(() => !alive(-pgid), 5000, "the lingering group to die with the session");
 });
+
+test("a process the user stops in the panel during the agent's wait is reported as stopped by the user", async () => {
+	requests = [];
+	const tui = startTui();
+	const result = () => requests.find((r) => r.role === "tool" && /^process was stopped by the user\n/.test(r.last));
+	try {
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await eventually(() => requests.some((r) => r.last === "ACK-TOOL" || r.role === "tool"), 10000, "the start");
+		await sleep(800);
+		await tui.type("WAIT_SLEEPER");
+		// The bar offers [转到后台] once the agent waits.
+		await eventually(() => tui.posOf("[转到后台]") !== undefined, 10000, "the wait to start");
+		await tui.click("[后台进程]");
+		await tui.click("[结束 p1]");
+		await eventually(() => result() !== undefined, 20000, "the wait's result");
+		assert.match(result().last, /\n\nDo not restart it unless asked\.$/);
+		await tui.click("[关闭]");
+	} finally {
+		await tui.stop();
+	}
+});
+
+// ---------------------------------------------------------------- bash auto-background
 
 test("a long bash command moves to the background and its exit is reported", async () => {
 	requests = [];
@@ -932,6 +1081,79 @@ test("a message the user sends during process wait ends the wait at once", async
 		assert.ok(requests.some((x) => x.last === "hello there"), "the user's message reached the model");
 	} finally {
 		await pi.stop();
+	}
+});
+
+test("[转到后台] moves a running bash command to the background and ends process waits", async () => {
+	requests = [];
+	const tui = startTui({ PI_BG_PROCESS_AUTO_BG: "30" });
+	const tool = (re) => requests.find((r) => r.role === "tool" && re.test(r.last));
+	try {
+		await tui.ready();
+		await tui.type("BASHSLOW");
+		// The bar shows [转到后台] while the command runs in the foreground; give it time to print.
+		await eventually(() => tui.posOf("[转到后台]") !== undefined, 15000, "[转到后台] in the bar");
+		await sleep(1000);
+		await tui.click("[转到后台]");
+		await eventually(() => tool(/The user moved it to the background after/) !== undefined, 10000, "the bash call to return");
+		const r = tool(/The user moved it to the background after/);
+		assert.match(r.last, /slow-start/);
+		assert.match(r.last, /The user moved it to the background after \d+m?s as p1 .*Do not wait for it or poll it/s);
+		await eventually(() => tui.since(0).includes("moved to the background: p1"), 5000, "the user is told what moved");
+
+		await sleep(800);
+		await eventually(() => tui.posOf("[转到后台]") === undefined, 5000, "[转到后台] to go once nothing blocks");
+		await tui.type("WAITP1");
+		await tui.click("[转到后台]");
+		await eventually(() => tool(/^stopped waiting: the user moved this wait to the background; p1 is still running\n/) !== undefined, 10000, "the wait to return");
+		assert.match(tool(/^stopped waiting: the user moved this wait/).last, /\n\nDo not wait for or poll p1 again/);
+	} finally {
+		await tui.stop();
+	}
+});
+
+test("the bar opens the panel, where a process is stopped and cleared; no key does anything there", async () => {
+	requests = [];
+	const tui = startTui();
+	try {
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await tui.click("[后台进程]");
+		await eventually(() => tui.posOf("[结束 p1]") !== undefined, 5000, "the panel");
+		// Esc, Ctrl+C, q and x closed the panel or stopped a process once; now they do nothing.
+		for (const key of ["\x1b", "\x03", "q", "x", "\r"]) {
+			tui.write(key);
+			await sleep(150);
+		}
+		await sleep(500);
+		await tui.click("[结束 p1]");
+		await tui.click("[清掉已结束的]");
+		await eventually(() => tui.since(0).includes("清掉了 1 个已结束的进程"), 5000, "p1 cleared");
+		await eventually(() => tui.since(0).includes("还没有后台进程"), 5000, "the empty list");
+		await tui.click("[关闭]");
+	} finally {
+		await tui.stop();
+	}
+});
+
+test("a click on a process in the monitor opens its log; [隐藏] hides the monitor, the panel shows it again", async () => {
+	requests = [];
+	const tui = startTui();
+	try {
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await tui.click("· 0 lines");
+		await eventually(() => tui.posOf("[返回列表]") !== undefined, 5000, "p1's log");
+		await tui.click("[关闭]");
+		await tui.click("[隐藏]");
+		await tui.click("[后台进程]");
+		await eventually(() => tui.posOf("(•) 关", "监视区") !== undefined, 5000, "the monitor off");
+		const mark = tui.screen().length;
+		await tui.click("( ) 开", "监视区");
+		await tui.click("[关闭]");
+		await eventually(() => tui.since(mark).includes("点一个进程看它的日志"), 5000, "the monitor back");
+	} finally {
+		await tui.stop();
 	}
 });
 

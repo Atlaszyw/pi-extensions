@@ -2,18 +2,14 @@
   "name": "pi-bg-process",
   "version": "0.1.0",
   "private": true,
-  "description": "Pi extension: background processes (start, watch, wait, write, kill); in interactive sessions they run in shells of a zellij session of their own, which people watch and work in. No npm dependencies.",
+  "description": "Pi extension: background processes (start, watch, wait, write, kill) with a mouse-driven process panel. No npm dependencies.",
   "type": "module",
-  "keywords": [
-    "pi-package"
-  ],
+  "keywords": ["pi-package"],
   "pi": {
-    "extensions": [
-      "./extensions/bg-process/index.ts"
-    ]
+    "extensions": ["./extensions/bg-process/index.ts"]
   },
   "scripts": {
     "test": "node --test test/*.test.ts",
-    "test:integration": "node --test test/integration.mjs test/zellij.integration.mjs"
+    "test:integration": "node --test test/integration.mjs"
   }
 }

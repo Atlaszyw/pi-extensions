@@ -71,15 +71,6 @@ export type ProcEvent =
 	| { kind: "exit"; proc: Proc }
 	| { kind: "match"; proc: Proc; watch: Watch; line: Line; count: number };
 
-/**
- * What runs a process the manager does not spawn itself: a command typed into a shell in a
- * zellij pane. Its output comes in through Proc.feed, its end through Proc.end.
- */
-export interface ProcDriver {
-	signal(sig: KillSignal): void;
-	write(input: string | undefined, end: boolean): void;
-}
-
 export interface StartOptions {
 	command: string;
 	name?: string;
@@ -102,18 +93,6 @@ export interface StartOptions {
 	onRaw?: (chunk: Buffer) => void;
 	/** Command shown in lists, notices and the default name, when it differs from what runs. */
 	displayCommand?: string;
-	/** Who started it: the agent (default), or the user, typing in a shared shell. */
-	startedBy?: "agent" | "user";
-}
-
-/** A process run by a driver (adopt): its id may be given (resumed sessions), its log path is. */
-export interface AdoptOptions extends StartOptions {
-	id?: string;
-	/** The log file; or logDir, where it is named <id>.log. */
-	logPath?: string;
-	logDir?: string;
-	/** Lines the log has already (a resumed session): numbering carries on after them. */
-	lineBase?: number;
 }
 
 export interface WaitOptions {
@@ -157,11 +136,6 @@ export interface Snapshot {
 	checkEvery?: number;
 	/** Why the extension stopped it, e.g. a timeout. */
 	note?: string;
-	startedBy: "agent" | "user";
-	/** The shell (pane) it runs in, for processes run in zellij. */
-	shell?: string;
-	/** The host of that shell's prompt when it started. */
-	host?: string;
 	watches: { pattern: string; regex: boolean; stream: StreamFilter; repeat: boolean; fired: number; armed: boolean }[];
 }
 
@@ -315,12 +289,6 @@ export class Proc {
 	private lingerTimer?: NodeJS.Timeout;
 
 	child?: ChildProcess;
-	/** Run by a driver (a shell in a zellij pane), not spawned here. */
-	external = false;
-	private driver?: ProcDriver;
-	readonly startedBy: "agent" | "user";
-	shell?: string;
-	host?: string;
 	lines: Line[] = [];
 	lineCount = 0;
 	/** Error, warning and summary lines of the whole run (see digest.ts). */
@@ -371,36 +339,7 @@ export class Proc {
 		this.hidden = !!opts.hidden;
 		this.onRaw = opts.onRaw;
 		this.stdinMode = opts.stdin ?? "pipe";
-		this.startedBy = opts.startedBy ?? "agent";
 		this.finished = new Promise((ok) => (this.resolveFinished = ok));
-	}
-
-	/** Run by a driver instead of a child process: output arrives through feed(), the end through end(). */
-	attach(driver: ProcDriver): void {
-		this.external = true;
-		this.driver = driver;
-		try {
-			this.logFd = openSync(this.logPath, "a", 0o600);
-		} catch {
-			this.logFd = undefined; // output stays in memory only
-		}
-	}
-
-	/** Output of a driven process (a pty mixes stdout and stderr: all of it counts as stdout). */
-	feed(chunk: Buffer): void {
-		if (this.exitDone || this.endedAt) return;
-		this.onData("stdout", chunk);
-	}
-
-	/**
-	 * A driven process ended. code null: unknown (its shell went away). An exit with 130 (Ctrl-C)
-	 * nobody here asked for, or userStop, is a stop by the user.
-	 */
-	end(code: number | null, opts: { note?: string; userStop?: boolean } = {}): void {
-		if (this.exitDone || this.endedAt) return;
-		if (opts.note) this.note = opts.note;
-		if (!this.killedBy && (opts.userStop || code === 130)) this.killedBy = "user";
-		this.onExit(code, null);
 	}
 
 	get pid(): number | undefined {
@@ -712,10 +651,6 @@ export class Proc {
 
 	/** Signal the whole process group; falls back to the leader alone. */
 	sendSignal(sig: KillSignal): void {
-		if (this.driver) {
-			if (this.running) this.driver.signal(sig);
-			return;
-		}
 		const pid = this.child?.pid;
 		if (!pid || !this.alive) return;
 		try {
@@ -732,12 +667,8 @@ export class Proc {
 
 	/** Write to stdin; `end` closes it. */
 	write(input: string | undefined, end: boolean): void {
-		if (!this.running) throw new Error(`${this.id} is not running`);
-		if (this.driver) {
-			this.driver.write(input, end);
-			return;
-		}
 		const stdin = this.child?.stdin;
+		if (!this.running) throw new Error(`${this.id} is not running`);
 		if (!stdin) throw new Error(`${this.id} has no stdin (it was started by the bash tool, whose stdin is /dev/null)`);
 		if (stdin.destroyed || stdin.writableEnded) throw new Error(`stdin of ${this.id} is closed`);
 		if (input) stdin.write(input);
@@ -799,9 +730,6 @@ export class Proc {
 			deadlineAt: this.running ? this.deadlineAt : undefined,
 			checkEvery: this.running && this.checkEveryMs > 0 ? this.checkEveryMs / 1000 : undefined,
 			note: this.note,
-			startedBy: this.startedBy,
-			shell: this.shell,
-			host: this.host,
 			watches: this.watches.map((w) => ({
 				pattern: w.pattern,
 				regex: !!w.regex,
@@ -848,8 +776,6 @@ export class ProcessManager {
 	private readonly opts: ManagerOptions;
 	private dir?: string;
 	private hiddenSeq = 0;
-	/** Other dirs whose logs move to .pi/log at the end too (logs of processes run in zellij). */
-	private readonly keepDirs = new Set<string>();
 
 	constructor(opts: ManagerOptions) {
 		this.opts = opts;
@@ -884,55 +810,6 @@ export class ProcessManager {
 		return proc;
 	}
 
-	/**
-	 * Track a process that a driver runs (a command in a shell in a zellij pane). Its cwd may be on
-	 * another machine, so it is not checked. A given id is kept, and later ids come after it.
-	 */
-	adopt(opts: AdoptOptions, driver: ProcDriver): Proc {
-		if (this.closed) throw new Error("the process manager is shut down");
-		if (!opts.command?.trim()) throw new Error("command must not be empty");
-		const n = /^p(\d+)$/.exec(opts.id ?? "");
-		if (opts.id && this.procs.has(opts.id)) throw new Error(`process ${opts.id} exists already`);
-		const id = opts.id ?? `p${++this.seq}`;
-		if (n) this.seq = Math.max(this.seq, Number(n[1]));
-		const logPath = opts.logPath ?? join(opts.logDir ?? this.logDir, `${id}.log`);
-		const proc = new Proc(
-			id,
-			opts,
-			logPath,
-			(e) => {
-				if (!this.closed) this.opts.onEvent(e);
-			},
-			() => {
-				if (!this.closed) this.opts.onChange?.();
-			},
-			() => {
-				if (!this.closed) this.opts.onOutput?.(proc);
-			},
-		);
-		proc.onLogClosed = () => this.keep(proc);
-		this.procs.set(id, proc);
-		if (opts.lineBase) proc.lineCount = opts.lineBase;
-		proc.attach(driver);
-		this.opts.onChange?.();
-		return proc;
-	}
-
-	/** The highest pN handed out so far. */
-	get lastId(): number {
-		return this.seq;
-	}
-
-	/** Ids up to pN were used before (an earlier pi of this session): the next one is above. */
-	reserveIds(n: number): void {
-		this.seq = Math.max(this.seq, n);
-	}
-
-	/** Logs in dir move to .pi/log when their process ends, as the session's own logs do. */
-	keepFrom(dir: string): void {
-		this.keepDirs.add(dir);
-	}
-
 	/** The session's private dir of running logs (mkdtemp: mode 0700, unpredictable name), made on first use. */
 	get logDir(): string {
 		this.dir ??= mkdtempSync(join(this.opts.logParent ?? tmpdir(), "pi-bg-process-"));
@@ -945,8 +822,7 @@ export class ProcessManager {
 	 * that someone else owns or others can write to (they could swap our dir for a link).
 	 */
 	private keptDir(): string | undefined {
-		if (!this.opts.projectDir) return undefined;
-		if (!this.dir) this.logDir; // the kept dir is named after it
+		if (!this.opts.projectDir || !this.dir) return undefined;
 		const pi = join(this.opts.projectDir, ".pi");
 		const parent = join(pi, "log");
 		const dir = join(parent, basename(this.dir));
@@ -969,19 +845,17 @@ export class ProcessManager {
 
 	/** A finished process's log goes to keptDir; a symlink at the old path leads there for the rest of the session. */
 	private keep(proc: Proc): void {
-		if (proc.hidden || proc.logKept || (proc.external && proc.running)) return; // a shell in zellij still writes it
-		const from = dirname(proc.logPath);
-		if (from !== this.dir && !this.keepDirs.has(from)) return;
+		if (proc.hidden || proc.logKept || !this.dir || dirname(proc.logPath) !== this.dir) return;
 		const dir = this.keptDir();
 		if (!dir) return;
-		const old = proc.logPath;
-		const to = join(dir, basename(old));
+		const from = proc.logPath;
+		const to = join(dir, basename(from));
 		try {
 			try {
-				linkSync(old, to);
+				linkSync(from, to);
 			} catch (e) {
 				if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
-				copyFileSync(old, to, fsConstants.COPYFILE_EXCL);
+				copyFileSync(from, to, fsConstants.COPYFILE_EXCL);
 			}
 		} catch {
 			return; // stays where it is
@@ -989,8 +863,8 @@ export class ProcessManager {
 		proc.logPath = to;
 		proc.logKept = true;
 		try {
-			unlinkSync(old);
-			symlinkSync(to, old);
+			unlinkSync(from);
+			symlinkSync(to, from);
 		} catch {
 			// the old path is only a convenience
 		}
@@ -1090,8 +964,7 @@ export class ProcessManager {
 	/** Kill everything (TERM, then KILL), stop notifying; the logs stay (see tidyLogs). */
 	async shutdown(graceMs = 1500): Promise<void> {
 		this.closed = true;
-		// Processes run in zellij keep running after the session: their shells outlive pi.
-		const live = this.all().filter((p) => p.alive && !p.external);
+		const live = this.all().filter((p) => p.alive);
 		for (const p of live) {
 			if (p.running) p.killedBy = "user";
 			p.sendSignal("SIGTERM");
@@ -1133,7 +1006,7 @@ export class ProcessManager {
 	private installExitHook(): void {
 		if (this.exitHook) return;
 		this.exitHook = () => {
-			for (const p of this.all()) if (!p.external) p.sendSignal("SIGKILL"); // no-op for groups already gone
+			for (const p of this.all()) p.sendSignal("SIGKILL"); // no-op for groups already gone
 			try {
 				this.tidyLogs();
 			} catch {
