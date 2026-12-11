@@ -95,6 +95,8 @@ const SCRIPT = {
 	OUTPUT_TAIL: ["process", { action: "output", id: "long", tail: 500 }],
 	REDIRECT_START: ["process", { action: "start", name: "quiet", command: "echo to-file > out.txt; sleep 5" }],
 	BASHREDIRECT: ["bash", { command: "echo begin > bash-out.txt; sleep 3" }],
+	REDIRECT_BLOCK: ["process", { action: "start", name: "redir", command: "cat > cfg.txt <<'EOF'\nx\nEOF\n./sim > sim.log 2> err.log" }],
+	TAIL_BLOCK: ["process", { action: "start", name: "tailed", command: "seq 1 50 | tail -5" }],
 };
 
 /** The result text ends with details.hint, the part the TUI leaves out (model only). */
@@ -732,6 +734,42 @@ test("bash backgrounding is blocked with a pointer to the process tool", async (
 	}
 });
 
+test("process start refuses output sent to files or tail, unless allowed", async () => {
+	requests = [];
+	const pi = startPi();
+	try {
+		await pi.prompt("REDIRECT_BLOCK");
+		let r = pi.toolResults().at(-1);
+		assert.equal(r.name, "process");
+		assert.equal(r.isError, true);
+		assert.match(r.text, /bg-process: process start refused/);
+		assert.match(r.text, /cfg\.txt, sim\.log, err\.log/);
+		assert.match(r.text, /\| tee file/);
+		assert.match(r.text, /with bash or write first/);
+		assert.match(r.text, /read that file with bash/);
+		await pi.prompt("TAIL_BLOCK");
+		r = pi.toolResults().at(-1);
+		assert.equal(r.isError, true);
+		assert.match(r.text, /runs tail/);
+		await pi.prompt("LIST");
+		r = pi.toolResults().at(-1);
+		assert.doesNotMatch(r.text, /redir|tailed/);
+	} finally {
+		await pi.stop();
+	}
+
+	const relaxed = startPi({ PI_BG_PROCESS_ALLOW_REDIRECT: "1" });
+	try {
+		await relaxed.prompt("TAIL_BLOCK");
+		const r = relaxed.toolResults().at(-1);
+		assert.notEqual(r.isError, true);
+		assert.match(r.text, /tailed/);
+		assert.doesNotMatch(r.text, /refused/);
+	} finally {
+		await relaxed.stop();
+	}
+});
+
 test("ending the session kills running processes but keeps their logs", async () => {
 	requests = [];
 	const pi = startPi();
@@ -819,7 +857,7 @@ test("a long bash command moves to the background and its exit is reported", asy
 
 test("a redirect to a file is pointed out to the model, not in the tool box", async () => {
 	requests = [];
-	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "1" });
+	const pi = startPi({ PI_BG_PROCESS_AUTO_BG: "1", PI_BG_PROCESS_ALLOW_REDIRECT: "1" });
 	try {
 		await pi.prompt("REDIRECT_START");
 		assert.match(requests[0].all, /--exclude-dir=\.pi/, "the model is told to leave kept logs out of searches");

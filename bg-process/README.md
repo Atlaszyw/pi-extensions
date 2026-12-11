@@ -1,6 +1,6 @@
 # bg-process：pi 的后台进程管理（单扩展、零依赖）
 
-让 agent 在后台跑开发服务器、watcher、长时间构建、日志 tail，对话不被阻塞。进程退出或输出匹配到关注的模式时，扩展会主动把消息发给 agent，不需要轮询。agent 用普通 bash 跑的命令超过 60 秒还没结束，也会自动转到后台，不再卡住整个对话。
+让 agent 在后台跑开发服务器、watcher、长时间构建，对话不被阻塞。进程退出或输出匹配到关注的模式时，扩展会主动把消息发给 agent，不需要轮询。agent 用普通 bash 跑的命令超过 60 秒还没结束，也会自动转到后台，不再卡住整个对话。
 
 人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
 
@@ -57,9 +57,10 @@ pi install ~/Projects/pi-extensions/bg-process
 
 模型常把命令写成 `./run_sim > sim.log 2>&1`：输出都进了 `sim.log`，bg-process 什么也捕获不到，日志、摘要、watch、退出消息全是空的。所以：
 
-- `process` 和 `bash` 的工具说明里写明：不要把输出重定向到文件，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `cmd 2>&1 | tee file`。
-- `process start` 和转到后台的 bash 命令，如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`、`>& 文件`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `tee`。这句只给模型，工具框里不显示；命令照常运行，不拦截。
-- 不算重定向的：只重定向 stderr 或其他 fd（`2> err.log`、`3> x`）、fd 复制（`>&2`、`2>&1`）、`/dev/` 下的设备（`/dev/null`、`/dev/stderr`、`/dev/tty` 等）、`{fd}>` 这种具名 fd、`[[ a > b ]]` 里的比较、引号里的 `>`、`$( )` 里的重定向（输出被捕获了）、heredoc 正文、注释、`(( a > b ))`。`cat > run.sh <<EOF` 这种写文件的准备步骤会被提到，提示里写的是“如果这是要看的输出”，模型自己判断。
+- `process` 和 `bash` 的工具说明里写明：`process start` 会拒绝把输出写进文件或交给 tail 的命令；可能跑很久的 bash 命令也不要重定向，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `cmd 2>&1 | tee file`。
+- `process start` 遇到这种写法会被拦下，见下文“拦截 process start 里的重定向和 tail”。
+- 转到后台的 bash 命令（以及设了 `PI_BG_PROCESS_ALLOW_REDIRECT=1` 时的 `process start`），如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`、`>& 文件`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `tee`。这句只给模型，工具框里不显示；命令照常运行。
+- 事后提醒里不算重定向的：只重定向 stderr 或其他 fd（`2> err.log`、`3> x`）、fd 复制（`>&2`、`2>&1`）、`/dev/` 下的设备（`/dev/null`、`/dev/stderr`、`/dev/tty` 等）、`{fd}>` 这种具名 fd、`[[ a > b ]]` 里的比较、引号里的 `>`、`$( )` 里的重定向（输出被捕获了）、heredoc 正文、注释、`(( a > b ))`。`cat > run.sh <<EOF` 这种写文件的准备步骤会被提到，提示里写的是“如果这是要看的输出”，模型自己判断。
 
 ### 定时检查
 
@@ -186,6 +187,22 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 
 判断只看 shell 语法上的后台 `&`，不会误拦 `&&`、`2>&1`、`&>`、`>&2`、`|&`、引号里的 `&`（包括 `"$(curl "…?a=1&b=2")"` 这种嵌套引号）、`${t//&/and}`、`$(( a & b ))`、`(( n & 1 ))`、注释，以及任意分隔符的 heredoc 正文（`<<EOF`、`<<'END-OF-FILE'`、`<<\EOF`、`<<-EOF`）。命令里同时有 `wait`（例如 `a & b & wait`），或者用 `$!` 记下了后台进程的 pid 自己管理（例如 `srv & PID=$!; …; kill $PID`），也放行。设置 `PI_BG_PROCESS_ALLOW_SHELL_BG=1` 可以关闭拦截。
 
+## 拦截 process start 里的重定向和 tail
+
+agent 用 `process start` 启动的命令，如果把输出写进文件或者交给 tail，扩展会拦下这次调用，命令不会启动。原因：输出进了文件，bg-process 的日志、摘要、watch 和退出消息就全是空的；`| tail -5` 要等命令结束才吐出最后几行，运行中 watch 一行都匹配不到；`tail -f 文件` 跟踪的是那个文件，不是命令自己的输出。
+
+- **拦的写法**：
+  - stdout 或 stderr 重定向到文件：`>`、`>>`、`>|`、`1>`、`2>`、`2>>`、`&>`、`&>>`、`>& 文件`；
+  - 命令位置上的 `tail`：`| tail -5`、`|& tail`、`tail -f x.log`、`sudo tail …`、`/usr/bin/tail …`，子 shell `( … | tail )` 里的也算。
+- **放行的写法**：
+  - `| tee 文件`；
+  - `/dev/` 下的设备（`> /dev/null`、`2>/dev/null`）、fd 复制（`2>&1`、`>&2`）、其他 fd（`3> x`、`{fd}>`）；
+  - 引号里的内容、`$( )` 里的（`$(tail -1 f)` 只是取一个值）、heredoc 正文、注释；
+  - 不在命令位置的 tail（`grep tail x`、`echo tail`）。
+- **给模型的提示**：哪些文件、是否用了 tail；bg-process 会自己把 stdout 和 stderr 收进日志，用 `output`、`wait`、`watch` 查看；想另存一份就用 `cmd 2>&1 | tee file`；配置文件先用 bash 或 write 写好再 start；要看别的程序写的日志，用 bash 直接读那个文件，不要放到后台 tail。
+- **只拦 `process start`**：bash 工具里的 `| tail -5`、`> file` 是正常用法，不拦；转到后台的 bash 命令只在结果里提醒。命令调用的脚本内部做的重定向看不到。
+- **关闭**：设置 `PI_BG_PROCESS_ALLOW_REDIRECT=1`。`&` 的拦截仍由 `PI_BG_PROCESS_ALLOW_SHELL_BG` 单独控制。
+
 ## 界面：按钮行、监视区和面板
 
 全部用鼠标操作，没有斜杠命令，也没有快捷键。鼠标需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，监视区照常显示，但面板不打开（打开了也关不掉），按钮行写的是“要在 pi 的全屏模式下用”。RPC 和非交互模式下这些都没有，agent 的 `process` 工具不受影响。
@@ -274,7 +291,7 @@ agent 用 bash 工具执行 `npm run dev &`、`nohup …`、`setsid …`、`… 
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、重定向检测、日志（运行时在临时目录、结束后移进 .pi/log、递归 grep 不读到自己的日志、异常退出、退回临时目录、不安全的 .pi/log）等（不需要 pi）
 node --test test/hscroll.test.ts   # 面板左右滚动的列计算（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、[转到后台]、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向提示、长输出摘要、定时检查（checkEvery、面板里的选择、精简消息、退避、Esc 和轮次上限的暂停）、面板和监视区的点击、会话结束时结束进程并保留日志
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、[转到后台]、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向和 tail 的拦截与提示、长输出摘要、定时检查（checkEvery、面板里的选择、精简消息、退避、Esc 和轮次上限的暂停）、面板和监视区的点击、会话结束时结束进程并保留日志
 ```
 
 集成测试需要 PATH 里有 `pi`，不联网。用户手动做的事（面板、`[转到后台]`、监视区）只能用鼠标，这些用例用 `script(1)`（util-linux）给交互模式的 pi 开一个 30×110 的伪终端，往里写鼠标点击。
