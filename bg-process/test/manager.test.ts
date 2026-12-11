@@ -11,6 +11,7 @@ import {
 	compilePattern,
 	describeStatus,
 	defaultName,
+	detectDivertedOutput,
 	detectOutputRedirect,
 	detectShellBackground,
 	LIMITS,
@@ -163,6 +164,51 @@ test("detectOutputRedirect finds files that take a command's stdout", () => {
 		"exec {fd}>f.log",
 	];
 	for (const cmd of fine) assert.deepEqual(detectOutputRedirect(cmd), [], cmd);
+});
+
+test("detectDivertedOutput finds output sent to files and tail", () => {
+	const D = detectDivertedOutput;
+	// files: stdout and stderr, as written, once each, in order
+	assert.deepEqual(D("./sim > sim.log 2>&1"), { files: ["sim.log"], tail: false });
+	assert.deepEqual(D("cmd 1> o.txt 2> e.txt"), { files: ["o.txt", "e.txt"], tail: false });
+	assert.deepEqual(D("cmd 2>>err.log"), { files: ["err.log"], tail: false });
+	assert.deepEqual(D("npm test &> out.txt"), { files: ["out.txt"], tail: false });
+	assert.deepEqual(D("cmd >& out.log"), { files: ["out.log"], tail: false });
+	assert.deepEqual(D("a > x.log; b 2> x.log"), { files: ["x.log"], tail: false });
+	assert.deepEqual(D("cat > run.sh <<'EOF'\necho hi > inner.txt\nEOF\n./run.sh"), { files: ["run.sh"], tail: false });
+	// tail in command position
+	const tails = [
+		"make 2>&1 | tail -5",
+		"tail -f x.log",
+		"./a; tail -n 3 log",
+		"sudo tail -f /var/log/x",
+		"/usr/bin/tail -F x",
+		"( ./a | tail -3 )",
+		"make |& tail",
+		"a && tail x",
+	];
+	for (const cmd of tails) assert.equal(D(cmd).tail, true, cmd);
+	// neither
+	const fine = [
+		"cmd 2>&1 | tee log",
+		"cmd > /dev/null 2>&1",
+		"cmd 2>/dev/null",
+		"cmd >&2",
+		"exec 3> fd.log",
+		"exec {fd}>f.log",
+		"echo 'a > b'",
+		"x=$(cmd > f.txt)",
+		'echo "last: $(tail -1 f)"',
+		"grep -n tail x",
+		"echo tail",
+		"git log | grep tail",
+		"echo 'x | tail'",
+		"cat <<EOF\ntail -f x\nEOF",
+		"ls # | tail",
+		'[[ "$a" > "$b" ]] && echo y',
+		"make && make test",
+	];
+	for (const cmd of fine) assert.deepEqual(D(cmd), { files: [], tail: false }, cmd);
 });
 
 // ---------------------------------------------------------------- processes

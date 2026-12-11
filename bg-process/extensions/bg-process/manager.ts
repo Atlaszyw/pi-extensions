@@ -1136,14 +1136,28 @@ export function detectOutputRedirect(command: string): string[] {
 }
 
 /**
+ * What keeps a command's output from bg-process: `files` it sends stdout or stderr to by
+ * redirection (as detectOutputRedirect, plus `2>` / `2>>`), each once, in order, and whether
+ * it runs `tail` in command position (`| tail -5`, `tail -f log`, `/usr/bin/tail`), outside
+ * quotes, `$( )`, heredoc bodies and comments.
+ */
+export function detectDivertedOutput(command: string): { files: string[]; tail: boolean } {
+	const { diverted, tail } = scanShell(command);
+	return { files: diverted, tail };
+}
+
+/**
  * One pass over a bash command: `found` holds the background markers detectShellBackground
  * judges (`&`, nohup, setsid, disown, wait, `$!`), `redirects` the stdout redirect targets.
  */
-function scanShell(command: string): { found: Set<string>; redirects: string[] } {
+function scanShell(command: string): { found: Set<string>; redirects: string[]; diverted: string[]; tail: boolean } {
 	const s = command;
 	const n = s.length;
 	const found = new Set<string>();
 	const redirects: string[] = [];
+	/** Files stdout or stderr go to. */
+	const diverted: string[] = [];
+	let tail = false;
 
 	const skipSingle = (i: number) => {
 		const end = s.indexOf("'", i + 1);
@@ -1261,12 +1275,13 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 				if (commandPos && word === "[[") inTest = true;
 				else if (word === "]]") inTest = false;
 				if (commandPos && ["nohup", "setsid", "disown", "wait"].includes(word)) note(word);
+				if (commandPos && !inParen && record && (word === "tail" || word.endsWith("/tail"))) tail = true;
 				commandPos = PREFIX_WORDS.has(word) || (commandPos && /^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
 			}
 			word = "";
 		};
-		/** An output redirect whose operator ends before i; stdout says whether it is stdout's. */
-		const redirect = (i: number, stdout: boolean): number => {
+		/** An output redirect whose operator ends before i: of stdout ("out", also &> and >& file), stderr ("err") or another fd. */
+		const redirect = (i: number, fd: "out" | "err" | "other"): number => {
 			let from = i;
 			if (s[i] === "&") {
 				// fd duplication (>&2, 2>&1, >&-): no file; `>& file` sends stdout and stderr to a file
@@ -1277,8 +1292,9 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 			const { end, target } = readTarget(from);
 			// Devices (/dev/null, /dev/stderr, /dev/tty …) are not files the output is lost in.
 			const device = /^["']?\/dev\//.test(target);
-			if (stdout && !inParen && !inTest && target && !device && !redirects.includes(target)) {
-				redirects.push(target);
+			if (fd !== "other" && !inParen && !inTest && target && !device) {
+				if (fd === "out" && !redirects.includes(target)) redirects.push(target);
+				if (!diverted.includes(target)) diverted.push(target);
 			}
 			return end;
 		};
@@ -1341,13 +1357,13 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 				else pushWord();
 				let j = i + 1;
 				if (s[j] === ">" || s[j] === "|") j++;
-				i = redirect(j, fd === undefined || fd === "1");
+				i = redirect(j, fd === undefined || fd === "1" ? "out" : fd === "2" ? "err" : "other");
 			} else if (c === "&" && s[i + 1] === ">") {
 				// &> &>>: stdout and stderr
 				pushWord();
 				let j = i + 2;
 				if (s[j] === ">") j++;
-				i = redirect(j, true);
+				i = redirect(j, "out");
 			} else if (c === "&") {
 				const prev = s[i - 1];
 				const next = s[i + 1];
@@ -1355,7 +1371,9 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 					pushWord();
 					commandPos = true;
 					i += 2;
-				} else if (next === ">" || prev === ">" || prev === "<" || prev === "|") {
+				} else if (prev === "|") {
+					i++; // |& is a pipe (of stdout and stderr): what follows is in command position
+				} else if (next === ">" || prev === ">" || prev === "<") {
 					word += c;
 					i++;
 				} else {
@@ -1392,5 +1410,5 @@ function scanShell(command: string): { found: Set<string>; redirects: string[] }
 	}
 
 	scan(0, false, true);
-	return { found, redirects };
+	return { found, redirects, diverted, tail };
 }
