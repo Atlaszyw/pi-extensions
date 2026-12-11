@@ -1,3 +1,5 @@
+> 2026-12-11：zellij-shell 已从仓库移除，见 specs/2026-12-11-bg-redirect-tail-guard-design.md。
+
 # zellij 部分从 bg-process 拆成独立扩展 zellij-shell（设计）
 
 日期：2026-12-11 · 范围：`bg-process/`（撤销加一句说明）、新包 `zellij-shell/`、仓库根 `README.md`
