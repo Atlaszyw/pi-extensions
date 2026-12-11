@@ -744,7 +744,8 @@ test("process start refuses output sent to files or tail, unless allowed", async
 		assert.equal(r.isError, true);
 		assert.match(r.text, /bg-process: process start refused/);
 		assert.match(r.text, /cfg\.txt, sim\.log, err\.log/);
-		assert.match(r.text, /\| tee file/);
+		assert.match(r.text, /set -o pipefail; cmd 2>&1 \| tee file/);
+		assert.match(r.text, /own output option/);
 		assert.match(r.text, /with bash or write first/);
 		assert.match(r.text, /read that file with bash/);
 		await pi.prompt("TAIL_BLOCK");

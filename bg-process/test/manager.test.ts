@@ -191,6 +191,7 @@ test("detectDivertedOutput finds output sent to files and tail", () => {
 	// neither
 	const fine = [
 		"cmd 2>&1 | tee log",
+		"set -o pipefail; ./sim 2>&1 | tee sim.log",
 		"cmd > /dev/null 2>&1",
 		"cmd 2>/dev/null",
 		"cmd >&2",

@@ -411,7 +411,7 @@ function redirectNote(command: string, logPath: string): string | undefined {
 		`It sends output to ${targets.join(", ")} by shell redirection, so bg-process does not see that output: ` +
 		`it is not in its log (${logPath}), digests, watch matches or exit message. If that is the output to follow, ` +
 		"read that file for now, and next time run the command without the redirection (bg-process keeps the log " +
-		"itself), or pipe it through tee (cmd 2>&1 | tee <file>) if you also want the file."
+		"itself), or pipe it through tee (set -o pipefail; cmd 2>&1 | tee <file>, so a failure still fails) if you also want the file."
 	);
 }
 
@@ -994,8 +994,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 					`bg-process: process start refused: ${parts.join("; ")}. ` +
 					"bg-process captures the command's stdout and stderr itself into a log (process output, wait and watch read it, " +
 					"and exit messages and digests come from it); output sent to a file or through tail never reaches it. " +
-					"Start the command without the redirection or tail. To also keep the output in a file, pipe it through tee: " +
-					"cmd 2>&1 | tee file. Write setup files with bash or write first, then start the command. To follow a log " +
+					"Start the command without the redirection or tail. To also keep the output in a file, pipe it through tee " +
+					"with pipefail, so a failure still fails: set -o pipefail; cmd 2>&1 | tee file. If the file is the product " +
+					"(a dump, generated data) rather than a log, use the program's own output option (e.g. -o file) or run it " +
+					"with bash. Write setup files with bash or write first, then start the command. To follow a log " +
 					"another program writes, read that file with bash instead of tailing it in the background.",
 			};
 		}
@@ -1037,7 +1039,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			"Use process wait only when your next tool call cannot run without the result (e.g. tests that must pass before a commit). Between waits, give the user a one-line progress update from the output you got.",
 			"Periodic checks (checkEvery, seconds): for a task likely to run long (over about 10 minutes: long simulations, regressions, big builds), set checkEvery on process start yourself, about a tenth of the expected run time and at least 120 (e.g. 180 for a 30-minute simulation, 600 for 2 hours; 300 if you cannot tell). Leave it out for short tasks: the exit message is enough. If the user asks for an interval, use theirs. Answer each periodic check with a short progress update.",
 			"Give process start watch patterns for readiness and error lines; a pattern matches any line containing it, so make it specific enough that summary lines (e.g. \"Errors: 0\") do not fire it.",
-			"process start refuses a command that sends output to a file (> file, >> file, 2> file, &> file) or through tail (| tail -n 5, tail -f log): bg-process captures stdout and stderr itself into a log you can read, grep and get digests of. Do not redirect bash commands that may run long either. To also keep a file, pipe through tee (cmd 2>&1 | tee file).",
+			"process start refuses a command that sends output to a file (> file, >> file, 2> file, &> file) or through tail (| tail -n 5, tail -f log): bg-process captures stdout and stderr itself into a log you can read, grep and get digests of. Do not redirect bash commands that may run long either. To also keep a file, pipe through tee with pipefail (set -o pipefail; cmd 2>&1 | tee file), or a failure exits 0.",
 			"Logs of finished background processes are kept in .pi/log of the session's folder, so leave .pi out when you search the project recursively (grep -r --exclude-dir=.pi …, find . -path ./.pi -prune -o …; rg and git grep skip it already).",
 			"process output, process wait and bg-process messages give long output as a digest (key lines numbered as in the log, then the end); look further with process output grep, or read the log file at those line numbers, instead of dumping the whole output. Stop processes you no longer need with process kill.",
 		],

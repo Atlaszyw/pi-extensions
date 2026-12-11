@@ -57,9 +57,9 @@ pi install ~/Projects/pi-extensions/bg-process
 
 模型常把命令写成 `./run_sim > sim.log 2>&1`：输出都进了 `sim.log`，bg-process 什么也捕获不到，日志、摘要、watch、退出消息全是空的。所以：
 
-- `process` 和 `bash` 的工具说明里写明：`process start` 会拒绝把输出写进文件或交给 tail 的命令；可能跑很久的 bash 命令也不要重定向，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `cmd 2>&1 | tee file`。
+- `process` 和 `bash` 的工具说明里写明：`process start` 会拒绝把输出写进文件或交给 tail 的命令；可能跑很久的 bash 命令也不要重定向，bg-process 自己会捕获 stdout 和 stderr；还想要一份文件的话用 `set -o pipefail; cmd 2>&1 | tee file`（不开 pipefail 的话退出码是 tee 的，失败会报成成功）。
 - `process start` 遇到这种写法会被拦下，见下文“拦截 process start 里的重定向和 tail”。
-- 转到后台的 bash 命令（以及设了 `PI_BG_PROCESS_ALLOW_REDIRECT=1` 时的 `process start`），如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`、`>& 文件`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `tee`。这句只给模型，工具框里不显示；命令照常运行。
+- 转到后台的 bash 命令（以及设了 `PI_BG_PROCESS_ALLOW_REDIRECT=1` 时的 `process start`），如果在顶层把 stdout 重定向到了文件（`>`、`>>`、`>|`、`1>`、`1>>`、`&>`、`&>>`、`>& 文件`），结果里会给模型加一句：输出去了哪个文件，bg-process 看不到，先去读那个文件，下次去掉重定向或改用 `set -o pipefail; … | tee`。这句只给模型，工具框里不显示；命令照常运行。
 - 事后提醒里不算重定向的：只重定向 stderr 或其他 fd（`2> err.log`、`3> x`）、fd 复制（`>&2`、`2>&1`）、`/dev/` 下的设备（`/dev/null`、`/dev/stderr`、`/dev/tty` 等）、`{fd}>` 这种具名 fd、`[[ a > b ]]` 里的比较、引号里的 `>`、`$( )` 里的重定向（输出被捕获了）、heredoc 正文、注释、`(( a > b ))`。`cat > run.sh <<EOF` 这种写文件的准备步骤会被提到，提示里写的是“如果这是要看的输出”，模型自己判断。
 
 ### 定时检查
@@ -199,7 +199,7 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
   - `/dev/` 下的设备（`> /dev/null`、`2>/dev/null`）、fd 复制（`2>&1`、`>&2`）、其他 fd（`3> x`、`{fd}>`）；
   - 引号里的内容、`$( )` 里的（`$(tail -1 f)` 只是取一个值）、heredoc 正文、注释；
   - 不在命令位置的 tail（`grep tail x`、`echo tail`）。
-- **给模型的提示**：哪些文件、是否用了 tail；bg-process 会自己把 stdout 和 stderr 收进日志，用 `output`、`wait`、`watch` 查看；想另存一份就用 `cmd 2>&1 | tee file`；配置文件先用 bash 或 write 写好再 start；要看别的程序写的日志，用 bash 直接读那个文件，不要放到后台 tail。
+- **给模型的提示**：哪些文件、是否用了 tail；bg-process 会自己把 stdout 和 stderr 收进日志，用 `output`、`wait`、`watch` 查看；想另存一份就用 `set -o pipefail; cmd 2>&1 | tee file`；如果文件本身就是产物（数据库导出、生成的数据），用程序自己的输出选项（如 `-o file`）或者改用 bash 跑；配置文件先用 bash 或 write 写好再 start；要看别的程序写的日志，用 bash 直接读那个文件，不要放到后台 tail。
 - **只拦 `process start`**：bash 工具里的 `| tail -5`、`> file` 是正常用法，不拦；转到后台的 bash 命令只在结果里提醒。命令调用的脚本内部做的重定向看不到。
 - **关闭**：设置 `PI_BG_PROCESS_ALLOW_REDIRECT=1`。`&` 的拦截仍由 `PI_BG_PROCESS_ALLOW_SHELL_BG` 单独控制。
 
