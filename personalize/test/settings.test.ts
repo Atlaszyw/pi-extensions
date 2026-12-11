@@ -90,3 +90,15 @@ test("legacy file: the new file's model wins", () => {
 	writeFileSync(legacy, JSON.stringify({ model: "old/model" }));
 	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "new/model" });
 });
+
+test("a malformed legacy file is ignored and left in place", () => {
+	const dir = tmp();
+	const file = join(dir, "personalize.json");
+	const legacy = join(dir, "compaction-model.json");
+	writeFileSync(file, JSON.stringify({ capsule: { enabled: false } }));
+	writeFileSync(legacy, "{ model: oops");
+	assert.deepEqual(loadSettings(file, legacy), { capsule: { enabled: false } });
+	updateSettings(file, { capsule: { enabled: true } }, legacy);
+	assert.deepEqual(loadSettings(file, legacy), { capsule: { enabled: true } });
+	assert.equal(existsSync(legacy), true);
+});

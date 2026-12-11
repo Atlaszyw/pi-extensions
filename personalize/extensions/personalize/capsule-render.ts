@@ -7,17 +7,23 @@
  * computed from the bracketed text therefore still line up.
  *
  * Which brackets count as a label (all must hold):
- *   - the `[` starts a styled run: it has a color, bold or faint of its own, and since the last
- *     SGR change (or the line start) only spaces came before it, or one word and a colon, as in
- *     pi's "Error: [ext] …" and "Warning: [ext] …". Brackets inside running text and in
- *     uncolored code (`a[i]`, `logic [7:0]`) are left alone;
+ *   - the `[` has a color, bold or faint of its own, is not underlined, reversed or hidden;
+ *   - the `[` stands apart from running text, in one of two ways:
+ *       its own look: an SGR change comes right before it (no character in between) and changes
+ *       the color, background, bold or faint from what the previous character had — a button
+ *       such as [群聊], a message label such as [skill];
+ *       the line start: before it on the line are only spaces, or one word and a colon, as in
+ *       pi's "Error: [ext] …" and "Warning: [ext] …" — a notice tag.
+ *     Brackets inside running text keep their brackets, also after inline code or bold
+ *     (`run \`x\` [y]`), and so does uncolored code (`a[i]`, `logic [7:0]`);
+ *   - nothing inside the label has a style of its own: a search match, a selection, the cursor
+ *     or an overlay drawn into the label keep it as it is;
  *   - the label is 1..maxWidth columns, has no brackets, does not start or end with a space, is
  *     not a checkbox (`[x]`), not just numbers and ranges (`[3]`, `[7:0]`), and has none of
  *     " ' ` = ; { } < > $ \ in it;
  *   - before the `[` is the line start, a space, a box-drawing or punctuation character (not a
  *     letter or digit); after the `]` is the line end, a space or punctuation, but not `(` or `[`
  *     (markdown links).
- * Reverse-video and hidden text (a selection, a search match) is never rewritten.
  */
 import type { CapsuleStyle } from "./settings.ts";
 
@@ -338,9 +344,12 @@ const BAD_AFTER = /[(\[{'"`=$@\\/\-]/;
 const BAD_IN_LABEL = /["'`=;{}<>$\\\t]/;
 const NUMERIC = /^[\d\s:,.+\-*/]+$/;
 const CHECKBOX = /^[xX✓✔✗*-]$/;
-/** What may precede a label in its run: nothing but spaces, or one word and a colon ("Error: "). */
-const RUN_START = /^\s*(?:\p{L}+[:：]\s*)?$/u;
-const RUN_MAX = 24;
+/** What may precede a notice tag on its line, leading spaces aside: nothing, or one word and a colon. */
+const LEAD_OK = /^(?:\p{L}+[:：]\s*)?$/u;
+const LEAD_MAX = 24;
+
+/** Whether two states look different: color, background, bold or faint. */
+const looksDifferent = (a: Sgr, b: Sgr) => a.fg !== b.fg || a.bg !== b.bg || !a.bold !== !b.bold || !a.dim !== !b.dim;
 
 function boundaryBefore(ch: string | undefined): boolean {
 	if (ch === undefined || /\s/.test(ch)) return true;
@@ -375,17 +384,24 @@ function capsule(label: string, before: Sgr, after: Sgr, opts: CapsuleOptions): 
 	return `${cap(left)}${ESC}0;${body.join(";")}m${label}${cap(right)}${ESC}0m${restore ? `${ESC}${restore}m` : ""}`;
 }
 
+/** Whether a line has a visible "[" and "]" at all (an ESC before one introduces a CSI or OSC). */
+export function mayHaveLabel(line: string): boolean {
+	return /(?:^|[^\x1b])\[/.test(line) && /(?:^|[^\x1b])\]/.test(line);
+}
+
 /** Rewrite the bracket labels of one terminal line; lines without any are returned as they are. */
 export function capsulizeLine(line: string, opts: CapsuleOptions): string {
-	// Fast path: a visible "[" and "]" (an ESC before one is a CSI/OSC introducer, not text).
-	if (!/(?:^|[^\x1b])\[/.test(line) || !/(?:^|[^\x1b])\]/.test(line)) return line;
+	if (!mayHaveLabel(line)) return line;
 	if (line.includes("\x1b_G") || line.includes("\x1b]1337;File=")) return line; // image lines
 
 	const maxWidth = opts.maxWidth ?? 32;
 	const tokens = tokenize(line);
 	let out = "";
 	let state: Sgr = {};
-	let run = ""; // what was drawn since the last SGR change (or the line start), up to RUN_MAX
+	let drawnWith: Sgr = {}; // the state the last visible character was drawn with
+	let sinceSgr = 0; // visible characters since the last SGR escape
+	let lead = ""; // the line's visible text so far, leading spaces skipped, until it outgrows LEAD_MAX
+	let leadDead = false;
 	let prev: string | undefined; // the last visible character
 	let changed = false;
 
@@ -394,22 +410,27 @@ export function capsulizeLine(line: string, opts: CapsuleOptions): string {
 		if (isEsc(t)) {
 			if (t.sgr !== undefined) {
 				state = applySgr(state, t.sgr);
-				run = "";
+				sinceSgr = 0;
 			}
 			out += t.esc;
 			continue;
 		}
 
-		const styled = (state.fg !== undefined || state.bold || state.dim) && !state.inverse && !state.hidden;
-		if (t.ch === "[" && styled && RUN_START.test(run) && boundaryBefore(prev)) {
+		const styled =
+			(state.fg !== undefined || state.bold || state.dim) && !state.inverse && !state.hidden && !state.underline;
+		const ownLook = sinceSgr === 0 && looksDifferent(state, drawnWith);
+		const lineStart = !leadDead && LEAD_OK.test(lead);
+		if (t.ch === "[" && styled && (ownLook || lineStart) && boundaryBefore(prev)) {
 			const match = findLabel(tokens, i, state);
 			if (match && labelOk(match.text, match.width, maxWidth)) {
 				const piece = capsule(match.label, state, match.after, opts);
 				if (piece) {
 					out += piece;
 					state = match.after;
+					drawnWith = match.after;
 					prev = "]";
-					run = "]";
+					sinceSgr = 1;
+					leadDead = true;
 					i = match.close;
 					changed = true;
 					continue;
@@ -419,14 +440,20 @@ export function capsulizeLine(line: string, opts: CapsuleOptions): string {
 
 		out += t.ch;
 		prev = t.ch;
-		if (run.length <= RUN_MAX) run += t.ch;
+		drawnWith = state;
+		sinceSgr++;
+		if (!leadDead && !(lead === "" && /\s/.test(t.ch))) {
+			lead += t.ch;
+			if (lead.length > LEAD_MAX) leadDead = true;
+		}
 	}
 	return changed ? out : line;
 }
 
 /**
  * The label after the `[` at `open`: its plain text and width, the text to draw (non-SGR escapes
- * such as hyperlinks kept), the index of the `]`, and the SGR state after it.
+ * such as hyperlinks kept), the index of the `]`, and the SGR state after it. None when an SGR
+ * escape comes inside: something else (a highlight, the cursor, an overlay) is drawn there.
  */
 function findLabel(
 	tokens: Token[],
@@ -436,12 +463,11 @@ function findLabel(
 	let text = "";
 	let label = "";
 	let width = 0;
-	let s = state;
 	for (let j = open + 1; j < tokens.length; j++) {
 		const t = tokens[j]!;
 		if (isEsc(t)) {
-			if (t.sgr !== undefined) s = applySgr(s, t.sgr);
-			else label += t.esc;
+			if (t.sgr !== undefined) return undefined;
+			label += t.esc;
 			continue;
 		}
 		if (t.ch === "[") return undefined;
@@ -455,7 +481,7 @@ function findLabel(
 				}
 			}
 			if (!boundaryAfter(next)) return undefined;
-			return { text, label, width, close: j, after: s };
+			return { text, label, width, close: j, after: state };
 		}
 		text += t.ch;
 		label += t.ch;
@@ -465,26 +491,59 @@ function findLabel(
 	return undefined;
 }
 
-/** A small cache, since most lines are drawn again unchanged on every frame. */
+/**
+ * capsulizeLine with a cache, since most lines are drawn again unchanged on every frame (the
+ * main-screen renderer passes the whole document, every frame). Lines without brackets skip it.
+ * Two generations that turn over by frame: every ROTATE_FRAMES frames the newer becomes the
+ * older, and a hit in the older moves back to the newer. A line drawn in every frame therefore
+ * stays cached however long the document is; one not drawn for two turns is dropped. `limit`
+ * caps the newer generation for callers that never call nextFrame.
+ */
 export class CapsuleRenderer {
-	private cache = new Map<string, string>();
+	static readonly ROTATE_FRAMES = 30;
+	private newer = new Map<string, string>();
+	private older = new Map<string, string>();
 	private opts: CapsuleOptions;
+	private readonly limit: number;
+	private frames = 0;
 
-	constructor(opts: CapsuleOptions) {
+	constructor(opts: CapsuleOptions, limit = 200_000) {
 		this.opts = opts;
+		this.limit = limit;
+	}
+
+	get options(): CapsuleOptions {
+		return this.opts;
 	}
 
 	setOptions(opts: CapsuleOptions): void {
 		this.opts = opts;
-		this.cache.clear();
+		this.newer.clear();
+		this.older.clear();
+	}
+
+	/** Call once per frame, before its lines. */
+	nextFrame(): void {
+		this.frames++;
+		if (this.frames % CapsuleRenderer.ROTATE_FRAMES === 0) this.rotate();
+	}
+
+	cached(line: string): boolean {
+		return this.newer.has(line) || this.older.has(line);
 	}
 
 	line(line: string): string {
-		const hit = this.cache.get(line);
+		if (!mayHaveLabel(line)) return line;
+		const hit = this.newer.get(line);
 		if (hit !== undefined) return hit;
-		const out = capsulizeLine(line, this.opts);
-		if (this.cache.size >= 4000) this.cache.clear();
-		this.cache.set(line, out);
+		const out = this.older.get(line) ?? capsulizeLine(line, this.opts);
+		if (this.newer.size >= this.limit) this.rotate();
+		this.newer.set(line, out);
 		return out;
+	}
+
+	private rotate(): void {
+		this.older = this.newer;
+		this.newer = new Map();
 	}
 }

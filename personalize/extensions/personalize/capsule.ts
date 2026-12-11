@@ -47,6 +47,8 @@ interface Renderable {
 interface Hook {
 	original: (this: unknown, lines: string[]) => string[];
 	renderer?: CapsuleRenderer;
+	/** Called before each frame is rewritten: follows theme changes. */
+	beforeFrame?: () => void;
 	last?: WeakRef<Renderable>;
 }
 
@@ -63,8 +65,19 @@ function installHook(): Hook | undefined {
 	base.applyLineResets = function (this: Renderable, lines: string[]): string[] {
 		const h = g[HOOK] ?? hook;
 		h.last = new WeakRef(this);
-		const r = h.renderer;
-		if (r) for (let i = 0; i < lines.length; i++) lines[i] = r.line(lines[i] ?? "");
+		if (h.renderer) {
+			try {
+				h.beforeFrame?.();
+				const r = h.renderer;
+				r.nextFrame();
+				for (let i = 0; i < lines.length; i++) lines[i] = r.line(lines[i] ?? "");
+			} catch (err) {
+				// A bug here must not take pi's screen down: stop rewriting, draw the lines as they are.
+				// Lines rewritten before the error keep their columns, so the frame is still sound.
+				h.renderer = undefined;
+				console.error(`[capsule] rewriting stopped: ${(err as Error).stack ?? err}`);
+			}
+		}
 		return h.original.call(this, lines);
 	};
 	g[HOOK] = hook;
@@ -81,8 +94,23 @@ function sgrOf(ansi: string | undefined): string | undefined {
 
 type Effective = { enabled: boolean; style: CapsuleStyle; source: "env" | "config" | "default" };
 
+/** The theme's accent and muted colors as SGR parameters, for labels without a color of their own. */
+function themeColors(ui: ExtensionContext["ui"] | undefined): { accent: string; muted: string } {
+	try {
+		const theme = ui?.theme;
+		if (!theme) return { ...FALLBACK };
+		return {
+			accent: sgrOf(theme.getFgAnsi("accent")) ?? FALLBACK.accent,
+			muted: sgrOf(theme.getFgAnsi("muted")) ?? FALLBACK.muted,
+		};
+	} catch {
+		return { ...FALLBACK };
+	}
+}
+
 export function registerCapsule(pi: ExtensionAPI, store: SettingsStore) {
-	let colors = { ...FALLBACK };
+	/** The UI of the running session: its theme gives the fallback colors. */
+	let ui: ExtensionContext["ui"] | undefined;
 
 	function effective(): Effective {
 		const env = process.env[ENV_VAR]?.trim().toLowerCase();
@@ -102,29 +130,25 @@ export function registerCapsule(pi: ExtensionAPI, store: SettingsStore) {
 		return { enabled: saved.enabled ?? true, style: savedStyle, source: fromFile ? "config" : "default" };
 	}
 
-	function readTheme(ctx: ExtensionContext) {
-		try {
-			const theme = ctx.ui.theme;
-			colors = {
-				accent: sgrOf(theme.getFgAnsi("accent")) ?? FALLBACK.accent,
-				muted: sgrOf(theme.getFgAnsi("muted")) ?? FALLBACK.muted,
-			};
-		} catch {
-			colors = { ...FALLBACK };
-		}
-	}
-
 	/** Turn the rewrite on or off for this process and redraw the screen. */
 	function apply(): boolean {
 		const hook = installHook();
 		if (!hook) return false;
 		const { enabled, style } = effective();
-		const opts: CapsuleOptions = { style, ...colors };
+		const opts: CapsuleOptions = { style, ...themeColors(ui) };
 		if (enabled) {
 			if (hook.renderer) hook.renderer.setOptions(opts);
 			else hook.renderer = new CapsuleRenderer(opts);
+			// pi can switch themes at any time (also following the system's light/dark mode).
+			hook.beforeFrame = () => {
+				const r = hook.renderer;
+				if (!r) return;
+				const now = themeColors(ui);
+				if (now.accent !== r.options.accent || now.muted !== r.options.muted) r.setOptions({ ...r.options, ...now });
+			};
 		} else {
 			hook.renderer = undefined;
+			hook.beforeFrame = undefined;
 		}
 		hook.last?.deref()?.requestRender(true);
 		return true;
@@ -144,7 +168,7 @@ export function registerCapsule(pi: ExtensionAPI, store: SettingsStore) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		readTheme(ctx);
+		ui = ctx.ui;
 		if (!apply() && effective().enabled) {
 			ctx.ui.notify(`[${NAME}] 这个 pi 版本的 TUI 没有可挂接的渲染步骤，胶囊标签不生效`, "warning");
 		}
@@ -152,7 +176,11 @@ export function registerCapsule(pi: ExtensionAPI, store: SettingsStore) {
 
 	pi.on("session_shutdown", async () => {
 		const hook = (globalThis as unknown as Record<symbol, Hook | undefined>)[HOOK];
-		if (hook) hook.renderer = undefined;
+		if (hook) {
+			hook.renderer = undefined;
+			hook.beforeFrame = undefined;
+		}
+		ui = undefined;
 	});
 
 	pi.registerCommand(NAME, {
@@ -196,7 +224,7 @@ export function registerCapsule(pi: ExtensionAPI, store: SettingsStore) {
 				return;
 			}
 			if (ctx.mode === "tui") {
-				readTheme(ctx);
+				ui = ctx.ui;
 				apply();
 			}
 			const shadow = effective().source === "env" ? `\n注意：当前被 ${ENV_VAR} 环境变量覆盖，保存的设置暂不生效` : "";

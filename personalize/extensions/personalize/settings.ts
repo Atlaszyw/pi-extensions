@@ -10,6 +10,7 @@
  * Older versions kept the compaction model in `<agentDir>/compaction-model.json` as
  * `{ "model": ... }`. That file is still read when personalize.json does not name a model, and
  * the first save folds it in and deletes it, so a later reset cannot bring the old value back.
+ * A legacy file that cannot be read is ignored, and left in place for the user to look at.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -76,15 +77,18 @@ function checkSettings(file: string, data: Record<string, unknown>): Settings {
 	return out;
 }
 
-function readLegacyModel(legacyFile: string | undefined): string | undefined {
-	if (!legacyFile) return undefined;
-	const data = readJsonObject(legacyFile);
-	if (!data) return undefined;
-	const model = data.model;
-	if (model !== undefined && typeof model !== "string") {
-		throw new Error(`Invalid ${legacyFile}: "model" must be a string`);
+/** The legacy file's model; `ok` is false when the file exists but cannot be read. */
+function readLegacy(legacyFile: string | undefined): { model?: string; ok: boolean } {
+	if (!legacyFile) return { ok: true };
+	let data: Record<string, unknown> | undefined;
+	try {
+		data = readJsonObject(legacyFile);
+	} catch {
+		return { ok: false };
 	}
-	return model?.trim() ? model : undefined;
+	const model = data?.model;
+	if (model !== undefined && typeof model !== "string") return { ok: false };
+	return model?.trim() ? { model, ok: true } : { ok: true };
 }
 
 /** Read the settings; a missing file is empty settings. Throws with the file's name when it is malformed. */
@@ -92,7 +96,7 @@ export function loadSettings(file: string, legacyFile?: string): Settings {
 	const data = readJsonObject(file);
 	const settings = data ? checkSettings(file, data) : {};
 	if (settings.compactionModel === undefined) {
-		const legacy = readLegacyModel(legacyFile);
+		const legacy = readLegacy(legacyFile).model;
 		if (legacy) settings.compactionModel = legacy;
 	}
 	return settings;
@@ -124,7 +128,7 @@ export function updateSettings(file: string, patch: Settings, legacyFile?: strin
 	const settings = checkSettings(file, next);
 	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`);
-	if (legacyFile && existsSync(legacyFile)) rmSync(legacyFile, { force: true });
+	if (legacyFile && existsSync(legacyFile) && readLegacy(legacyFile).ok) rmSync(legacyFile, { force: true });
 	return settings;
 }
 

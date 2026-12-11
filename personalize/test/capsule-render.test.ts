@@ -157,3 +157,67 @@ test("CapsuleRenderer caches and drops the cache when the options change", () =>
 	r.setOptions({ ...OPTS, style: "block" });
 	assert.notEqual(r.line(line), a);
 });
+
+// ---------------------------------------------------------------- review findings (2026-12-11)
+
+test("prose: brackets after inline styling stay brackets", () => {
+	const think = "38;2;150;150;170";
+	const code = "38;2;190;150;250";
+	same(`\x1b[3m\x1b[${think}mI should run \x1b[${code}mnpm test\x1b[${think}m [bar] first\x1b[39m\x1b[23m`);
+	same(fg("32", "look at \x1b[1mthis\x1b[22m [WIP] change"));
+});
+
+test("a selection ending before a label does not turn it into a capsule", () => {
+	same("\x1b[32msee \x1b[7mthe\x1b[27m [foo] here\x1b[39m");
+	same("\x1b[32msee \x1b[7mthe \x1b[27m[foo] here\x1b[39m");
+});
+
+test("deep indentation does not open the line-start rule to running text", () => {
+	same(`\x1b[32m${" ".repeat(25)}see the [foo] here\x1b[39m`);
+	same(`\x1b[32m${" ".repeat(24)}see the [foo] here\x1b[39m`);
+	// A tag at the start of an indented line still counts.
+	assert.equal(plain(capsulizeLine(`\x1b[2m${" ".repeat(30)}[tag] text\x1b[22m`, OPTS)), `${" ".repeat(30)}${L}tag${R} text`);
+});
+
+test("styling inside a label (search match, selection, cursor, hidden) keeps the brackets", () => {
+	same(fg("35", "[sk\x1b[1;7mill\x1b[22;27m]"));
+	same(fg("35", "[sk\x1b[7mill]\x1b[27m"));
+	same(fg("35", "[a\x1b[8mb\x1b[28m]"));
+});
+
+test("underlined labels (search matches, links) keep the brackets", () => {
+	same(`\x1b[4m\x1b[48;5;94m\x1b[38;5;231m[skill]\x1b[39m\x1b[49m\x1b[24m`);
+});
+
+test("an overlay composited into a label keeps the brackets and its own colors", () => {
+	const reset = "\x1b[0m\x1b]8;;\x07";
+	same(`\x1b[2m[comp${reset}\x1b[1;33mCopied!${reset}\x1b[2mmodel] 你好\x1b[22m`);
+});
+
+test("CapsuleRenderer: lines drawn every frame stay cached, lines no longer drawn are dropped", () => {
+	const r = new CapsuleRenderer(OPTS);
+	const lines = Array.from({ length: 300 }, (_, i) => fg("32", `[n${i}]`));
+	const gone = fg("32", "[gone]");
+	r.line(gone);
+	for (let frame = 0; frame < 3 * CapsuleRenderer.ROTATE_FRAMES; frame++) {
+		r.nextFrame();
+		for (const l of lines) r.line(l);
+		assert.ok(lines.every((l) => r.cached(l)), `frame ${frame}`);
+	}
+	assert.equal(r.cached(gone), false);
+});
+
+test("CapsuleRenderer: the size cap turns the cache over without nextFrame", () => {
+	const r = new CapsuleRenderer(OPTS, 100);
+	const lines = Array.from({ length: 250 }, (_, i) => fg("32", `[n${i}]`));
+	for (const l of lines) r.line(l);
+	assert.equal(r.cached(lines[0]!), false);
+	assert.equal(r.cached(lines[249]!), true);
+});
+
+test("CapsuleRenderer: lines without brackets are not cached", () => {
+	const r = new CapsuleRenderer(OPTS);
+	const line = fg("32", "plain");
+	assert.equal(r.line(line), line);
+	assert.equal(r.cached(line), false);
+});

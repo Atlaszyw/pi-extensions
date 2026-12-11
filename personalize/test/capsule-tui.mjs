@@ -69,6 +69,7 @@ function loadFeature(initial = {}) {
 	const commands = {};
 	const notes = [];
 	let settings = { ...initial };
+	const theme = { accent: VIOLET };
 	const pi = {
 		on: (event, fn) => (handlers[event] = fn),
 		registerCommand: (name, def) => (commands[name] = def),
@@ -82,13 +83,13 @@ function loadFeature(initial = {}) {
 		mode: "tui",
 		hasUI: true,
 		ui: {
-			theme: { getFgAnsi: (token) => (token === "accent" ? VIOLET : "\x1b[38;2;140;140;150m") },
+			theme: { getFgAnsi: (token) => (token === "accent" ? theme.accent : "\x1b[38;2;140;140;150m") },
 			notify: (message) => notes.push(message),
 			select: async () => undefined,
 		},
 	};
 	registerCapsule(pi, store);
-	return { handlers, commands, notes, ctx, settings: () => settings };
+	return { handlers, commands, notes, ctx, theme, settings: () => settings };
 }
 
 const frame = () => new Promise((ok) => setTimeout(ok, 60));
@@ -144,6 +145,27 @@ test("half style, and the setting comes from the store", async () => {
 	const { tui, term } = await renderWith(TuiMainScreen, feature);
 	try {
 		assert.ok(shown(term.out).includes("▐群聊▌  ▐后台进程▌"), JSON.stringify(shown(term.out)));
+	} finally {
+		await feature.handlers.session_shutdown({}, feature.ctx);
+		tui.stop();
+	}
+});
+
+test("a theme switch recolors labels without a color of their own on the next frame", async () => {
+	const feature = loadFeature();
+	const term = fakeTerminal();
+	const tui = new TuiMainScreen(term, false);
+	tui.addChild(new Text(" \x1b[1m[skill]\x1b[22m name", 0, 0));
+	tui.start();
+	try {
+		await feature.handlers.session_start({}, feature.ctx);
+		tui.requestRender(true);
+		await frame();
+		assert.ok(tui.previousLines[0].includes("48;2;180;140;250"), JSON.stringify(tui.previousLines[0]));
+		feature.theme.accent = "\x1b[38;2;40;160;90m";
+		tui.requestRender(true);
+		await frame();
+		assert.ok(tui.previousLines[0].includes("48;2;40;160;90"), JSON.stringify(tui.previousLines[0]));
 	} finally {
 		await feature.handlers.session_shutdown({}, feature.ctx);
 		tui.stop();
