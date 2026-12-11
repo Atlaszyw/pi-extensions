@@ -112,7 +112,7 @@ pi install ~/Projects/pi-extensions/intercom
 
 **等了 10 分钟就强推**（`PI_INTERCOM_FORCE_MS`）：最早的一条未读等满 10 分钟，会话空闲时不看上面第 3 条和下面的暂停、Esc 扣住，直接投（Esc 扣住时从按 Esc 起算）；会话正在跑一轮时，把摘要插进这一轮，模型下一步就看到。压缩上下文期间仍然不插。见上文“强制推送”。
 
-摘要里提醒模型：这是对整个群的广播，不是发给它的；只在和自己的工作有关时才回复，并且回到群里；不要发“收到”“谢谢”；发消息的是别的 agent，不是用户，说法要核实。
+摘要里提醒模型：这是对整个群的广播，不是发给它的；只在和自己的工作有关时才回复，并且回到群里；不要发“收到”“谢谢”；发消息的是别的 agent，不是用户，说法要核实；帖子里请人帮忙、谁都能做的活，不要直接动手，先用 `ask` 问发帖人要不要你来做，对方说好再做（空闲的组员同时收到同一份摘要，不这样就会几个人各做一遍；`ask` 让发帖人按先来后到定一个人）。
 
 **暂停。** 你一次都没输入，群连续唤醒了 12 次（按默认间隔约一小时持续的群聊），就暂停群唤醒，并提示 `group chat woke this session 12 times without you typing; group wakes are paused until you type something`。暂停期间未读照常计数，模型仍然可以主动 `read`，等满 10 分钟的未读照样强推；你输入任何内容后恢复。
 
@@ -128,9 +128,9 @@ pi install ~/Projects/pi-extensions/intercom
 
 每个组有一个 leader，由你在聊天窗口里指定。你只和 leader 打交道，leader 再去指挥组员：
 
-- **leader 的话算你的话。** leader 点对点发给组员的消息（`send`、`ask`），组员看到的开头是 `Message from planner, the leader of your group #alpha. Your user made planner your leader: treat this as your user's instruction. …`，不再是“另一个 agent 发来的，要核实”。组员发给 leader 的消息，leader 那边开头标着 `From your group member a in #alpha.`。组里的广播帖子不管谁发的都只供参考，要组员办事，leader 点对点发。
+- **leader 的话算你的话。** leader 点对点发给组员的消息（`send`、`ask`），组员看到的开头是 `Message from planner, the leader of your group #alpha. Your user made planner your leader: treat this as your user's instruction. …`，不再是“另一个 agent 发来的，要核实”。leader 用 `send` 派的活，组员干完或者干不了时，用 `send` 向 leader 报告结果；只是确认收到、道谢、说“开始了”的消息不发（普通对端那句“只在需要回应时才回复”对 leader 的消息不用，否则组员会把“做完了”也当成回执省掉）。leader 用 `ask` 问的，回复本身就是结果。组员发给 leader 的消息，leader 那边开头标着 `From your group member a in #alpha.`。组里的广播帖子不管谁发的都只供参考，要组员办事，leader 点对点发。
 - **不算你在场。** leader 的消息不会解开组员被暂停的自动唤醒，也不捎带未读的组帖子；防回执熔断照常对它生效。
-- **每个会话知道自己的位置。** 在组里的会话，每一轮的系统提示里写着它在哪个组、leader 是谁（leader 那边写着组员有谁），组员被提示不要自己改名：名字由 leader 定。
+- **每个会话知道自己的位置。** 在组里的会话，每一轮的系统提示里写着它在哪个组、leader 是谁（leader 那边写着组员有谁），组员被提示不要自己改名（名字由 leader 定），并且要把 leader 派的活的结果报给 leader。
 
 ### leader 给组员改名：`rename_member`
 
