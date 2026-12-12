@@ -35,13 +35,13 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
 ## 依赖
 
 - Python 3：各 skill 的脚本只用标准库
-- `fsdb-tool` / `vcs-coverage-tool` / `debugging-with-waveforms`：Verdi（通过 Verdi 自带的 Python NPI 读 FSDB 和 vdb）；`fsdb-class-objects` 另需 g++（首次使用时编译一个读类对象的小程序）
+- `fsdb-tool` / `vcs-coverage-tool` / `debugging-with-waveforms`：Verdi（通过 Verdi 自带的 Python NPI 读 FSDB 和 vdb）；`fsdb-class-objects`：g++ 加 Verdi 的 FsdbReader（首次使用时编译一个读类对象的小程序），不需要 license
 - `generating-behavior-checkers` 一组：slang，以及 VCS + UVM 跑 smoke
 - `dv-rampup`：可选 `pyslang`（`pip install pyslang`），有它结构和数据流分析更准
 
 ## dv-debug 的 MCP server
 
-`dv-debug/mcp/dv-debug-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、covq（覆盖率）、fsdbrc（signal.rc）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`cov_items`、`fsdb_rc` 等，共 28 个。
+`dv-debug/mcp/dv-debug-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、covq（覆盖率）、fsdbrc（signal.rc）、objq（类对象）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`cov_items`、`fsdb_rc`、`obj_value` 等，共 34 个。
 
 - 工具参数由命令行工具自己的 argparse 定义生成，调用结果和命令行完全一致；fsdbq 的后台进程照常工作：FSDB/KDB 常驻，covq 的命令也在同一个后台里运行，两者共用一个 Verdi license，只有第一次调用需要签出（约 10 秒）。
 - timeline、errors、value、sample、changes、cov_items 的输出会自动保存：`fsdb_rc` 不传输入时直接用本会话保存的结果，`cov_delta` 用两份保存的 items 表做比较，不再需要 `| tee` 或 `> file`。
