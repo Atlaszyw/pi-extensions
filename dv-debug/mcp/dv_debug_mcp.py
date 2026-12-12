@@ -43,10 +43,11 @@ SRC = {
     "fsdbq": os.path.join(SKILLS, "fsdb-tool"),
     "covq": os.path.join(SKILLS, "vcs-coverage-tool"),
     "fsdbrc": os.path.join(SKILLS, "fsdb-rc"),
+    "objq": os.path.join(SKILLS, "fsdb-class-objects"),
 }
 
 INSTRUCTIONS = """\
-FSDB waveform queries (fsdb_*), VCS coverage-database queries (cov_*) and Verdi signal.rc views (fsdb_rc) for simulation debug; read the fsdb-tool, vcs-coverage-tool and fsdb-rc skills before the first call.
+FSDB waveform queries (fsdb_*), class-object queries (obj_*, no Verdi license), VCS coverage-database queries (cov_*) and Verdi signal.rc views (fsdb_rc) for simulation debug; read the fsdb-tool, fsdb-class-objects, vcs-coverage-tool and fsdb-rc skills before the first call.
 Each tool is the command-line tool of the same name (fsdb_value = `fsdbq value`, cov_items = `covq items`, fsdb_rc = `fsdbrc`): positional words are the parameters fsdb/signals/signal/scope/vdb/log, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
 Output is TSV with a header, `#` lines are comments, `# note:` lines change how to read the result. A failed call starts with `exit N`; a `try:` line is the corrected call written as a command: map its words to parameters the same way.
 timeline, errors, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/errors/seen are not given, and cov_delta takes two saved items tables."""
@@ -80,6 +81,13 @@ DESCRIBE = {
     "cov_asserts": "Per assertion: attempts, successes, failures and a verdict (never_attempted, vacuous_only, ...).",
     "cov_delta": "Status changes between two items tables (old, new: the `# saved:` paths of two cov_items calls with the same scope/metric/el); needs no Verdi.",
     "cov_exclude": "Exclude holes, each with a reason (ids: TSV id<TAB>reason), into the flow's own exclusion file `out`; never the project's .el.",
+    "obj_info": "Time unit, begin and end time and top scopes of an FSDB, without a Verdi license (objq).",
+    "obj_list": "Class objects (UVM components, transactions) in the FSDB: object, class, uvm_path, born; no Verdi license needed.",
+    "obj_fields": "All fields of one class object at a time `at`; no Verdi license needed.",
+    "obj_value": "Values of class-object fields (and RTL signals) at one time `at`, following handles; no Verdi license needed.",
+    "obj_changes": "Every change of class-object fields (and RTL signals) in a window (begin/end), in time order; no Verdi license needed.",
+    "obj_find": "First time (or every time with all) a class-object field or RTL signal equals a value (eq); no Verdi license needed.",
+    "obj_sample": "Clock-by-clock table of class-object fields and RTL signals: the value just BEFORE each rising edge of clk (an RTL clock signal); no Verdi license needed.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
 
@@ -91,6 +99,8 @@ SAVED = {"timeline": "timeline", "errors": "errors", "value": "seen", "sample": 
 EXIT_MEANING = {
     "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "KDB or class-object helper unavailable",
               4: "license, FSDB file or tool failure"},
+    "objq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "class-object helper unavailable",
+             4: "FSDB file or tool failure"},
     "covq": {1: "usage", 2: "not found (vdb, test, scope or id)", 3: "Verdi/pynpi unavailable"},
     "fsdbrc": {1: "an input or option is wrong", 4: "fsdbrc failed"},
 }
@@ -206,6 +216,7 @@ def build_tools():
     core = load("fsdbq_core", os.path.join(SRC["fsdbq"], "fsdbq_core.py"))
     covq = load("covq", os.path.join(SRC["covq"], "covq.py"))
     fsdbrc = load("fsdbrc", os.path.join(SRC["fsdbrc"], "fsdbrc.py"))
+    objq = load("objq", os.path.join(SRC["objq"], "objq.py"))
     tools = OrderedDict()
 
     def add(t):
@@ -229,6 +240,9 @@ def build_tools():
         ann = dict(WRITES, idempotentHint=False) if cmd == "exclude" else READ_ONLY
         saved = "items" if cmd == "items" else None  # cov_delta compares two saved items tables
         add(Tool(name, "covq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), ann, saved))
+    for cmd, (sp, hlp) in subparsers(objq.build_parser()).items():
+        name = "obj_" + cmd
+        add(Tool(name, "objq", [cmd], params_of(sp, None, {"obj": "object"}), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
     rc_params = params_of(fsdbrc.build_parser())
     for p in rc_params:
         if p.name in ("timeline", "errors", "seen", "out"):

@@ -1,4 +1,4 @@
-// Registers the dv-debug MCP server (fsdbq, covq and fsdbrc as tools) for every
+// Registers the dv-debug MCP server (fsdbq, objq, covq and fsdbrc as tools) for every
 // session. Set DV_DEBUG_MCP=0 to leave it out. An mcp.json entry named
 // "dv-debug" takes precedence, e.g. to run the server on another host over ssh.
 import { dirname, join } from "node:path";
@@ -16,6 +16,6 @@ export default function (pi: ExtensionAPI) {
 		// fsdbq sends progress while a long query runs; this caps a silent one.
 		timeout: 600,
 		description:
-			"Simulation debug: FSDB waveform queries (fsdb_*), VCS coverage database queries (cov_*), Verdi signal.rc views (fsdb_rc)",
+			"Simulation debug: FSDB waveform queries (fsdb_*), class objects without a license (obj_*), VCS coverage database queries (cov_*), Verdi signal.rc views (fsdb_rc)",
 	});
 }

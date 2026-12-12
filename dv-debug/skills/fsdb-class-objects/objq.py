@@ -36,12 +36,13 @@ import signal
 import sys
 import traceback
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:  # loaded by path (the MCP server), not run as a script
+    sys.path.insert(0, HERE)
 from fsdbobj_client import FsdbOpenError, Helper, ObjUnavailable  # puts fsdbq_core on the path
 
 import fsdbq_core as core  # noqa: E402
 from fsdbq_core import EXIT_ENV, EXIT_NO_DEP, EXIT_NOT_FOUND, EXIT_USAGE, QError, emit  # noqa: E402
-
-HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ---------------------------------------------------------------- command line
 

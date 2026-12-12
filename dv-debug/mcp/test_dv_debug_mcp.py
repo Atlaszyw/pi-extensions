@@ -116,7 +116,7 @@ class ServerTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="dvmcp.")
         tools = os.path.join(self.tmp, "tools")
         os.mkdir(tools)
-        for name in ("fsdbq", "covq", "fsdbrc"):
+        for name in ("fsdbq", "covq", "fsdbrc", "objq"):
             path = os.path.join(tools, name)
             with open(path, "w") as f:
                 f.write(FAKE.replace("/usr/bin/env python3", sys.executable, 1))
@@ -146,7 +146,7 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 35)
         v = tools["fsdb_value"]["inputSchema"]
         self.assertEqual(v["required"], ["fsdb", "signals"])
         self.assertNotIn("begin", v["properties"])  # value uses no window
@@ -158,6 +158,13 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(tools["cov_items"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools["cov_exclude"]["annotations"]["readOnlyHint"])
         self.assertNotIn("fsdb_rc_removed", tools)
+        o = tools["obj_fields"]["inputSchema"]
+        self.assertEqual(o["required"], ["fsdb", "object"])
+        self.assertEqual(o["properties"]["object"]["type"], "string")
+        self.assertIn("signals", tools["obj_value"]["inputSchema"]["properties"])
+        self.assertIn("clk", tools["obj_sample"]["inputSchema"]["required"])
+        self.assertTrue(tools["obj_info"]["annotations"]["readOnlyHint"])
+        self.assertIn("license", tools["obj_info"]["description"])
         for t in tools.values():
             self.assertTrue(t["description"], t["name"])
 
@@ -181,6 +188,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(words(r)["argv"], ["timeline", "F", "tb.q", "--follow=tb.a", "--stop=tb.b", "--stop=tb.c"])
         r = self.c.call("fsdb_daemon", {"action": "stop"})
         self.assertEqual(words(r)["argv"], ["daemon", "stop"])
+
+    def test_obj_call_argv(self):
+        r = self.c.call("obj_value", {"fsdb": "u.fsdb", "signals": ["my_sb@1.x"], "at": "25000ps"})
+        self.assertFalse(r["isError"], text(r))
+        w = words(r)
+        self.assertEqual(w["argv"], ["value", "u.fsdb", "my_sb@1.x", "--at=25000ps"])
+        self.assertEqual(w["prog"], "objq")
+        self.assertNotIn("# saved", text(r))
 
     def test_saved_outputs_feed_fsdb_rc(self):
         def call(name, args, cwd=None):
@@ -311,6 +326,7 @@ class RealParserTest(unittest.TestCase):
         cls.core = load("fsdbq_core_t", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
         cls.covq = load("covq_t", os.path.join(SKILLS, "vcs-coverage-tool", "covq.py"))
         cls.fsdbrc = load("fsdbrc_t", os.path.join(SKILLS, "fsdb-rc", "fsdbrc.py"))
+        cls.objq = load("objq_t", os.path.join(SKILLS, "fsdb-class-objects", "objq.py"))
 
     SAMPLE = {"at": "100ns", "begin": "-2cyc", "end": "+3cyc", "when": "tb.v && tb.r", "eq": "16'h97d1",
               "fsdb": "novas.fsdb", "log": "run.log", "vdb": "simv.vdb", "tests": "t1,t2", "metric": "line,branch"}
@@ -332,6 +348,8 @@ class RealParserTest(unittest.TestCase):
     def parse(self, tool, argv):
         if tool.family == "fsdbq":
             return self.core.parse_argv(argv)
+        if tool.family == "objq":
+            return self.objq.parse_argv(argv)
         if tool.family == "covq":
             return self.covq.build_parser().parse_args(argv)
         return self.fsdbrc.build_parser().parse_args(argv)
@@ -361,6 +379,8 @@ class RealParserTest(unittest.TestCase):
     def _actions(self, tool):
         if tool.family == "fsdbq":
             p = self.core.build_parser()
+        elif tool.family == "objq":
+            p = self.objq.build_parser()
         elif tool.family == "covq":
             p = self.covq.build_parser()
         else:
