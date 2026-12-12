@@ -337,7 +337,8 @@ class HelperEdges(object):
 def clock_edges(ctx, a):
     """HelperEdges of --clk, None without it. --clk is a 1-bit RTL signal
     (fsdbobj knows it from the start: _run passes it as --sig): a class
-    object field or a wider signal exits 1, a name not in the FSDB 2."""
+    object field, a wider signal or a real or string variable exits 1, a
+    name not in the FSDB 2."""
     name = getattr(a, "clk", None)
     if not name:
         return None
@@ -346,8 +347,9 @@ def clock_edges(ctx, a):
     sig = ctx.helper.sig(name)
     if sig is None:
         raise QError(EXIT_NOT_FOUND, "signal not found: %s" % name)
-    if sig.width != 1:
-        raise QError(EXIT_USAGE, "--clk must be a 1-bit signal: %s is %d bits" % (name, sig.width))
+    if sig.kind != "vec" or sig.width != 1:
+        what = "%d bits" % sig.width if sig.kind == "vec" else "a %s variable" % sig.kind
+        raise QError(EXIT_USAGE, "--clk must be a 1-bit signal: %s is %s" % (name, what))
     return HelperEdges(ctx.helper, sig.idcode)
 
 

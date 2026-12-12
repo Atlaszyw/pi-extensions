@@ -33,7 +33,7 @@ def write_fake_helper(path):
 DATA = {
     "info": [["unit", "1ps"], ["begin", "0"], ["end", "160000"], ["top", "tb_top"],
              ["top", "$object_root"]],
-    "sig": [["tb_top.clk", "9", "vec", "1"]],
+    "sig": [["tb_top.clk", "9", "vec", "1"], ["tb_top.r", "30", "real", "-"]],
     "objects": [["my_sb@1", "$unit.my_sb", "25", "5000"], ["my_item@2", "$unit.my_item", "3", "-"]],
     "index": {"my_sb@1": [["my_sb@1", "$unit.my_sb", "match_cnt", "7", "vec", "32"],
                           ["my_sb@1", "$unit.my_sb", "last", "8", "handle", "-"]]},
@@ -81,9 +81,18 @@ class TestHelper(unittest.TestCase):
                          C.Info("1ps", 0, 160000, ["tb_top", "$object_root"]))
 
     def test_sig(self):
-        h = self.helper_for(sigs=["tb_top.clk", "no.such"])
+        h = self.helper_for(sigs=["tb_top.clk", "no.such", "tb_top.r"])
         self.assertEqual(h.sig("tb_top.clk"), C.SigInfo(9, "vec", 1))
         self.assertIsNone(h.sig("no.such"))
+        self.assertEqual(h.sig("tb_top.r"), C.SigInfo(30, "real", 0))  # width '-': not a vector
+
+    def test_info_missing_key(self):
+        """A reply without unit, begin or end is a helper failure, not an internal error."""
+        self.write(dict(DATA, info=[["begin", "0"], ["end", "160000"], ["top", "tb_top"]]))
+        with self.assertRaises(C.ObjUnavailable) as cm:
+            self.helper_for().info()
+        self.assertEqual(cm.exception.short, "fsdbobj info failed")
+        self.assertIn("bad reply", cm.exception.text)
 
     def test_objects_index_uvm(self):
         h = self.helper_for()
@@ -234,7 +243,8 @@ OBJ_DATA = {
     "info": [["unit", "1ps"], ["begin", "0"], ["end", "40000"], ["top", "tb_top"],
              ["top", "$object_root"]],
     "sig": [["tb_top.clk", "9", "vec", "1"], ["tb_top.clk2", "21", "vec", "1"],
-            ["tb_top.bus", "20", "vec", "8"]],
+            ["tb_top.bus", "20", "vec", "8"], ["tb_top.r", "30", "real", "-"],
+            ["tb_top.s", "31", "string", "-"]],
     "objects": [["my_sb@1", "$unit.my_sb", "25", "0"],
                 ["my_item@2", "$unit.my_item", "26", "10000"],
                 ["my_item@3", "$unit.my_item", "26", "20000"],
@@ -580,6 +590,13 @@ class TestCommands(unittest.TestCase):
                                                      " tb_top.bus is 8 bits"))
         rc, out, err = self.objq("sample", "F", "--clk", "no.clk", "my_sb@1.match_cnt")
         self.assertEqual((rc, out, err[0]), (2, [], "objq sample: error: signal not found: no.clk"))
+        # a real or string RTL variable has no width ('-'): exit 1, not a helper failure
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "@0", "--clk", "tb_top.r")
+        self.assertEqual((rc, out, err), (1, [], ["objq value: error: --clk must be a 1-bit signal:"
+                                                  " tb_top.r is a real variable"]))
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.s", "my_sb@1.match_cnt")
+        self.assertEqual((rc, out, err), (1, [], ["objq sample: error: --clk must be a 1-bit signal:"
+                                                  " tb_top.s is a string variable"]))
         rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "@0", "--clk", "no.clk")
         self.assertEqual((rc, err[0]), (2, "objq value: error: signal not found: no.clk"))
 

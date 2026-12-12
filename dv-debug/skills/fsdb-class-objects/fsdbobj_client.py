@@ -19,7 +19,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 from fsdbq_core import EdgeShort  # noqa: E402,F401  (raised by Helper.edge)
 
 Info = collections.namedtuple("Info", "unit begin end tops")
-SigInfo = collections.namedtuple("SigInfo", "idcode kind width")
+SigInfo = collections.namedtuple("SigInfo", "idcode kind width")  # 0: not a vector
 ObjRow = collections.namedtuple("ObjRow", "name cls nfields born")  # born: int or None
 FieldRow = collections.namedtuple("FieldRow", "obj cls field idcode kind width")  # 0: not a vector
 UvmRow = collections.namedtuple("UvmRow", "obj cls path")
@@ -195,7 +195,7 @@ class Helper(object):
     def _parse(self, what, rows, fn):
         try:
             return [fn(r) for r in rows]
-        except (ValueError, IndexError):
+        except (ValueError, LookupError):  # LookupError: IndexError, a missing key
             short = "fsdbobj %s failed" % what
             raise ObjUnavailable(
                 "%s%s: bad reply: %r\n" % (self._stderr(), short, rows[:3]), short
@@ -221,7 +221,7 @@ class Helper(object):
             for r in self._parse("sig", rows, lambda r: r):
                 if len(r) >= 4:
                     self._sigs[r[0]] = self._parse(
-                        "sig", [r], lambda r: SigInfo(int(r[1]), r[2], int(r[3]))
+                        "sig", [r], lambda r: SigInfo(int(r[1]), r[2], 0 if r[3] == "-" else int(r[3]))
                     )[0]
         return self._sigs.get(name)
 
