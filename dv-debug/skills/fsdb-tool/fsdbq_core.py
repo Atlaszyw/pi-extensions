@@ -20,7 +20,7 @@ import traceback
 EXIT_OK = 0  # success, also when nothing matched
 EXIT_USAGE = 1  # the command is written wrong: fix it as stderr says
 EXIT_NOT_FOUND = 2  # a name is not in the FSDB
-EXIT_NO_DEP = 3  # KDB, or the fsdbobj helper, unavailable
+EXIT_NO_DEP = 3  # KDB unavailable (objq: the fsdbobj helper)
 EXIT_ENV = 4  # license, FSDB file, server or internal failure
 EXIT_UNRESOLVED = 5  # rc_verify only: names Verdi could not resolve
 
@@ -37,11 +37,7 @@ EXIT_DOC = [
         "use a `did you mean:` name; none close: the signal was not dumped "
         "(debugging-with-waveforms `preparing-dumps.md`)",
     ),
-    (
-        3,
-        "KDB, or the class-object helper, is unavailable",
-        "`preparing-dumps.md` / fsdb-class-objects",
-    ),
+    (3, "KDB is unavailable", "`preparing-dumps.md`"),
     (
         4,
         "license, FSDB file or tool failure",
@@ -766,7 +762,6 @@ COLS = {
         "longest_stall_end",
         "pending_at_end",
     ],
-    "objs": ["object", "class", "uvm_path", "born", "fields", "field", "width", "value"],
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "fanin": ["time", "rel", "signal", "value", "role", "file:line"],
@@ -817,7 +812,7 @@ def comment(text):
 
 def notes_text():
     """The '# note:' lines alone: a failed command appends them to its stderr
-    block, since a hint (e.g. class objects unavailable) may explain the error."""
+    block, since a hint (e.g. not an RTL name) may explain the error."""
     return "".join(ln.replace("\t", " ") + "\n" for ln in _HEAD["notes"])
 
 
@@ -839,7 +834,7 @@ USAGE = {
     "xscan": "fsdbq xscan FSDB SCOPE @T [--clk C] [--rel cyc|time|none] [--depth N] [--bin] [--max N]",
     "last-activity": "fsdbq last-activity FSDB SCOPE [@T] [--depth N | --recursive] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
     "hs": "fsdbq hs FSDB --clk C --valid V --ready R [@T] [-b T] [-e T] [--rel cyc|time|none]",
-    "objs": "fsdbq objs FSDB [OBJ @T] [--class TEXT] [--grep TEXT] [-b T] [-e T] [--clk C] [--bin] [--max N]",
+    "objs": "fsdbq objs ...  (removed: objq reads class objects, see the fsdb-class-objects skill)",
     "drivers": "fsdbq drivers FSDB SIG... [--kdb DIR] [--max N]",
     "loads": "fsdbq loads FSDB SIG... [--kdb DIR] [--max N]",
     "fanin": "fsdbq fanin FSDB SIG [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
@@ -865,7 +860,6 @@ USES = {  # the common options each FSDB command uses
     "xscan": ["--max", "--bin", "--clk", "--at", "--rel"],
     "last-activity": ["--max", "--bin", "--clk", "--at", "--rel"],
     "hs": ["--clk", "--at", "-b", "-e", "--rel"],
-    "objs": ["--max", "--bin", "--clk", "--at", "-b", "-e"],
     "drivers": ["--max", "--kdb"],
     "loads": ["--max", "--kdb"],
     "path": ["--max", "--kdb"],
@@ -890,7 +884,6 @@ EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
     "xscan": ["fsdbq xscan F tb_top.dut @2095000ps-1ps"],
     "last-activity": ["fsdbq last-activity F tb_top.dut --depth 1"],
     "hs": ["fsdbq hs F --clk tb_top.clk --valid tb_top.dut.v --ready tb_top.dut.r"],
-    "objs": ["fsdbq objs F --class my_item", "fsdbq objs F my_sb@1 @25000ps"],
     "drivers": ["fsdbq drivers F tb_top.dut.a"],
     "loads": ["fsdbq loads F tb_top.dut.a"],
     "fanin": ["fsdbq fanin F tb_top.dut.a -b 1us -e 2us"],
@@ -1028,7 +1021,7 @@ def build_parser(description=None):
     sp = add(
         "objs",
         [fcommon],
-        help="class objects (object, class, uvm_path, born); OBJ @T: its fields",
+        help="removed: objq reads class objects (no license); exits 1 with the objq command",
     )
     sp.add_argument("items", nargs="*", metavar="OBJ")
     sp.add_argument("--class", dest="cls", help="substring of the class scope")
@@ -1174,6 +1167,47 @@ def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
         words += ["--errors", err_tsv]
     tries.append(" ".join([fsdbrc_prog] + [shell_quote(w) for w in words]))
     return QError(EXIT_USAGE, msg, tries=tries)
+
+
+_OBJ_NAME = re.compile(r"@\d+\.")  # <obj>@<n>.<field>, [<pkg>::]: a class object field
+_OBJQ_SAME = ("value", "changes", "find", "sample")  # objq takes these words as they are
+
+
+def obj_migration(a, argv, fsdbq_prog, objq_prog):
+    """Class objects moved to objq, which needs no license: `fsdbq objs ...`
+    or a class object field among the names a reads -> QError (exit 1), else
+    None. Only the arguments are looked at, so it runs before the license is
+    checked out. try: is the objq command when objq answers the same request
+    (objs: list, or fields of OBJ @T; value/changes/find/sample when every
+    name but --clk is an object field: the same words). The signature is
+    rc_migration's; no rule here needs fsdbq_prog."""
+    if a.cmd == "objs":
+        if a.items and a.at:
+            words = ["fields", a.fsdb, a.items[0], "@" + a.at.lstrip("@")]
+        else:
+            words = ["list", a.fsdb]
+            for opt, v in (("--class", a.cls), ("--grep", a.grep), ("-b", a.b), ("-e", a.e)):
+                if v is not None:
+                    words += [opt, v]
+        return QError(EXIT_USAGE, "class objects moved to objq (no license)",
+                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in words])])
+    names = []
+    for attr in ("items", "sigs", "sig", "valid", "ready"):
+        v = getattr(a, attr, None)
+        names += [v] if isinstance(v, str) else (v or [])
+    when = getattr(a, "when", None)
+    if when and _OBJ_NAME.search(when):  # an RTL-only --when is left to the command
+        names += When(when).names
+    clk = getattr(a, "clk", None)
+    objs = [n for n in names + ([clk] if clk else []) if _OBJ_NAME.search(n)]
+    if not objs:
+        return None
+    if a.cmd not in _OBJQ_SAME:
+        return QError(EXIT_USAGE, "class object field has no RTL driver: %s (objq reads class objects)" % objs[0])
+    if all(_OBJ_NAME.search(n) for n in names):
+        return QError(EXIT_USAGE, "class object fields moved to objq (no license): %s" % objs[0],
+                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in argv])])
+    return QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % objs[0])
 
 
 def _subparsers(p):

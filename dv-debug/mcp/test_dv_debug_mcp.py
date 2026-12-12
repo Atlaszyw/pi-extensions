@@ -141,12 +141,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.init["serverInfo"]["name"], "dv-debug")
         self.assertIn("tools", self.init["capabilities"])
         self.assertTrue(self.init["instructions"].startswith("FSDB waveform queries"))
+        self.assertIn("obj_value = `objq value`", self.init["instructions"])
         other = self.c.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}})
         self.assertEqual(other["result"]["protocolVersion"], mcp.PROTOCOLS[0])
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 35)
+        self.assertEqual(len(tools), 34)
+        self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
+        self.assertEqual(mcp.EXIT_MEANING["fsdbq"][3], "KDB unavailable")
         v = tools["fsdb_value"]["inputSchema"]
         self.assertEqual(v["required"], ["fsdb", "signals"])
         self.assertNotIn("begin", v["properties"])  # value uses no window

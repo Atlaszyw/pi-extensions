@@ -1,14 +1,11 @@
-// fsdbobj: list the SystemVerilog class objects stored in an FSDB and print
-// the value changes of their fields, using Synopsys FsdbReader (no license).
+// fsdbobj: the SystemVerilog class objects stored in an FSDB and the value
+// changes of their fields, using Synopsys FsdbReader (no license); objq's helper.
 //
-//   fsdbobj index F         object  class  field  idcode  kind  width
-//   fsdbobj vc F ID...      idcode  time  value      (ID "-": read idcodes from stdin)
 //   fsdbobj serve F [--sig NAME]...
 //
-// index and vc print TSV with a header on stdout; errors go to stderr. An FSDB
-// that cannot be opened exits 1; bad usage or an idcode not in the FSDB exits 2.
 // serve reads the tree once and then answers requests, one per stdin line,
 // until stdin closes (exit 0); the requests are described at serve() below.
+// Errors go to stderr: an FSDB that cannot be opened exits 1, bad usage 2.
 // Build with build_fsdbobj.sh.
 //
 // Objects live under the $object_root scope: an OBJECT_BEGIN callback (its
@@ -49,7 +46,6 @@ struct Sig {
 };
 
 struct Tree {
-    bool collect_fields;
     std::string path;              // the enclosing scopes, joined with '.'
     std::vector<size_t> path_len;  // path's length before each enclosing scope
     int group_depth;               // inside a struct, array or record
@@ -59,7 +55,7 @@ struct Tree {
     std::vector<unsigned char> seen;  // per idcode: SEEN_* flags
     std::vector<std::string> tops;    // top-level scopes FsdbReader does not hide
     std::map<std::string, Sig> sigs;  // serve --sig names
-    Tree() : collect_fields(false), group_depth(0), in_object(false) {}
+    Tree() : group_depth(0), in_object(false) {}
 };
 
 const char OBJECT_ROOT[] = "$object_root.";
@@ -146,7 +142,7 @@ bool_T tree_cb(fsdbTreeCBType type, void *client, void *data) {
         if (id < 0) break;
         if ((size_t)id >= t->seen.size()) t->seen.resize(id + 1, 0);
         t->seen[id] |= t->in_object ? SEEN_IN_OBJECT : SEEN_OUTSIDE;
-        if (t->in_object && t->collect_fields) {
+        if (t->in_object) {
             Field f;
             f.object = t->object;
             f.cls = t->cls;
@@ -229,37 +225,6 @@ void put_field(FILE *out, const Field &f) {
             (long long)f.id, f.kind);
     if (f.width) fprintf(out, "%d\n", f.width);
     else fputs("-\n", out);
-}
-
-int cmd_index(FILE *out, const Tree &t) {
-    fputs("object\tclass\tfield\tidcode\tkind\twidth\n", out);
-    for (size_t i = 0; i < t.fields.size(); i++) put_field(out, t.fields[i]);
-    return 0;
-}
-
-int cmd_vc(FILE *out, ffrObject *fsdb, const Tree &t, const std::vector<fsdbVarIdcode> &ids) {
-    for (size_t i = 0; i < ids.size(); i++) fsdb->ffrAddToSignalList(ids[i]);
-    fsdb->ffrLoadSignals();
-    fputs("idcode\ttime\tvalue\n", out);
-    for (size_t i = 0; i < ids.size(); i++) {
-        fsdbVarIdcode id = ids[i];
-        bool indirect = is_indirect(t, id);
-        ffrVCTrvsHdl h = fsdb->ffrCreateVCTraverseHandle(id);
-        if (!h) continue;
-        if (h->ffrHasIncoreVC()) {
-            do {
-                fsdbTag64 tag;
-                h->ffrGetXTag(&tag);
-                const byte_T *p = vc_value(h, indirect);
-                fprintf(out, "%lld\t%llu\t", (long long)id,
-                        ((unsigned long long)tag.H << 32) | tag.L);
-                if (p) put_value(out, h, p);
-                fputc('\n', out);
-            } while (h->ffrGotoNextVC() == FSDB_RC_SUCCESS);
-        }
-        h->ffrFree();
-    }
-    return 0;
 }
 
 bool parse_id(const char *s, fsdbVarIdcode *id) {
@@ -605,13 +570,15 @@ const struct {
 // Each request is one stdin line of TAB-separated words; the reply is zero or
 // more lines of TAB-separated words, then a line holding only ".". A request
 // that cannot be answered gets one line "!<TAB>message" before the ".", and
-// the next request is served as usual. Times are FSDB ticks, (H << 32) | L;
-// values print as in fsdbobj vc.
+// the next request is served as usual. Times are FSDB ticks, (H << 32) | L.
+// Values: a bit string (01xz) for a vector, %.17g for a real, the text
+// (escaped: \\, \t, \n) of a string or handle.
 //   info                  unit U, begin T, end T, then top NAME per top-level scope
 //   sig                   NAME IDCODE KIND WIDTH|- (or NAME -) per --sig NAME
 //   objects CLASS|- 0|1   OBJECT CLASS NFIELDS BORN|- for the objects whose class
 //                         contains CLASS; BORN (with 1): earliest change of its own fields
-//   index OBJECT...       OBJECT CLASS FIELD IDCODE KIND WIDTH|-, as fsdbobj index
+//   index OBJECT...       OBJECT CLASS FIELD IDCODE KIND WIDTH|- for each field of
+//                         the objects with that FSDB name
 //   uvm                   OBJECT CLASS M_NAME for the objects with m_name and m_parent
 //   vc T0 T1 IDCODE...    IDCODE TIME VALUE: the value in effect at T0, then each
 //                         change in (T0, T1]
@@ -648,49 +615,22 @@ int serve(FILE *out, ffrObject *fsdb, const Tree &t, const std::vector<std::stri
 }
 
 int usage() {
-    fputs("usage: fsdbobj index FSDB\n"
-          "       fsdbobj vc FSDB IDCODE... | -\n"
-          "       fsdbobj serve FSDB [--sig NAME]...\n",
-          stderr);
+    fputs("usage: fsdbobj serve FSDB [--sig NAME]...\n", stderr);
     return 2;
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc < 3) return usage();
-    std::string cmd = argv[1];
+    if (argc < 3 || strcmp(argv[1], "serve") != 0) return usage();
     std::vector<std::string> sig_names;
-    if (cmd == "serve") {
-        for (int i = 3; i < argc; i += 2) {
-            if (strcmp(argv[i], "--sig") != 0 || i + 1 == argc) return usage();
-            sig_names.push_back(argv[i + 1]);
-        }
-    } else if (!(cmd == "index" || (cmd == "vc" && argc >= 4))) {
-        return usage();
-    }
-
-    std::vector<std::string> words;
-    if (cmd == "vc") {
-        if (argc == 4 && strcmp(argv[3], "-") == 0) {
-            char buf[64];
-            while (scanf("%63s", buf) == 1) words.push_back(buf);
-        } else {
-            for (int i = 3; i < argc; i++) words.push_back(argv[i]);
-        }
-    }
-    std::vector<fsdbVarIdcode> ids;
-    for (size_t i = 0; i < words.size(); i++) {
-        fsdbVarIdcode id;
-        if (!parse_id(words[i].c_str(), &id)) {
-            fprintf(stderr, "fsdbobj: bad idcode %s\n", words[i].c_str());
-            return 2;
-        }
-        ids.push_back(id);
+    for (int i = 3; i < argc; i += 2) {
+        if (strcmp(argv[i], "--sig") != 0 || i + 1 == argc) return usage();
+        sig_names.push_back(argv[i + 1]);
     }
 
     // FsdbReader prints its banner on stdout: keep the real stdout for the
-    // TSV and point file descriptor 1 at stderr for everything else.
+    // replies and point file descriptor 1 at stderr for everything else.
     fflush(stdout);
     int out_fd = dup(1);
     FILE *out = out_fd >= 0 ? fdopen(out_fd, "w") : NULL;
@@ -706,27 +646,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     Tree t;
-    t.collect_fields = cmd != "vc";
     for (size_t i = 0; i < sig_names.size(); i++) t.sigs[sig_names[i]] = Sig();
     fsdb->ffrSetTreeCBFunc(tree_cb, &t);
     fsdb->ffrReadScopeVarTree();
 
-    int rc;
-    if (cmd == "index") {
-        rc = cmd_index(out, t);
-    } else if (cmd == "serve") {
-        rc = serve(out, fsdb, t, sig_names);
-    } else {
-        fsdbVarIdcode max_id = fsdb->ffrGetMaxVarIdcode();
-        rc = 0;
-        for (size_t i = 0; i < ids.size(); i++) {
-            if (ids[i] > max_id) {
-                fprintf(stderr, "fsdbobj: no idcode %lld in %s\n", (long long)ids[i], path);
-                rc = 2;
-            }
-        }
-        if (rc == 0) rc = cmd_vc(out, fsdb, t, ids);
-    }
+    int rc = serve(out, fsdb, t, sig_names);
     fsdb->ffrClose();
     if (fclose(out) != 0) rc = 1;
     return rc;

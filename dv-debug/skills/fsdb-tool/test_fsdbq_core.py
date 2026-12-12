@@ -392,14 +392,14 @@ class TestCommon(unittest.TestCase):
 
     def test_every_fsdb_command_takes_common(self):
         for cmd in C.USES:
-            argv = [cmd, "f"] + (["x"] if cmd not in ("info", "scopes", "objs", "hs") else [])
+            argv = [cmd, "f"] + (["x"] if cmd not in ("info", "scopes", "hs") else [])
             argv += ["--valid", "v", "--ready", "r"] if cmd == "hs" else []
             a = C.parse_argv(argv + ["--max", "1", "--bin", "--clk", "c", "@1ns", "-b", "0", "-e", "1ns", "--rel", "time", "--kdb", "k"])
             self.assertEqual(a.cmd, cmd)
 
     def test_examples_parse(self):
         import shlex
-        self.assertEqual(sorted(C.EXAMPLES), sorted(set(C.USAGE) - set(["rc"])))
+        self.assertEqual(sorted(C.EXAMPLES), sorted(set(C.USAGE) - set(["rc", "objs"])))  # removed
         for cmd, exs in C.EXAMPLES.items():
             self.assertTrue(1 <= len(exs) <= 2, cmd)
             for ex in exs:
@@ -419,6 +419,46 @@ class TestCommon(unittest.TestCase):
         e = C.rc_migration(["rc", "f.fsdb", "--verify", "s.rc"], "fsdbq", "fsdbrc")
         self.assertIn("rc --verify is gone", e.msg)
         self.assertEqual(e.tries, [])
+
+    def test_obj_migration(self):
+        def mig(argv, objq="objq"):
+            return C.obj_migration(C.parse_argv(argv), argv, "fsdbq", objq)
+
+        e = mig(["objs", "u.fsdb", "--class", "my_item"])
+        self.assertEqual((e.code, e.msg), (1, "class objects moved to objq (no license)"))
+        self.assertEqual(e.tries, ["objq list u.fsdb --class my_item"])
+        e = mig(["objs", "u.fsdb", "--grep", "env.sb", "-b", "15ns", "-e", "25ns", "--max", "5"])
+        self.assertEqual(e.tries, ["objq list u.fsdb --grep env.sb -b 15ns -e 25ns"])
+        e = mig(["objs", "u.fsdb", "my_sb@1", "@25000ps", "--class", "x"])
+        self.assertEqual(e.tries, ["objq fields u.fsdb my_sb@1 @25000ps"])
+        self.assertEqual(mig(["objs", "u.fsdb", "my_sb@1", "--at", "25ns"]).tries, ["objq fields u.fsdb my_sb@1 @25ns"])
+        self.assertEqual(mig(["objs", "u.fsdb", "my_sb@1"]).tries, ["objq list u.fsdb"])  # no @T: no fields
+        # value/changes/find/sample of object fields only: the same words for objq
+        e = mig(["value", "u.fsdb", "my_sb@1.cnt", "@25000ps"])
+        self.assertEqual((e.code, e.msg), (1, "class object fields moved to objq (no license): my_sb@1.cnt"))
+        self.assertEqual(e.tries, ["objq value u.fsdb my_sb@1.cnt @25000ps"])
+        e = mig(["sample", "u.fsdb", "--clk", "tb.clk", "--when", "my_sb@1.n == 3", "my_item@3.d"], "/t/objq")
+        self.assertEqual(e.tries, ["/t/objq sample u.fsdb --clk tb.clk --when 'my_sb@1.n == 3' my_item@3.d"])
+        self.assertEqual(mig(["find", "u.fsdb", "pa::item@1.v", "--eq", "3"]).tries, ["objq find u.fsdb pa::item@1.v --eq 3"])
+        # RTL signals mixed with object fields (--clk and --when names count): two tools, no try
+        for argv, obj in ((["value", "u.fsdb", "tb.a", "my_sb@1.cnt", "@1ns"], "my_sb@1.cnt"),
+                          (["changes", "u.fsdb", "tb.a", "--clk", "my_sb@1.c"], "my_sb@1.c"),
+                          (["sample", "u.fsdb", "--clk", "tb.clk", "--when", "my_sb@1.n == 3", "tb.d"], "my_sb@1.n")):
+            e = mig(argv)
+            self.assertEqual((e.code, e.msg, e.tries),
+                             (1, "read RTL signals with fsdbq and class object fields with objq: " + obj, []), argv)
+        # every other command reads RTL only
+        for argv, obj in ((["drivers", "u.fsdb", "my_sb@1.cnt"], "my_sb@1.cnt"),
+                          (["timeline", "u.fsdb", "my_sb@1.cnt", "@1ns", "--clk", "tb.clk"], "my_sb@1.cnt"),
+                          (["hs", "u.fsdb", "--clk", "tb.clk", "--valid", "my_sb@1.v", "--ready", "tb.r"], "my_sb@1.v")):
+            e = mig(argv)
+            self.assertEqual((e.code, e.msg, e.tries),
+                             (1, "class object field has no RTL driver: %s (objq reads class objects)" % obj, []), argv)
+        self.assertTrue(mig(["drivers", "u.fsdb", "my_sb@1.cnt"]).msg.startswith("class object field has no RTL driver"))
+        self.assertIsNone(mig(["value", "u.fsdb", "tb.a", "@1ns"]))
+        self.assertIsNone(mig(["value", "u.fsdb", "uvm_test_top.env.sb.cnt", "@1ns"]))  # not found, with a note
+        self.assertIsNone(mig(["sample", "u.fsdb", "--clk", "tb.clk", "--when", "tb.v == 'h3", "tb.d"]))
+        self.assertIsNone(mig(["info", "u.fsdb"]))
 
     def test_help_has_examples(self):
         self.assertIn("examples:\n  fsdbq drivers F ", help_text("drivers"))

@@ -2,10 +2,11 @@
 """The skill docs say exactly what the tools do (spec 10.2). Runs locally
 (no Verdi): python3 skills/fsdb-tool/test_skill_docs.py
 
-1. every fsdbq / fsdbrc command template in the docs parses with the real
-   command-line definition (placeholders filled with sample values);
+1. every fsdbq / objq / fsdbrc command template in the docs parses with the
+   real command-line definition (placeholders filled with sample values);
 2. the exit-code table in fsdb-tool's SKILL.md is fsdbq_core's, verbatim;
-3. column names the docs cite exist in that command's header (fsdbq_core.COLS);
+3. column names the docs cite exist in that command's header (fsdbq_core.COLS,
+   objq.COLS for 'objq <cmd>');
 4. quoted tool texts ('# note:', 'try:', ...) exist in the tool sources;
 plus STALE: wording of behavior that no longer exists.
 """
@@ -27,8 +28,13 @@ if os.path.isfile(os.path.join(RC_DIR, "fsdbrc.py")):
     sys.path.insert(0, RC_DIR)
     import fsdbrc  # noqa: E402,F401
 
+OBJ_DIR = os.path.join(SKILLS, "fsdb-class-objects")
+sys.path.insert(0, OBJ_DIR)
+import objq  # noqa: E402
+
 DOC_DIRS = ("fsdb-tool", "debugging-with-waveforms", "fsdb-class-objects", "fsdb-rc")
-SOURCES = [os.path.join(HERE, "fsdbq_core.py"), os.path.join(HERE, "fsdb_tool.py"), os.path.join(RC_DIR, "fsdbrc.py")]
+SOURCES = [os.path.join(HERE, "fsdbq_core.py"), os.path.join(HERE, "fsdb_tool.py"), os.path.join(RC_DIR, "fsdbrc.py"),
+           os.path.join(OBJ_DIR, "objq.py"), os.path.join(OBJ_DIR, "fsdbobj_client.py")]
 
 # Wording of behavior that is gone; each later change appends what it retires.
 STALE = [
@@ -51,8 +57,13 @@ STALE = [
     r"\+ ?\d* ?clocks?>|- ?\d+ clocks?>",
     r"bare number",
     r"(?<![\w.@])@\d+(?![\d.]*(fs|ps|ns|us|ms|s|cyc))\b",
+    r"\bobjs F\b",
+    r"\bfsdb_objs\b",
+    r"FSDBQ_BUILDDIR",
+    r"FSDBQ_DEBUG=1 adds the compiler",
 ]
-# (doc, column word, command): the word must be in fsdbq_core.COLS[command].
+# (doc, column word, command): the word must be in fsdbq_core.COLS[command]
+# ('objq <cmd>': objq.COLS[cmd]).
 COLUMN_REFS = [
     ("debugging-with-waveforms/SKILL.md", "inputs@produce", "timeline"),
     ("debugging-with-waveforms/SKILL.md", "actual_cyc", "timeline"),
@@ -62,7 +73,7 @@ COLUMN_REFS = [
     ("debugging-with-waveforms/hang.md", "pending_at_end", "hs"),
     ("debugging-with-waveforms/hang.md", "longest_stall_begin", "hs"),
     ("fsdb-tool/SKILL.md", "produced", "timeline"),
-    ("fsdb-class-objects/SKILL.md", "born", "objs"),
+    ("fsdb-class-objects/SKILL.md", "born", "objq list"),
     ("fsdb-tool/SKILL.md", "rel", "changes"),
     ("fsdb-tool/SKILL.md", "produced_rel", "timeline"),
     ("debugging-with-waveforms/SKILL.md", "rel", "sample"),
@@ -81,6 +92,11 @@ TIME_OPTS = ("--at", "-b", "-e", "--marker")
 INT_OPTS = ("--max", "--depth", "--max-stages", "--first", "--depth-limit")
 VALUE_OPTS = ("--eq",)  # filled with a value as fsdbq prints it: unquoted, its ' breaks the shell
 VALUE = "16'h97d1"
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
 
 
 def docs():
@@ -111,14 +127,14 @@ def _code_lines(text):
     return lines
 
 
-TOOL_HEAD = re.compile(r"^(\$Q|fsdbq|\$R|fsdbrc)\s")
+TOOL_HEAD = re.compile(r"^(\$Q|fsdbq|\$R|fsdbrc|objq)\s")
 
 
 def templates(text):
     """Command templates: code-block commands and backticked spans that start
-    with $Q/fsdbq/$R/fsdbrc, or with a subcommand followed by F / $F (Question
-    tables), 'errors <log>' included. Pipes, redirections and comments cut;
-    templates with an ellipsis (prose shorthand) skipped."""
+    with $Q/fsdbq/$R/fsdbrc/objq, or with a subcommand followed by F / $F
+    (Question tables), 'errors <log>' included. Pipes, redirections and
+    comments cut; templates with an ellipsis (prose shorthand) skipped."""
     subs = set(core.USAGE)
     cands = []
     for ln in _code_lines(text):
@@ -135,6 +151,8 @@ def templates(text):
         if TOOL_HEAD.match(c):
             if words[0] in ("$Q", "fsdbq") and (len(words) < 3 or words[1] not in subs):
                 continue   # prose ('fsdbq <cmd>: error:'), or the client's daemon command
+            if words[0] == "objq" and (len(words) < 3 or words[1] not in objq.USAGE):
+                continue   # prose ('objq <cmd>: error:')
             out.append(c)
         elif words[0] in subs and len(words) > 1 and (words[1] in ("F", "$F") or words[0] == "errors"):
             out.append("fsdbq " + c)
@@ -157,16 +175,23 @@ def fill(cmd):
                 sample = VALUE
             t = t.replace("\0P\0", sample)
         out.append(t.replace("$F", "novas.fsdb"))
-    if prog in ("$Q", "fsdbq") and len(out) > 1 and out[1] == "F":
+    if prog in ("$Q", "fsdbq", "objq") and len(out) > 1 and out[1] == "F":
         out[1] = "novas.fsdb"
     return prog, out
+
+
+def parse_times(a):
+    """Every time argument of parsed command a is valid syntax."""
+    for name in ("at", "b", "e"):
+        if getattr(a, name, None):
+            core.parse_tspec(getattr(a, name))
 
 
 class TestSkillDocs(unittest.TestCase):
     def test_templates_parse(self):
         bad, seen = [], 0
         for path in docs():
-            for t in templates(open(path).read()):
+            for t in templates(read(path)):
                 seen += 1
                 try:
                     prog, argv = fill(t)
@@ -175,11 +200,10 @@ class TestSkillDocs(unittest.TestCase):
                             bad.append("%s: %s: fsdbrc.py missing" % (rel(path), t))
                             continue
                         fsdbrc.build_parser().parse_args(argv)
+                    elif prog == "objq":
+                        parse_times(objq.parse_argv(argv))
                     else:
-                        a = core.parse_argv(argv)
-                        for name in ("at", "b", "e"):  # every time argument is valid syntax
-                            if getattr(a, name, None):
-                                core.parse_tspec(getattr(a, name))
+                        parse_times(core.parse_argv(argv))
                 except core.QError as ex:
                     bad.append("%s: %s -> %s" % (rel(path), t, ex.msg))
                 except SystemExit as ex:
@@ -190,31 +214,31 @@ class TestSkillDocs(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_exit_table(self):
-        text = open(os.path.join(SKILLS, "fsdb-tool", "SKILL.md")).read()
+        text = read(os.path.join(SKILLS, "fsdb-tool", "SKILL.md"))
         self.assertIn(core.render_exit_table(), text)
         for doc, phrase in MUST_SAY:
-            self.assertIn(phrase, open(os.path.join(SKILLS, doc)).read(), doc)
+            self.assertIn(phrase, read(os.path.join(SKILLS, doc)), doc)
 
     def test_fsdbrc_exit_codes(self):
         path = os.path.join(RC_DIR, "SKILL.md")
         if not os.path.isfile(path):
             self.skipTest("no fsdb-rc skill yet")
-        text = open(path).read()
+        text = read(path)
         codes = set(int(c) for c in re.findall(r"(?m)^\| (\d+) \|", text))
         codes |= set(int(c) for c in re.findall(r"\bexits? (\d+)", text))
         self.assertEqual(codes, set([fsdbrc.EXIT_OK, fsdbrc.EXIT_USAGE, fsdbrc.EXIT_ENV]))
 
     def test_columns(self):
-        cols = getattr(core, "COLS", {})
         for doc, word, cmd in COLUMN_REFS:
-            self.assertIn(word, open(os.path.join(SKILLS, doc)).read(), doc)
-            self.assertIn(word, cols.get(cmd, []), "%s: %s not a %s column" % (doc, word, cmd))
+            self.assertIn(word, read(os.path.join(SKILLS, doc)), doc)
+            cols = objq.COLS.get(cmd[5:]) if cmd.startswith("objq ") else core.COLS.get(cmd)
+            self.assertIn(word, cols or [], "%s: %s not a %s column" % (doc, word, cmd))
 
     def test_quoted_texts_exist(self):
-        src = "".join(open(p).read() for p in SOURCES if os.path.isfile(p))
+        src = "".join(read(p) for p in SOURCES if os.path.isfile(p))
         bad = []
         for path in docs():
-            for span in re.findall(r"`([^`\n]+)`", open(path).read()):
+            for span in re.findall(r"`([^`\n]+)`", read(path)):
                 if span.startswith(QUOTED_PREFIXES):
                     # '# note: X' / '# X' print from note("X") / comment("X"); every
                     # fixed piece between placeholders (<...>, …) must be in a source
@@ -227,7 +251,7 @@ class TestSkillDocs(unittest.TestCase):
     def test_no_stale(self):
         bad = []
         for path in docs():
-            text = open(path).read()
+            text = read(path)
             for pat in STALE:
                 for m in re.finditer(pat, text):
                     bad.append("%s: %r matches %r" % (rel(path), m.group(0), pat))
@@ -244,7 +268,7 @@ class TestValueExamples(unittest.TestCase):
         and +plusargs are not fsdbq output."""
         bad = []
         for path in docs():
-            for i, ln in enumerate(open(path), 1):
+            for i, ln in enumerate(read(path).splitlines(), 1):
                 for code in re.findall(r"`([^`]+)`", ln):
                     if CALL_HEAD.match(code):  # an MCP call: its k=v are parameters (TestToolCalls)
                         continue
@@ -263,7 +287,7 @@ class TestValueExamples(unittest.TestCase):
 # tool exists, takes those parameters, and they become words the real command
 # line accepts (same placeholders as the command templates).
 MCP_PATH = os.path.join(os.path.dirname(SKILLS), "mcp", "dv_debug_mcp.py")
-CALL_HEAD = re.compile(r"^(fsdb|cov)_[a-z_]+(\s|$)")
+CALL_HEAD = re.compile(r"^(fsdb|cov|obj)_[a-z_]+(\s|$)")
 CALL_DOC_DIRS = DOC_DIRS + ("vcs-coverage-tool",)
 NUM_PARAMS = ("max", "depth", "max_stages", "first")
 
@@ -346,7 +370,7 @@ class TestToolCalls(unittest.TestCase):
         bad, seen = [], 0
         for d in CALL_DOC_DIRS:
             for path in sorted(glob.glob(os.path.join(SKILLS, d, "*.md"))):
-                for call in tool_calls(open(path).read()):
+                for call in tool_calls(read(path)):
                     seen += 1
                     words = _split_top(call)
                     tool = tools.get(words[0])
@@ -366,10 +390,9 @@ class TestToolCalls(unittest.TestCase):
                         if tool.name == "fsdb_daemon":
                             continue
                         if tool.family == "fsdbq":
-                            a = core.parse_argv(argv)
-                            for name in ("at", "b", "e"):  # every time argument is valid syntax
-                                if getattr(a, name, None):
-                                    core.parse_tspec(getattr(a, name))
+                            parse_times(core.parse_argv(argv))
+                        elif tool.family == "objq":
+                            parse_times(objq.parse_argv(argv))
                         elif tool.family == "covq":
                             covq.build_parser().parse_args(argv)
                         else:

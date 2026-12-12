@@ -48,7 +48,7 @@ SRC = {
 
 INSTRUCTIONS = """\
 FSDB waveform queries (fsdb_*), class-object queries (obj_*, no Verdi license), VCS coverage-database queries (cov_*) and Verdi signal.rc views (fsdb_rc) for simulation debug; read the fsdb-tool, fsdb-class-objects, vcs-coverage-tool and fsdb-rc skills before the first call.
-Each tool is the command-line tool of the same name (fsdb_value = `fsdbq value`, cov_items = `covq items`, fsdb_rc = `fsdbrc`): positional words are the parameters fsdb/signals/signal/scope/vdb/log, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
+Each tool is the command-line tool of the same name (fsdb_value = `fsdbq value`, obj_value = `objq value`, cov_items = `covq items`, fsdb_rc = `fsdbrc`): positional words are the parameters fsdb/signals/signal/scope/vdb/log, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
 Output is TSV with a header, `#` lines are comments, `# note:` lines change how to read the result. A failed call starts with `exit N`; a `try:` line is the corrected call written as a command: map its words to parameters the same way.
 timeline, errors, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/errors/seen are not given, and cov_delta takes two saved items tables."""
 
@@ -64,7 +64,6 @@ DESCRIBE = {
     "fsdb_xscan": "Signals under a scope holding X/Z at `at`, oldest first.",
     "fsdb_last_activity": "Last change time per signal under a scope, oldest first: which signals stopped first (hang).",
     "fsdb_hs": "valid/ready handshake statistics on clk: throughput, longest stall, stuck at the end.",
-    "fsdb_objs": "Class objects (UVM components, transactions) in the FSDB; with objects and `at`, their fields' values (see the fsdb-class-objects skill).",
     "fsdb_drivers": "RTL statements (file:line) that drive a signal; reads the KDB (simv.daidir next to the FSDB).",
     "fsdb_loads": "RTL statements (file:line) that read a signal.",
     "fsdb_fanin": "One level of fan-in: the signals the driver statements read (role data/ctrl) and the signal itself, every change in begin/end merged in time order.",
@@ -84,10 +83,10 @@ DESCRIBE = {
     "obj_info": "Time unit, begin and end time and top scopes of an FSDB, without a Verdi license (objq).",
     "obj_list": "Class objects (UVM components, transactions) in the FSDB: object, class, uvm_path, born; no Verdi license needed.",
     "obj_fields": "All fields of one class object at a time `at`; no Verdi license needed.",
-    "obj_value": "Values of class-object fields (and RTL signals) at one time `at`, following handles; no Verdi license needed.",
-    "obj_changes": "Every change of class-object fields (and RTL signals) in a window (begin/end), in time order; no Verdi license needed.",
-    "obj_find": "First time (or every time with all) a class-object field or RTL signal equals a value (eq); no Verdi license needed.",
-    "obj_sample": "Clock-by-clock table of class-object fields and RTL signals: the value just BEFORE each rising edge of clk (an RTL clock signal); no Verdi license needed.",
+    "obj_value": "Values of class-object fields at one time `at`, following handles; no Verdi license needed.",
+    "obj_changes": "Every change of class-object fields in a window (begin/end), in time order; no Verdi license needed.",
+    "obj_find": "First time (or every time with all) a class-object field equals a value (eq) or holds X/Z (x); no Verdi license needed.",
+    "obj_sample": "Clock-by-clock table of class-object fields: the value just BEFORE each rising edge of clk (a 1-bit RTL clock); no Verdi license needed.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
 
@@ -97,7 +96,7 @@ OPT_NAMES = {"-b": "begin", "-e": "end", "-o": "out", "--re": "regex"}
 # Outputs fsdbrc reads, saved for fsdb_rc: command -> fsdbrc option.
 SAVED = {"timeline": "timeline", "errors": "errors", "value": "seen", "sample": "seen", "changes": "seen"}
 EXIT_MEANING = {
-    "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "KDB or class-object helper unavailable",
+    "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "KDB unavailable",
               4: "license, FSDB file or tool failure"},
     "objq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "class-object helper unavailable",
              4: "FSDB file or tool failure"},
@@ -223,15 +222,14 @@ def build_tools():
         tools[t.name] = t
 
     for cmd, (sp, hlp) in subparsers(core.build_parser()).items():
-        if cmd == "rc":  # removed from fsdbq; fsdb_rc is fsdbrc
+        if cmd in ("rc", "objs"):  # removed from fsdbq: fsdb_rc is fsdbrc, obj_* is objq
             continue
         uses = core.USES.get(cmd)
         keep = None
         if uses is not None:  # a common option it does not use would only print '# note: ignores'
             keep = lambda opts, uses=uses: not any(o in core.COMMON for o in opts) or any(o in uses for o in opts)
         name = "fsdb_" + cmd.replace("-", "_")
-        params = params_of(sp, keep, {"items": "objects"} if cmd == "objs" else None)
-        add(Tool(name, "fsdbq", [cmd], params, DESCRIBE.get(name, hlp or cmd), READ_ONLY, SAVED.get(cmd)))
+        add(Tool(name, "fsdbq", [cmd], params_of(sp, keep), DESCRIBE.get(name, hlp or cmd), READ_ONLY, SAVED.get(cmd)))
     add(Tool("fsdb_daemon", "fsdbq", ["daemon"],
              [Param("action", "pos", {"type": "string", "enum": ["status", "stop"]}, True)],
              DESCRIBE["fsdb_daemon"], dict(WRITES, idempotentHint=True)))

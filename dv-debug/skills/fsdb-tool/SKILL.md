@@ -87,7 +87,7 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 | Static register path upstream of sig (stage = register count) | `path F sig` (`--to SIG` for the count) |
 | One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @T --clk C` (`--follow X`, `--stop X`) |
 | Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
-| Value of a class variable (UVM component member, transaction field) | `objs F`, then `value F my_sb@1.match_cnt @T` — see the fsdb-class-objects skill |
+| Value of a class variable (UVM component member, transaction field) | the fsdb-class-objects skill (`obj_*` tools / `objq`, no license) |
 
 `drivers`/`loads`/`fanin`/`xtrace`/`path`/`timeline` read `simv.daidir/` next to the FSDB. Array elements: `tb_top.dut.u_core.regs[16]`. Bit slices: `tb_top.dut.cnt[3:0]`.
 
@@ -129,7 +129,7 @@ A UVM error stamped `@ 1234000` was sampled just before that edge, so query
 | 0 | ok, also when nothing matched | use the output |
 | 1 | the command is written wrong | fix it as stderr says; a `try:` line is the corrected command, run it as printed |
 | 2 | a name is not in the FSDB | use a `did you mean:` name; none close: the signal was not dumped (debugging-with-waveforms `preparing-dumps.md`) |
-| 3 | KDB, or the class-object helper, is unavailable | `preparing-dumps.md` / fsdb-class-objects |
+| 3 | KDB is unavailable | `preparing-dumps.md` |
 | 4 | license, FSDB file or tool failure | retry once; still failing: report it, do not change the command |
 
 stderr starts with `fsdbq <cmd>: error:`; `try:` lines are complete corrected commands.
