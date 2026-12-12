@@ -460,8 +460,57 @@ class TestCommon(unittest.TestCase):
         self.assertIsNone(mig(["sample", "u.fsdb", "--clk", "tb.clk", "--when", "tb.v == 'h3", "tb.d"]))
         self.assertIsNone(mig(["info", "u.fsdb"]))
 
+    def test_obj_migration_two_objects(self):  # objq fields takes one: no try that drops one
+        argv = ["objs", "u.fsdb", "a@1", "b@2", "@1ns"]
+        e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
+        self.assertEqual((e.code, e.msg, e.tries), (1, "give at most one object", []))
+
+    def test_obj_migration_try_runs_in_objq(self):
+        """The objq try: line runs as printed: the options the fsdbq command
+        ignores (objq refuses them) and --kdb are left out."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        for d in (here, os.path.join(here, "..", "fsdb-class-objects")):  # flat dir, or the skills
+            if os.path.isfile(os.path.join(d, "objq.py")):
+                sys.path.insert(0, d)
+                break
+        else:
+            self.skipTest("objq.py not found")
+        import objq
+        import shlex
+        for argv, want in (
+            (["value", "u.fsdb", "my_sb@1.cnt", "@1ns", "-b", "0", "-e=1ns", "--rel", "time", "--kdb", "k",
+              "--max", "3", "--bin", "--clk", "tb.clk"],
+             "objq value u.fsdb my_sb@1.cnt @1ns --max 3 --bin --clk tb.clk"),
+            (["changes", "u.fsdb", "my_sb@1.cnt", "-b", "-2cyc", "@5ns", "--clk", "tb.clk", "--kdb=k"],
+             "objq changes u.fsdb my_sb@1.cnt -b -2cyc @5ns --clk tb.clk"),
+            (["find", "u.fsdb", "my_sb@1.cnt", "--eq", "3", "--kdb", "k", "--all"],
+             "objq find u.fsdb my_sb@1.cnt --eq 3 --all"),
+            (["sample", "u.fsdb", "--clk", "tb.clk", "my_sb@1.cnt", "--kdb", "k", "--rel", "cyc", "@5ns"],
+             "objq sample u.fsdb --clk tb.clk my_sb@1.cnt --rel cyc @5ns"),
+        ):
+            e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
+            self.assertEqual(e.tries, [want], argv)
+            self.assertEqual(objq.parse_argv(shlex.split(want)[1:]).cmd, argv[0])
+            with self.assertRaises(C.QError):  # the dropped words are what objq refuses
+                objq.parse_argv(argv)
+
+
     def test_help_has_examples(self):
         self.assertIn("examples:\n  fsdbq drivers F ", help_text("drivers"))
+
+
+class TestClientRouting(unittest.TestCase):
+    def test_license_free_commands_run_directly(self):
+        """fsdbq_client runs these directly: they exit 1 before the license,
+        and through the server they would start one (and its license)."""
+        import fsdbq_client as Q
+        for argv in (["objs", "u.fsdb"], ["value", "u.fsdb", "my_sb@1.cnt", "@1ns"],
+                     ["value", "u.fsdb", "$unit::my_sb@1.cnt", "@1ns"], ["drivers", "f", "my_sb@1.x"],
+                     ["sample", "f", "--clk", "c.k", "--when=pa::item@1.v == 1", "t.x"]):
+            self.assertTrue(Q.license_free(argv), argv)
+        for argv in (["value", "u.fsdb", "tb.a", "@1.5ns"], ["value", "f", "tb.a", "--at=@1.5ns"],
+                     ["value", "f", "uvm_test_top.env.sb.cnt", "@1ns"], ["info", "f"], ["errors", "run.log"]):
+            self.assertFalse(Q.license_free(argv), argv)
 
 
 class TestReviewFixes(unittest.TestCase):

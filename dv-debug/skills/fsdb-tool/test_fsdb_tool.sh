@@ -450,13 +450,24 @@ expect_err "objs OBJ @T moved" 1 "try: $(dirname $Q)/objq fields $U my_sb@1 @250
 expect_exit "obj field moved" 1 $Q value $U my_sb@1.match_cnt @25000ps
 expect_err "obj field try" 1 "try: $(dirname $Q)/objq value $U my_sb@1.match_cnt @25000ps" $Q value $U my_sb@1.match_cnt @25000ps
 try_ok $Q value $U my_sb@1.match_cnt @25000ps && pass || fail "obj field try runs objq value"
+try_ok $Q value $U my_sb@1.match_cnt @25000ps -b 0 --rel time --kdb /nonexistent && pass || fail "obj field try leaves out the options objq refuses"
+expect_err "objs two objects" 1 "fsdbq objs: error: give at most one object" $Q objs $U my_sb@1 my_item@3 @25000ps
 expect_err "obj and RTL mixed" 1 "fsdbq value: error: read RTL signals with fsdbq and class object fields with objq: my_sb@1.match_cnt" $Q value $U tb_top.clk my_sb@1.match_cnt @0
 expect_err "obj field has no driver" 1 "fsdbq drivers: error: class object field has no RTL driver: my_sb@1.match_cnt (objq reads class objects)" $Q drivers $U my_sb@1.match_cnt
 timeout 120 env FSDBQ_DAEMON=0 FSDBQ_LICENSE=1@127.0.0.1 $Q value $U my_sb@1.match_cnt @0 >/dev/null 2>&1; r=$?
 [ $r -eq 1 ] && pass || fail "obj field exits 1 before the license (rc=$r, 4 = license tried)"
+# in daemon mode (the default) too: the client runs them directly, no server (and its license) starts
+RDO=$OUT/rundir
+FSDBQ_RUNDIR=$RDO $Q value $U my_sb@1.match_cnt @0 >/dev/null 2>&1; r1=$?
+FSDBQ_RUNDIR=$RDO $Q objs $U >/dev/null 2>&1; r2=$?
+[ $r1 -eq 1 ] && [ $r2 -eq 1 ] && [ ! -e $RDO ] && ! pgrep -u "$USER" -f -- "--serve $RDO/" >/dev/null && pass \
+  || { fail "daemon mode: obj field and objs exit 1 without a server (rc=$r1 $r2)"; ls -la $RDO 2>&1 | sed 's/^/  got:  /'; }
 out=$($Q value $U uvm_test_top.env.sb.match_cnt @0 2>&1); r=$?
 [ $r -eq 2 ] && printf '%s\n' "$out" | grep -q 'are read by objq' && pass || { fail "UVM path: rc 2 and the objq note (rc=$r)"; printf '%s\n' "$out" | head -5 | sed 's/^/  got:  /'; }
 expect_row "RTL value in an FSDB with objects" $'tb_top.clk\t0' $Q value $U tb_top.clk @0
+$Q value $U tbtop.clk @0 >/dev/null 2>$OUT/tb.err; r=$?
+[ $r -eq 2 ] && grep -qE '^did you mean: (.* )?tb_top.clk( |$)' $OUT/tb.err && pass \
+  || { fail "misspelled RTL name in an FSDB with objects: rc 2, did you mean tb_top.clk (rc=$r)"; head -4 $OUT/tb.err | sed 's/^/  err:  /'; }
 $Q value $F fixture.cnnt @10ns 2>&1 | grep -q 'read by objq' && fail "RTL-only FSDB: no objq note" || pass
 for c in "objs $U" "value $U my_sb@1.match_cnt @0" "value $U uvm_test_top.env.sb.match_cnt @0" "drivers $U my_sb@1.match_cnt"; do
   OBJQ_CXX=false OBJQ_BUILDDIR=$OUT/nb FSDBQ_DAEMON=0 $Q $c >/dev/null 2>&1

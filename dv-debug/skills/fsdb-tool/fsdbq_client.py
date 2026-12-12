@@ -13,6 +13,8 @@ the server (SCM_RIGHTS), so output streams exactly as from a direct run.
   FSDBQ_DAEMON=0   always run directly (one license checkout per call)
   A /dev/fd/N argument (bash <(...)) is a descriptor of this process that the
   server cannot open: such a call runs directly.
+  `objs` and class object field names (my_sb@1.x) run directly: they exit 1
+  before the license, which starting the server would check out.
   FSDBQ_IDLE=S     idle seconds before the server exits
   FSDBQ_RUNDIR=D   socket/log directory (default ${TMPDIR:-/tmp}/fsdbq-<uid>)
   fsdbq daemon status | stop
@@ -45,6 +47,17 @@ _FD_PATH = re.compile(r"/(dev/fd|proc/(self|\d+)/fd)/\d+")
 def needs_direct(argv):
     """True when an argument names one of this process's descriptors."""
     return any(_FD_PATH.search(a) for a in argv)
+
+
+_OBJ_WORD = re.compile(r"\w@\d+\.")  # a class object field (my_sb@1.x); a time (@1.5ns) is none
+
+
+def license_free(argv):
+    """True for fsdbq arguments that exit 1 before the license (class objects
+    moved to objq: fsdbq_core.obj_migration): `objs`, or a class object field
+    anywhere among the words. Through the server they would start one, and
+    its license, just to say so."""
+    return argv[:1] == ["objs"] or any(_OBJ_WORD.search(a) for a in argv)
 
 
 def direct(argv, covq=None):
@@ -274,7 +287,8 @@ def main(argv):
         covq, argv = os.path.abspath(argv[1]), argv[2:]
     elif argv[:1] == ["daemon"]:
         return daemon_cmd(argv[1:])
-    if not argv or argv[0] in ("-h", "--help") or os.environ.get("FSDBQ_DAEMON") == "0" or needs_direct(argv):
+    if (not argv or argv[0] in ("-h", "--help") or os.environ.get("FSDBQ_DAEMON") == "0" or needs_direct(argv)
+            or (covq is None and license_free(argv))):
         direct(argv, covq)
     try:
         rc = via_server(argv, covq)

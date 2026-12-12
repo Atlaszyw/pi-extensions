@@ -1170,7 +1170,22 @@ def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
 
 
 _OBJ_NAME = re.compile(r"@\d+\.")  # <obj>@<n>.<field>, [<pkg>::]: a class object field
-_OBJQ_SAME = ("value", "changes", "find", "sample")  # objq takes these words as they are
+_OBJQ_SAME = ("value", "changes", "find", "sample")  # objq has them, with fsdbq's options they use
+
+
+def _drop_options(argv, drop):
+    """argv without the options in drop and their values (--opt V, --opt=V)."""
+    valued = _valued_options()
+    out, i = [], 0
+    while i < len(argv):
+        w = argv[i]
+        name = w.split("=", 1)[0]
+        if w.startswith("-") and name in drop:
+            i += 1 if ("=" in w or name not in valued) else 2
+            continue
+        out.append(w)
+        i += 1
+    return out
 
 
 def obj_migration(a, argv, fsdbq_prog, objq_prog):
@@ -1179,9 +1194,12 @@ def obj_migration(a, argv, fsdbq_prog, objq_prog):
     None. Only the arguments are looked at, so it runs before the license is
     checked out. try: is the objq command when objq answers the same request
     (objs: list, or fields of OBJ @T; value/changes/find/sample when every
-    name but --clk is an object field: the same words). The signature is
+    name but --clk is an object field: the same words, less the options the
+    fsdbq command ignores, which objq refuses). The signature is
     rc_migration's; no rule here needs fsdbq_prog."""
     if a.cmd == "objs":
+        if len(a.items) > 1:
+            return QError(EXIT_USAGE, "give at most one object", usage=True)
         if a.items and a.at:
             words = ["fields", a.fsdb, a.items[0], "@" + a.at.lstrip("@")]
         else:
@@ -1205,8 +1223,9 @@ def obj_migration(a, argv, fsdbq_prog, objq_prog):
     if a.cmd not in _OBJQ_SAME:
         return QError(EXIT_USAGE, "class object field has no RTL driver: %s (objq reads class objects)" % objs[0])
     if all(_OBJ_NAME.search(n) for n in names):
+        words = _drop_options(argv, set(ignored(a)) | set(["--kdb"]))
         return QError(EXIT_USAGE, "class object fields moved to objq (no license): %s" % objs[0],
-                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in argv])])
+                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in words])])
     return QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % objs[0])
 
 
