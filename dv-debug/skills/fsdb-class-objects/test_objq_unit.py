@@ -261,7 +261,7 @@ OBJ_DATA = {
            "16": [[0, "old"]],
            "11": [[10000, bits(0x10, 8)]],
            "17": [[20000, bits(0x20, 8)]],
-           "12": [[0, "a\\tb\\nc"]],
+           "12": [[0, "a\\tb\\nc\\\\d"]],
            "18": [[0, "0.25"]],
            "13": [[0, bits(1, 32)]],
            "14": [[5000, bits(2, 32)]],
@@ -338,8 +338,9 @@ class TestCommands(unittest.TestCase):
         self.assertRow("my_item@3.addr\t-", "value", "F", "my_item@3.addr", "@10000ps")
 
     def test_value_string_escapes_stay_on_one_line(self):  # Review Focus 3
-        out = self.assertRow("pkt@1.name\ta\\tb\\nc", "value", "F", "pkt@1.name", "@0")
-        self.assertEqual(out[-2:], ["signal\tvalue", "pkt@1.name\ta\\tb\\nc"])
+        # the string a<TAB>b<LF>c\d, as fsdbobj escapes it
+        out = self.assertRow("pkt@1.name\ta\\tb\\nc\\\\d", "value", "F", "pkt@1.name", "@0")
+        self.assertEqual(out[-2:], ["signal\tvalue", "pkt@1.name\ta\\tb\\nc\\\\d"])
 
     def test_value_rtl_name(self):
         rc, out, err = self.objq("value", "F", "tb_top.clk", "@0")
@@ -348,6 +349,16 @@ class TestCommands(unittest.TestCase):
         tries = [ln for ln in err if ln.startswith("try: ")]
         self.assertEqual(len(tries), 1, err)
         self.assertIn("fsdbq value F tb_top.clk @0", tries[0])
+
+    def test_value_rtl_and_object_names(self):
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "tb_top.clk", "tb_top.rst", "@0")
+        self.assertEqual((rc, out), (1, []))
+        self.assertEqual(err, ["objq value: error: read RTL signals with fsdbq and class object fields"
+                               " with objq: tb_top.clk"])
+        rc, out, err = self.objq("value", "F", "tb_top.clk", "tb_top.rst", "@0")
+        self.assertEqual(rc, 1)
+        self.assertTrue(err[-1].startswith("try: ") and err[-1].endswith(" value F tb_top.clk tb_top.rst @0"),
+                        err)
 
     def test_value_not_found(self):
         rc, out, err = self.objq("value", "F", "my_sb@1.match_cnnt", "@0")
@@ -435,35 +446,101 @@ class TestCommands(unittest.TestCase):
         with open(log) as f:
             self.assertEqual(f.read().split(), ["start", "info", "objects", "index", "vc"])
 
-    def test_sigterm_ends_the_helper(self):  # Review Focus 1
-        pidf = os.path.join(self.tmp, "pid")
-        p = subprocess.Popen([OBJQ, "list", "F"], cwd=self.tmp,
-                             env=dict(self.env, FAKE_OBJ_SLEEP="30", FAKE_OBJ_PID=pidf),
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.addCleanup(lambda: p.poll() is None and p.kill())
+    def start(self, cmd, env):
+        """Popen of cmd in its own session (cleaned up with the session)."""
+        p = subprocess.Popen(cmd, cwd=self.tmp, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, start_new_session=True)
+
+        def cleanup():
+            if p.poll() is None:
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if not p.stdout.closed:  # no communicate() yet, or it timed out
+                p.communicate()
+        self.addCleanup(cleanup)
+        return p
+
+    def pid_from(self, path):
+        """The pid written to path, once it is there; the process is killed at cleanup."""
         end = time.time() + 10
         text = ""
         while not text.endswith("\n") and time.time() < end:
             time.sleep(0.01)
-            if os.path.exists(pidf):
-                with open(pidf) as f:
+            if os.path.exists(path):
+                with open(path) as f:
                     text = f.read()
         pid = int(text)
 
-        def reap():
+        def kill():
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
-        self.addCleanup(reap)
+        self.addCleanup(kill)
+        return pid
+
+    def assertGone(self, pid):
+        """pid ends (and is reaped) within 1 s."""
+        end = time.time() + 1
+        while time.time() < end:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+            time.sleep(0.01)
+        self.fail("process %d still there" % pid)
+
+    def slow_list(self, cmd, signal_it, rc):
+        """Run cmd (objq list F, maybe under timeout) against a helper that sleeps 30 s
+        on its first objects request; once it sleeps, signal_it(Popen). cmd ends with rc
+        within 2 s, prints nothing, and the helper is gone."""
+        pidf = os.path.join(self.tmp, "pid")
+        if os.path.exists(pidf):
+            os.unlink(pidf)
+        p = self.start(cmd, dict(self.env, FAKE_OBJ_SLEEP="30", FAKE_OBJ_PID=pidf))
+        pid = self.pid_from(pidf)
         t0 = time.time()
-        p.send_signal(signal.SIGTERM)
+        signal_it(p)
         out, err = p.communicate(timeout=10)
         self.assertLess(time.time() - t0, 2)
-        self.assertEqual(p.returncode, 143, err)
-        self.assertEqual(out, b"")
-        with self.assertRaises(OSError):
-            os.kill(pid, 0)
+        self.assertEqual((p.returncode, out), (rc, b""), err)
+        self.assertGone(pid)
+
+    def test_sigterm_ends_the_helper(self):  # Review Focus 1
+        self.slow_list([OBJQ, "list", "F"], lambda p: p.send_signal(signal.SIGTERM), 143)
+
+    def test_signal_to_the_process_group(self):
+        # the wrapper forwards the signal it also gets: objq.py sees a second one
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            self.slow_list([OBJQ, "list", "F"], lambda p: os.killpg(p.pid, sig), 143)
+
+    def test_timeout(self):
+        # timeout(1) signals the command, then its whole process group; 124: timed out
+        t0 = time.time()
+        self.slow_list(["timeout", "1", OBJQ, "list", "F"], lambda p: None, 124)
+        self.assertLess(time.time() - t0, 3)
+
+    def test_signal_during_build(self):
+        """A compiler still running when objq is cancelled is killed, its output removed."""
+        cxx = os.path.join(self.tmp, "cxx")
+        cpid = os.path.join(self.tmp, "cxx.pid")
+        write_script(cxx, '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && : > "$2"; shift; done\n'
+                          'echo $$ > %s\nexec sleep 30\n' % cpid)
+        bd = os.path.join(self.tmp, "bd")
+        env = dict(self.env, OBJQ_BUILDDIR=bd, OBJQ_CXX=cxx, VERDI_HOME=self.tmp)
+        del env["OBJQ_HELPER"]
+        p = self.start([OBJQ, "info", "F"], env)
+        pid = self.pid_from(cpid)
+        self.assertTrue(os.path.exists(os.path.join(bd, "fsdbobj.tmp")))
+        t0 = time.time()
+        os.killpg(p.pid, signal.SIGTERM)
+        out, err = p.communicate(timeout=10)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual((p.returncode, out, err), (143, b"", b""))
+        self.assertGone(pid)
+        self.assertEqual(os.listdir(bd), [".lock"])
 
     def test_cannot_open(self):
         bad = os.path.join(self.tmp, "bad")

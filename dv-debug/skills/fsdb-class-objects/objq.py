@@ -370,16 +370,21 @@ def fsdbq_prog():
     return os.path.normpath(os.path.join(d, "..", "fsdb-tool", "fsdbq"))
 
 
-def reject_rtl(ctx, name, a, argv):
-    """name starts at an RTL top scope: it is fsdbq's (exit 1, try: the same
-    arguments with fsdbq)."""
-    first = name.split(".", 1)[0]
-    if first in [t for t in ctx.info.tops if not t.startswith("$")]:
-        raise QError(
-            EXIT_USAGE,
-            "objq reads class object fields only: %s" % name,
-            tries=[" ".join([core.shell_quote(fsdbq_prog())] + [core.shell_quote(w) for w in argv])],
-        )
+def reject_rtl(ctx, names, argv):
+    """names (every name the command reads) that start at an RTL top scope
+    are fsdbq's: exit 1. When all of them do, try: the same arguments with
+    fsdbq; RTL names mixed with object fields need two commands."""
+    tops = set(t for t in ctx.info.tops if not t.startswith("$"))
+    rtl = [n for n in names if n.split(".", 1)[0] in tops]
+    if not rtl:
+        return
+    if len(rtl) < len(names):
+        raise QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % rtl[0])
+    raise QError(
+        EXIT_USAGE,
+        "objq reads class object fields only: %s" % rtl[0],
+        tries=[" ".join([core.shell_quote(fsdbq_prog())] + [core.shell_quote(w) for w in argv])],
+    )
 
 
 def _obj_part(name):
@@ -552,8 +557,7 @@ def cmd_fields(ctx, a):
 def cmd_value(ctx, a):
     """Names resolve first, so the fields among them load with one index and
     one vc request; then handle chains (my_sb@1.last.addr) are followed at t."""
-    for n in a.sigs:
-        reject_rtl(ctx, n, a, a.argv)
+    reject_rtl(ctx, a.sigs, a.argv)
     core.need_at(a)
     t = _times(ctx, a, False).anchor
     core.anchor_comment(ctx.clk, t, a)
@@ -584,6 +588,7 @@ CMDS = {
 # ---------------------------------------------------------------- main
 
 _LIVE = {}  # "helper": the Helper of the running command, for _on_signal
+_SIGNALS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 class _Cancelled(BaseException):
@@ -594,13 +599,15 @@ def _on_signal(signum, frame):
     """TERM/HUP/INT (the objq wrapper forwards them; a cancelled MCP call
     sends one): end fsdbobj at once, even in the middle of a reply, and exit
     143 with nothing on stdout. Before fsdbobj runs, _Cancelled unwinds
-    instead, so that a build in progress is killed on the way out."""
+    instead, so that a build in progress is killed on the way out. The first
+    signal is the only one: a signal sent to the whole process group reaches
+    objq.py twice (directly and from the wrapper), and a second run of this
+    handler would interrupt the first, or the build's cleanup."""
+    for s in _SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
     h = _LIVE.get("helper")
     if h is not None:
-        try:
-            h.kill()
-        except Exception:  # noqa: BLE001 -- the interrupted read still holds its pipe
-            pass
+        h.abort()
         os._exit(143)
     raise _Cancelled()
 
@@ -717,7 +724,7 @@ def _run(argv):
 
 
 if __name__ == "__main__":
-    for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for _sig in _SIGNALS:
         signal.signal(_sig, _on_signal)
     try:
         rc = main(sys.argv[1:])

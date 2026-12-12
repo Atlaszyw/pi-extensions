@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fsdb-tool"))
@@ -298,3 +299,23 @@ class Helper(object):
         self.proc.kill()
         self.proc.wait()
         self._release()
+
+    def abort(self):
+        """End the helper from a signal handler, just before this process
+        exits: SIGKILL, then reap it if it is gone within 1 s. Unlike kill() it
+        takes no lock (the interrupted code may hold Popen's wait lock) and
+        closes no pipe (an interrupted read holds it)."""
+        if self.proc.returncode is not None:
+            return
+        try:
+            os.kill(self.proc.pid, signal.SIGKILL)
+        except OSError:
+            return
+        end = time.time() + 1
+        while time.time() < end:
+            try:
+                if os.waitpid(self.proc.pid, os.WNOHANG)[0]:
+                    return
+            except OSError:  # reaped already, by the interrupted Popen.wait
+                return
+            time.sleep(0.01)
