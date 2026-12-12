@@ -28,13 +28,10 @@ import argparse
 import bisect
 import collections
 import difflib
-import errno
-import io
 import os
 import re
 import signal
 import sys
-import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:  # loaded by path (the MCP server), not run as a script
@@ -801,75 +798,10 @@ def obj_unavailable(ex):
 
 
 def main(argv):
-    """Run one command; return its exit code. stdout is buffered and written
-    only when the command succeeds ('# note:'/'#' lines first); a QError
-    writes the error block to stderr and nothing to stdout; any other
-    exception is one 'internal error' line, exit 4 (OBJQ_DEBUG=1: traceback).
-    SystemExit (argparse -h) keeps what was printed."""
-    core.reset_head()
-    real = sys.stdout
-    buf = sys.stdout = io.StringIO()
-    prog = prog_name()
-
-    def flush():
-        """Write the buffered result. A reader that went away (| head, | true)
-        is not an error of the command; any other write failure is."""
-        try:
-            real.write(core.head_text() + buf.getvalue())
-            real.flush()
-        except (BrokenPipeError, IOError, OSError) as ex:
-            if getattr(ex, "errno", None) != errno.EPIPE:
-                raise
-            _drop_stdout(real)
-
-    try:
-        try:
-            rc = _run(argv)
-        finally:
-            sys.stdout = real
-    except QError as ex:
-        sys.stderr.write(core.format_error(ex, argv, prog, tool="objq", usage=USAGE) + core.notes_text())
-        sys.stderr.flush()
-        return ex.code
-    except SystemExit as ex:
-        return _internal(argv, flush) or exit_code(ex)
-    except Exception as ex:  # noqa: BLE001 -- one line instead of a traceback
-        return _report_internal(argv, ex)
-    return _internal(argv, flush) or rc
-
-
-def _report_internal(argv, ex):
-    if os.environ.get("OBJQ_DEBUG") == "1":
-        traceback.print_exc()
-    sys.stderr.write(core.format_internal(argv, ex, tool="objq", usage=USAGE))
-    sys.stderr.flush()
-    return EXIT_ENV
-
-
-def _internal(argv, step):
-    """step(); 0, or EXIT_ENV after the internal-error line when it raises."""
-    try:
-        step()
-    except Exception as ex:  # noqa: BLE001
-        return _report_internal(argv, ex)
-    return 0
-
-
-def _drop_stdout(stream):
-    """The reader of stream is gone: point fd 1 at /dev/null so the final
-    flushes at exit do not fail again."""
-    try:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
-    except (OSError, ValueError, AttributeError):
-        pass
-
-
-def exit_code(ex):
-    """SystemExit -> process exit code; a message goes to stderr as code 1."""
-    if isinstance(ex.code, str):
-        sys.stderr.write(ex.code + "\n")
-        return 1
-    return ex.code or 0
+    """Run one command; return its exit code (core.run_main: stdout only on
+    success, errors on stderr, OBJQ_DEBUG=1 adds an internal error's
+    traceback; SystemExit, argparse -h, keeps what was printed)."""
+    return core.run_main(argv, _run, "objq", USAGE, prog_name(), "OBJQ_DEBUG")
 
 
 def _run(argv):

@@ -1,15 +1,19 @@
 """fsdbq_core -- the parts of fsdbq that need no pynpi: exit codes, the
-error format, the command-line definition and its checks, and the comment
-lines printed before a table. fsdb_tool.py imports it; test_fsdbq_core.py
-and test_skill_docs.py run it without Verdi. Python 3.6 compatible.
+error format, the command runner, the command-line definition and its
+checks, and the comment lines printed before a table. fsdb_tool.py and
+objq.py import it; test_fsdbq_core.py and test_skill_docs.py run it without
+Verdi. Python 3.6 compatible.
 """
 
 import argparse
 import difflib
+import errno
+import io
 import os
 import re
 import shlex
 import sys
+import traceback
 
 # ---------------------------------------------------------------- exit codes
 # By what the caller does next (spec 7.1).
@@ -133,6 +137,77 @@ def format_internal(argv, ex, tool="fsdbq", usage=None):
         type(ex).__name__,
         msg[0] if msg else "",
     )
+
+
+# ---------------------------------------------------------------- running a command
+
+
+def run_main(argv, run, tool, usage, prog, debug_env):
+    """Run one command, run(argv) -> exit code (fsdbq's and objq's main);
+    return its exit code. stdout is buffered and written only when the
+    command succeeds ('# note:'/'#' lines first); a QError writes the error
+    block (format_error: tool, usage; try: lines start with prog) and the
+    notes to stderr, nothing to stdout; any other exception is one 'internal
+    error' line, exit 4 ($debug_env=1: the traceback too). SystemExit
+    (argparse -h) keeps what was printed."""
+    reset_head()
+    real = sys.stdout
+    buf = sys.stdout = io.StringIO()
+
+    def internal(ex):  # called inside the except block: print_exc shows ex
+        if os.environ.get(debug_env) == "1":
+            traceback.print_exc()
+        sys.stderr.write(format_internal(argv, ex, tool=tool, usage=usage))
+        sys.stderr.flush()
+        return EXIT_ENV
+
+    def flush():
+        """Write the buffered result: 0, or EXIT_ENV after the internal-error
+        line. A reader that went away (| head, | true) is not an error of
+        the command; any other write failure is."""
+        try:
+            try:
+                real.write(head_text() + buf.getvalue())
+                real.flush()
+            except (BrokenPipeError, IOError, OSError) as ex:
+                if getattr(ex, "errno", None) != errno.EPIPE:
+                    raise
+                _drop_stdout(real)
+        except Exception as ex:  # noqa: BLE001 -- e.g. UnicodeEncodeError on a log message
+            return internal(ex)
+        return 0
+
+    try:
+        try:
+            rc = run(argv)
+        finally:
+            sys.stdout = real
+    except QError as ex:
+        sys.stderr.write(format_error(ex, argv, prog, tool=tool, usage=usage) + notes_text())
+        sys.stderr.flush()
+        return ex.code
+    except SystemExit as ex:
+        return flush() or exit_code(ex)
+    except Exception as ex:  # noqa: BLE001 -- one line instead of a traceback
+        return internal(ex)
+    return flush() or rc
+
+
+def _drop_stdout(stream):
+    """The reader of stream is gone: point its descriptor at /dev/null so the
+    final flushes at exit do not fail again."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def exit_code(ex):
+    """SystemExit -> process exit code; a message goes to stderr as code 1."""
+    if isinstance(ex.code, str):
+        sys.stderr.write(ex.code + "\n")
+        return 1
+    return ex.code or 0
 
 
 # ---------------------------------------------------------------- time / value cells

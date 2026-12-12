@@ -36,10 +36,8 @@ import argparse
 import bisect
 import collections
 import difflib
-import errno
 import fcntl
 import hashlib
-import io
 import os
 import re
 import signal
@@ -2469,69 +2467,11 @@ CMDS = {
 
 
 def main(argv, sess):
-    """Run one command; return its exit code. stdout is buffered and written
-    only when the command succeeds ('# note:'/'#' lines first); a QError
-    writes the spec 7.2 block to stderr and nothing to stdout; any other
-    exception is one 'internal error' line, exit 4 (FSDBQ_DEBUG=1: traceback).
-    SystemExit (argparse -h, rc's own exits) keeps what was printed."""
+    """Run one command; return its exit code (core.run_main: stdout only on
+    success, errors on stderr, FSDBQ_DEBUG=1 adds an internal error's
+    traceback; SystemExit, argparse -h, keeps what was printed)."""
     _OBJ_DOWN.clear()
-    core.reset_head()
-    real = sys.stdout
-    buf = sys.stdout = io.StringIO()
-    prog = prog_name()
-
-    def flush():
-        """Write the buffered result. A reader that went away (| head, | true)
-        is not an error of the command; any other write failure is."""
-        try:
-            real.write(core.head_text() + buf.getvalue())
-            real.flush()
-        except (BrokenPipeError, IOError, OSError) as ex:
-            if getattr(ex, "errno", None) != errno.EPIPE:
-                raise
-            _drop_stdout(real)
-
-    try:
-        try:
-            rc = _run(argv, sess)
-        finally:
-            sys.stdout = real
-    except QError as ex:
-        sys.stderr.write(core.format_error(ex, argv, prog) + core.notes_text())
-        sys.stderr.flush()
-        return ex.code
-    except SystemExit as ex:
-        return _internal(argv, flush) or exit_code(ex)
-    except Exception as ex:  # noqa: BLE001 -- one line instead of a traceback
-        return _report_internal(argv, ex)
-    return _internal(argv, flush) or rc
-
-
-def _report_internal(argv, ex):
-    if os.environ.get("FSDBQ_DEBUG") == "1":
-        traceback.print_exc()
-    sys.stderr.write(core.format_internal(argv, ex))
-    sys.stderr.flush()
-    return EXIT_ENV
-
-
-def _internal(argv, step):
-    """step(); 0, or EXIT_ENV after the internal-error line when it raises."""
-    try:
-        step()
-    except Exception as ex:  # noqa: BLE001 -- e.g. UnicodeEncodeError on a log message
-        return _report_internal(argv, ex)
-    return 0
-
-
-def _drop_stdout(stream):
-    """The reader of stream is gone: point fd 1 at /dev/null so the final
-    flushes at exit do not fail again."""
-    try:
-        fd = stream.fileno()
-        os.dup2(os.open(os.devnull, os.O_WRONLY), fd)
-    except (OSError, ValueError, AttributeError):
-        pass
+    return core.run_main(argv, lambda argv: _run(argv, sess), "fsdbq", core.USAGE, prog_name(), "FSDBQ_DEBUG")
 
 
 def prog_name():
@@ -2597,14 +2537,6 @@ def _run(argv, sess):
     except ObjUnavailable as ex:  # objs, or a field already resolved
         die_obj_unavailable(ex)
     return 0
-
-
-def exit_code(ex):
-    """SystemExit -> process exit code; a message goes to stderr as code 1."""
-    if isinstance(ex.code, str):
-        sys.stderr.write(ex.code + "\n")
-        return 1
-    return ex.code or 0
 
 
 # ---------------------------------------------------------------- --serve
@@ -2687,7 +2619,7 @@ def _run_covq(req):
     try:
         return mod.run(req["argv"], guard=_NoCancel)
     except SystemExit as ex:  # die(), argparse
-        return exit_code(ex)
+        return core.exit_code(ex)
     except Exception:  # noqa: BLE001 -- as a direct run: the traceback, exit 1
         traceback.print_exc()
         return 1
@@ -2736,7 +2668,7 @@ def _run_request(conn, sess, req, fds):
         finally:
             _CANCEL["armed"] = False
     except SystemExit as ex:
-        rc = exit_code(ex)
+        rc = core.exit_code(ex)
     except _Cancelled:
         rc = 128 + signal.SIGTERM
     except Exception as ex:  # main() catches these; a failure in main itself
@@ -2880,7 +2812,7 @@ if __name__ == "__main__":
         try:
             rc = main(sys.argv[1:], sess)
         except SystemExit as ex:
-            rc = exit_code(ex)
+            rc = core.exit_code(ex)
         finally:
             sys.stdout.flush()
             sess.stop()

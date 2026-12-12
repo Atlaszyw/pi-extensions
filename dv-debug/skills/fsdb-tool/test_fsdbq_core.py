@@ -479,6 +479,62 @@ class TestReviewFixes(unittest.TestCase):
                          ["fsdbq find f a.b \"--eq='h10\"", "fsdbq find f a.b \"--eq='d10\""])
 
 
+class TestRunMain(unittest.TestCase):
+    """run_main, the command runner fsdbq and objq share."""
+
+    def run_main(self, run):
+        out, err = io.StringIO(), io.StringIO()
+        keep = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        try:
+            rc = C.run_main(["value", "f", "a.b"], run, "objq", {"value": "objq value FSDB NAME... @T"},
+                            "/t/objq", "T_RUN_DEBUG")
+        finally:
+            sys.stdout, sys.stderr = keep
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_ok_writes_notes_comments_then_output(self):
+        def run(argv):
+            sys.stdout.write("signal\tvalue\n")
+            C.comment("at 1ns")
+            C.note("n")
+            return 0
+        self.assertEqual(self.run_main(run), (0, "# note: n\n# at 1ns\nsignal\tvalue\n", ""))
+
+    def test_qerror_writes_only_stderr(self):
+        def run(argv):
+            sys.stdout.write("partial\n")
+            C.note("hint")
+            raise C.QError(1, "bad", usage=True, fix=("a.b", ["a.c"]))
+        self.assertEqual(self.run_main(run), (1, "", "objq value: error: bad\nusage: objq value FSDB NAME... @T\n"
+                                                    "try: /t/objq value f a.c\n# note: hint\n"))
+
+    def test_internal_error_one_line(self):
+        def run(argv):
+            sys.stdout.write("partial\n")
+            raise ValueError("boom\nmore")
+        os.environ.pop("T_RUN_DEBUG", None)
+        self.assertEqual(self.run_main(run), (4, "", "objq value: internal error: ValueError: boom\n"))
+        os.environ["T_RUN_DEBUG"] = "1"
+        try:
+            rc, out, err = self.run_main(run)
+        finally:
+            del os.environ["T_RUN_DEBUG"]
+        self.assertEqual((rc, out), (4, ""))
+        self.assertIn("Traceback", err)
+
+    def test_system_exit_keeps_output(self):  # argparse -h
+        def run(argv):
+            sys.stdout.write("usage: x\n")
+            raise SystemExit(0)
+        self.assertEqual(self.run_main(run), (0, "usage: x\n", ""))
+
+        def die(argv):
+            raise SystemExit("gone")
+        self.assertEqual(self.run_main(die), (1, "", "gone\n"))
+        self.assertEqual(C.exit_code(SystemExit(None)), 0)
+
+
 class FakeFile(object):
     def min_time(self): return 0
     def max_time(self): return 100000
