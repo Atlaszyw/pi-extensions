@@ -94,29 +94,73 @@ expect_exit "serve usage" 2 $OUT/fsdbobj serve </dev/null
 same "RTL-only FSDB: no objects" "." "$(ask $F $'objects\t-\t1')"
 expect_row "RTL-only FSDB: info top" $'top\tfixture' ask $F info
 
-expect_row "vc: idcode not in the FSDB" $'!\tno idcode 99999999' ask $U $'vc\t0\t10\t99999999'
-expect_row "edge: not a 1-bit signal" $'!\tidcode '$ID' is not a 1-bit signal' ask $U $'edge\t'$ID$'\t0\t1'
+# one process, several requests: each cursor unloads what it read, and a later request reads
+# the same idcodes again (objects - 1 opens a cursor on every field)
+out=$(printf 'objects\t-\t1\nvc\t0\t40000\t%s\nvc\t0\t40000\t%s\t%s\nrising\t%s\t0\t40000\nedge\t%s\t5000\t2\n' \
+  $ID $ID $LID $CID $CID | $H $U 2>/dev/null)
+# nth K  -- the rows of the Kth reply in $out
+nth() { printf '%s\n' "$out" | awk -v k=$1 '$0=="."{n++; next} n==k-1'; }
+same "stream: one . per request" 5 "$(printf '%s\n' "$out" | grep -cx '\.')"
+same "stream: vc after objects read every field" "0 10000 20000 30000 40000 " "$(nth 2 | cut -f2 | tr '\n' ' ')"
+same "stream: vc of two idcodes, one after the other" \
+  "$ID:0 $ID:10000 $ID:20000 $ID:30000 $ID:40000 $LID:0 $LID:10000 $LID:20000 $LID:30000 $LID:40000 " \
+  "$(nth 3 | awk -F'\t' '{printf "%s:%s ", $1, $2}')"
+same "stream: handle value" "$LID"$'\t20000\t$unit::my_item@2' "$(nth 3 | grep -F "$LID"$'\t20000\t')"
+same "stream: rising" "5000 15000 25000 35000 " "$(nth 4 | tr '\n' ' ')"
+same "stream: edge" 25000 "$(nth 5)"
+# my_item@3 is born at 20000; uvm.fsdb ends at 40000
+A=$(rows $U $'index\tmy_item@3' | awk -F'\t' '$3=="addr"{print $4}')
+same "vc before birth: no rows" "" "$(rows $U $'vc\t0\t10000\t'$A)"
+same "vc from before birth: the first change" "$A 20000 00100000" "$(rows $U $'vc\t10000\t30000\t'$A | tr '\t' ' ')"
+same "vc past the end: the last value" "$ID 40000 00000000000000000000000000000100" \
+  "$(rows $U $'vc\t50000\t60000\t'$ID | tr '\t' ' ')"
+same "rising past the end: none" "" "$(rows $U $'rising\t'$CID$'\t50000\t60000')"
+same "edge -1 from past the end" 35000 "$(rows $U $'edge\t'$CID$'\t60000\t-1')"
+same "edge 1 from past the end" $'short\t0' "$(rows $U $'edge\t'$CID$'\t60000\t1')"
+same "rising: both bounds inclusive" "5000 15000 25000 " "$(rows $U $'rising\t'$CID$'\t5000\t25000' | tr '\n' ' ')"
+same "edge -1 with none before" $'short\t0' "$(rows $U $'edge\t'$CID$'\t5000\t-1')"
+# x to 1 is no edge: fixture.clk2 is x at 0, 1 at 3000, then 0 at 8000 and 1 at 13000
+C2=$(rows $F sig --sig fixture.clk2 | cut -f2)
+same "clk2 goes x->1 at 3000" "$C2 0 x|$C2 3000 1" "$(rows $F $'vc\t0\t5000\t'$C2 | tr '\t' ' ' | paste -sd'|')"
+same "x->1 is no rising edge" "13000 23000 33000 " "$(rows $F $'rising\t'$C2$'\t0\t40000' | tr '\n' ' ')"
+same "x->1 is no edge" 13000 "$(rows $F $'edge\t'$C2$'\t0\t1')"
+same "error: bad time" $'!\tbad time: abc\n.' "$(ask $U $'vc\tabc\t10\t'$ID)"
+same "error: window begin after its end" $'!\twindow begin 20 is after its end 10\n.' "$(ask $U $'vc\t20\t10\t'$ID)"
+same "error: edge count 0" $'!\tbad edge count: 0\n.' "$(ask $U $'edge\t'$CID$'\t0\t0')"
+same "error: idcode not in the FSDB" $'!\tno idcode 99999999\n.' "$(ask $U $'vc\t0\t10\t99999999')"
+same "error: not a 1-bit signal" $'!\tidcode '$ID$' is not a 1-bit signal\n.' "$(ask $U $'edge\t'$ID$'\t0\t1')"
 
 # ---- helper on big FSDBs (gen_big.sh): a read of 100 clock cycles costs the same in a
 # 10x longer history
-# big_read NAME FSDB B  -- one serve process asks for the rising clock edges in [B, B+1000000]
-# (100 cycles; B a multiple of 10000); checks them and sets ms_NAME and kb_NAME
+# big_read NAME FSDB B [RUNS]  -- RUNS (default 1) serve processes each ask for the rising clock
+# edges in [B, B+1000000] (100 cycles; B a multiple of 10000); checks the last reply; sets ms_NAME
+# to the fastest run and kb_NAME to the largest max RSS
 big_read() {
-  local name=$1 f=$2 b=$3 e=$(($3 + 1000000)) c t0
+  local name=$1 f=$2 b=$3 runs=${4:-1} e=$(($3 + 1000000)) c t0 ms kb i best= most=0
   c=$(rows $f sig --sig tb_top.clk | cut -f2)
-  t0=$(date +%s%N)
-  printf 'rising\t%s\t%s\t%s\n' "$c" $b $e | /usr/bin/time -f %M -o $OUT/$name.mem $H $f >$OUT/$name.out 2>/dev/null
-  eval "ms_$name=$(( ($(date +%s%N) - t0) / 1000000 )) kb_$name=$(tail -1 $OUT/$name.mem)"
+  for i in $(seq $runs); do
+    t0=$(date +%s%N)
+    printf 'rising\t%s\t%s\t%s\n' "$c" $b $e | /usr/bin/time -f %M -o $OUT/$name.mem $H $f >$OUT/$name.out 2>/dev/null
+    ms=$(( ($(date +%s%N) - t0) / 1000000 )); kb=$(tail -1 $OUT/$name.mem)
+    { [ -z "$best" ] || [ $ms -lt $best ]; } && best=$ms
+    [ $kb -gt $most ] && most=$kb
+  done
+  eval "ms_$name=$best kb_$name=$most"
   same "$name: 100 rising edges in $b..$e" "100 $((b + 5000)) $((e - 5000))" \
     "$(grep -vxc '\.' $OUT/$name.out) $(head -1 $OUT/$name.out) $(grep -vx '\.' $OUT/$name.out | tail -1)"
 }
 if [ -n "$BIG" ]; then
   if [ -f $BIG/long1.fsdb ] && [ -f $BIG/long10.fsdb ]; then
-    big_read long1 $BIG/long1.fsdb 50000000
-    big_read long10 $BIG/long10.fsdb 50000000
-    echo "big: long1 ${ms_long1}ms ${kb_long1}KB, long10 ${ms_long10}ms ${kb_long10}KB"
+    big_read long1 $BIG/long1.fsdb 50000000 3
+    big_read long10 $BIG/long10.fsdb 50000000 3
+    echo "big: long1 ${ms_long1}ms ${kb_long1}KB, long10 ${ms_long10}ms ${kb_long10}KB (best of 3)"
     [ $ms_long10 -le $((2 * ms_long1)) ] && pass || fail "long10 time <= 2x long1"
     [ $kb_long10 -le $((2 * kb_long1)) ] && pass || fail "long10 memory <= 2x long1"
+    # no walk from the first change: a window deep in long10 loads the flush session it lies in
+    # (about 58 MB), not the history before it (a full load of the clock peaks at 183 MB)
+    big_read deep $BIG/long10.fsdb 99000000000
+    echo "big: long10 @99000000000 ${ms_deep}ms ${kb_deep}KB"
+    [ $kb_deep -lt 120000 ] && pass || fail "long10 window at 99000000000: max RSS < 120 MB"
   else
     fail "no long1.fsdb/long10.fsdb in $BIG (run gen_big.sh $BIG)"
   fi
