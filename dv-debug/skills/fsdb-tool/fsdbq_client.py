@@ -13,7 +13,7 @@ the server (SCM_RIGHTS), so output streams exactly as from a direct run.
   FSDBQ_DAEMON=0   always run directly (one license checkout per call)
   A /dev/fd/N argument (bash <(...)) is a descriptor of this process that the
   server cannot open: such a call runs directly.
-  `objs` and class object field names (my_sb@1.x) run directly: they exit 1
+  `objs`, `rc` and class object field names (my_sb@1.x) run directly: they exit 1
   before the license, which starting the server would check out.
   FSDBQ_IDLE=S     idle seconds before the server exits
   FSDBQ_RUNDIR=D   socket/log directory (default ${TMPDIR:-/tmp}/fsdbq-<uid>)
@@ -53,11 +53,17 @@ _OBJ_WORD = re.compile(r"\w@\d+\.")  # a class object field (my_sb@1.x); a time 
 
 
 def license_free(argv):
-    """True for fsdbq arguments that exit 1 before the license (class objects
-    moved to objq: fsdbq_core.obj_migration): `objs`, or a class object field
-    anywhere among the words. Through the server they would start one, and
-    its license, just to say so."""
-    return argv[:1] == ["objs"] or any(_OBJ_WORD.search(a) for a in argv)
+    """True for fsdbq arguments that exit 1 before the license: `objs` and
+    class object field names (moved to objq: fsdbq_core.obj_migration), and
+    `rc` (moved to fsdbrc). Through the server they would start one, and its
+    license, just to say so. A path is no field name: the word after the
+    command (the FSDB, or errors' LOG), a word ending in .fsdb (--fsdb=F) and
+    a word holding a / are not looked at, so run@1.fsdb is no object."""
+    if argv[:1] in (["objs"], ["rc"]):
+        return True
+    return any(
+        _OBJ_WORD.search(a) for a in argv[2:] if not a.endswith(".fsdb") and "/" not in a
+    )
 
 
 def direct(argv, covq=None):

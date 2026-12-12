@@ -589,6 +589,22 @@ class TestClientRouting(unittest.TestCase):
                      ["value", "f", "uvm_test_top.env.sb.cnt", "@1ns"], ["info", "f"], ["errors", "run.log"]):
             self.assertFalse(Q.license_free(argv), argv)
 
+    def test_fsdb_path_is_no_object_name(self):
+        """An FSDB path (or any path) that looks like <name>@<n>.<x> is no class object
+        field: the call goes to the server as usual."""
+        import fsdbq_client as Q
+        for argv in (["value", "run@1.fsdb", "tb.a", "@1ns"], ["info", "sim@2.out"],
+                     ["changes", "d/run@1.x/novas.fsdb", "tb.a"],
+                     ["errors", "run.log", "--fsdb", "run@1.fsdb"], ["errors", "run.log", "--fsdb=run@1.fsdb"],
+                     ["drivers", "novas.fsdb", "tb.a", "--kdb", "o/run@1.d/simv.daidir"]):
+            self.assertFalse(Q.license_free(argv), argv)
+        self.assertTrue(Q.license_free(["value", "run@1.fsdb", "my_sb@1.x", "@1ns"]))
+
+    def test_rc_runs_directly(self):
+        """`fsdbq rc` exits 1 (moved to fsdbrc) before the license: no server for it."""
+        import fsdbq_client as Q
+        self.assertTrue(Q.license_free(["rc", "f.fsdb", "--timeline", "tl.tsv"]))
+
 
 class TestReviewFixes(unittest.TestCase):
     def test_when_rejects_written_wrong(self):  # all exit 1, before any name is looked up
