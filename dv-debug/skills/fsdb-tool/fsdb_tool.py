@@ -261,6 +261,15 @@ _BUILD_FAILED = (
 )
 
 
+def _obj_src_dir(here):
+    """Where fsdbobj.cpp and build_fsdbobj.sh are: beside this file in the
+    flat layout (install-tools.sh, the THU dev dir), else in the sibling
+    fsdb-class-objects skill."""
+    if os.path.exists(os.path.join(here, "fsdbobj.cpp")):
+        return here
+    return os.path.join(os.path.dirname(here), "fsdb-class-objects")
+
+
 def _build_dirs(here):
     """Where fsdbobj is built: $FSDBQ_BUILDDIR alone when it is set, else
     <tool dir>/build/<sha1(VERDI_HOME)[:12]>, then, for a tool dir the user
@@ -281,7 +290,7 @@ def ensure_fsdbobj():
     older than fsdbobj.cpp / build_fsdbobj.sh, in the first of _build_dirs
     that can be written. Builds hold a flock on <dir>/.lock (build_fsdbobj.sh
     writes a fixed OUT.tmp). A failed build raises ObjUnavailable."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = _obj_src_dir(os.path.dirname(os.path.abspath(__file__)))
     srcs = [os.path.join(here, n) for n in ("fsdbobj.cpp", "build_fsdbobj.sh")]
     dirs = _build_dirs(here)
 
