@@ -391,7 +391,12 @@ def histories(ctx, flds, t0, t1):
     by t1."""
     ids = list(collections.OrderedDict.fromkeys(f.idcode for f in flds))
     hist = ctx.helper.vc(ids, t0, t1) if ids else {}
-    return dict((f.idcode, [(t, _shown(ctx, f, v)) for t, v in hist.get(f.idcode, [])]) for f in flds)
+    kind = dict((f.idcode, f) for f in flds if f.kind in ("handle", "real"))
+    for i, fld in kind.items():  # in place: a long history is held once
+        h = hist.get(i, [])
+        for k, (t, v) in enumerate(h):
+            h[k] = (t, _shown(ctx, fld, v))
+    return dict((f.idcode, hist.get(f.idcode, [])) for f in flds)
 
 
 def values_at(ctx, flds, t):
@@ -403,12 +408,13 @@ def values_at(ctx, flds, t):
 def changes_from(hist, b):
     """(time, value) of each change in hist, a history read from b: the
     value in effect at b first, at b (an object born later: its first value,
-    when it was written); writing the same value again is no change."""
-    out = []
-    for t, v in hist:
-        if not out or v != out[-1][1]:
-            out.append((max(t, b), v))
-    return out
+    when it was written); writing the same value again is no change. A
+    generator: a long history is not copied."""
+    last = None
+    for k, (t, v) in enumerate(hist):
+        if not k or v != last:
+            yield (max(t, b), v)
+            last = v
 
 
 def cell(fld, v, radix):
@@ -678,16 +684,17 @@ def cmd_changes(ctx, a):
     _, b, e, rel = _window(ctx, a)
     hist = histories(ctx, flds, b, e)
     empty = core.none_in(b, e, ctx.clk)
+    # rows are made as emit prints (or counts) them: a long window holds no copy of them
     if len(flds) == 1:
         fld = flds[0]
-        rows = [rel.tcells(t) + [cell(fld, v, a.radix)] for t, v in changes_from(hist[fld.idcode], b)]
+        rows = (rel.tcells(t) + [cell(fld, v, a.radix)] for t, v in changes_from(hist[fld.idcode], b))
         emit(rel.cols("time") + ["value"], rows, a.max, empty)
         return
     merged = sorted(  # stable: glitches within one time keep their order
         ((t, i, v) for i, fld in enumerate(flds) for t, v in changes_from(hist[fld.idcode], b)),
         key=lambda x: x[:2],
     )
-    rows = [rel.tcells(t) + [a.sigs[i], cell(flds[i], v, a.radix)] for t, i, v in merged]
+    rows = (rel.tcells(t) + [a.sigs[i], cell(flds[i], v, a.radix)] for t, i, v in merged)
     emit(rel.cols("time") + ["signal", "value"], rows, a.max, empty)
 
 
@@ -740,13 +747,15 @@ def cmd_sample(ctx, a):
 
     # rel cyc has read the edges of a window holding [b, e] already
     ticks = rel.edges if rel.mode == "cyc" else edges.rising(b, e)
-    rows = []
-    for n, t in enumerate(x for x in ticks if b <= x <= e):
-        ts = t if a.post else max(t - 1, 0)
-        if when is not None and not when.eval(dict((w, at(f, ts)) for w, f in zip(wnames, wflds))):
-            continue
-        rows.append([n] + rel.tcells(t) + [cell(f, at(f, ts), a.radix) for f in out])
-    emit(["edge"] + rel.cols("time") + a.sigs, rows, a.max, core.none_in(b, e, ctx.clk))
+
+    def rows():  # made as emit prints (or counts) them
+        for n, t in enumerate(x for x in ticks if b <= x <= e):
+            ts = t if a.post else max(t - 1, 0)
+            if when is not None and not when.eval(dict((w, at(f, ts)) for w, f in zip(wnames, wflds))):
+                continue
+            yield [n] + rel.tcells(t) + [cell(f, at(f, ts), a.radix) for f in out]
+
+    emit(["edge"] + rel.cols("time") + a.sigs, rows(), a.max, core.none_in(b, e, ctx.clk))
 
 
 CMDS = {

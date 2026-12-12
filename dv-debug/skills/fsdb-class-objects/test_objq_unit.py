@@ -131,6 +131,19 @@ class TestHelper(unittest.TestCase):
         self.assertIn("window begin 10 is after its end 5", cm.exception.text)
         self.assertEqual(h.info().end, 160000)  # the server keeps serving
 
+    def test_bad_rows_read_through(self):
+        """vc and rising parse each row as it is read: a row that does not parse fails the
+        request (after its "." is read, so the next request is answered)."""
+        self.write(dict(DATA, raw={"rising": [["5000"], ["x"], ["7000"]],
+                                   "vc": [["7", "0", "0"], ["7", "y", "1"]]}))
+        h = self.helper_for()
+        for call, what in ((lambda: h.rising(9, 0, 1), "rising"), (lambda: h.vc([7], 0, 1), "vc")):
+            with self.assertRaises(C.ObjUnavailable) as cm:
+                call()
+            self.assertEqual(cm.exception.short, "fsdbobj %s failed" % what)
+            self.assertIn("bad reply", cm.exception.text)
+            self.assertEqual(h.info().end, 160000)
+
     def test_error_text_last_line(self):
         self.write(dict(DATA, vc={}))
         with self.assertRaises(C.ObjUnavailable) as cm:

@@ -167,8 +167,11 @@ class Helper(object):
         short = "fsdbobj %s failed" % what
         raise ObjUnavailable("%s%s (rc %d)\n" % (err, short, rc), short)
 
-    def _ask(self, *fields):
-        """The rows (lists of fields) of the reply to one request."""
+    def _each(self, fields, fn):
+        """Send one request and call fn on each row of its reply (a list of
+        fields) as soon as it is read, so that a long reply is never held as
+        text. An error reply, or a row fn cannot parse (ValueError,
+        LookupError), raises ObjUnavailable once the reply's "." is read."""
         what = fields[0]
         line = "\t".join(str(f) for f in fields) + "\n"
         try:
@@ -176,7 +179,8 @@ class Helper(object):
             self.proc.stdin.flush()
         except (OSError, ValueError):  # the helper has already exited
             self._dead(what)
-        rows = []
+        err = bad = None
+        first = True
         while True:
             raw = self.proc.stdout.readline()
             if not raw:
@@ -184,12 +188,27 @@ class Helper(object):
             text = raw.decode("utf-8", "replace").rstrip("\n")
             if text == ".":
                 break
-            rows.append(text.split("\t"))
+            r = text.split("\t")
+            if first and r[0] == "!":
+                err = "\t".join(r[1:])
+            elif err is None and bad is None:
+                try:
+                    fn(r)
+                except (ValueError, LookupError):
+                    bad = r
+            first = False
         self._started = True
-        if rows and rows[0][0] == "!":
-            short = "fsdbobj %s failed" % what
-            msg = "\t".join(rows[0][1:])
-            raise ObjUnavailable("%s%s: %s\n" % (self._stderr(), short, msg), short)
+        short = "fsdbobj %s failed" % what
+        if err is not None:
+            raise ObjUnavailable("%s%s: %s\n" % (self._stderr(), short, err), short)
+        if bad is not None:
+            raise ObjUnavailable("%s%s: bad reply: %r\n" % (self._stderr(), short, [bad]), short)
+
+    def _ask(self, *fields, fn=None):
+        """The rows of the reply to one request: lists of fields, or what fn
+        makes of each (parsed as it is read, see _each)."""
+        rows = []
+        self._each(fields, (lambda r: rows.append(fn(r))) if fn else rows.append)
         return rows
 
     def _parse(self, what, rows, fn):
@@ -226,41 +245,31 @@ class Helper(object):
         return self._sigs.get(name)
 
     def objects(self, cls=None, born=False):
-        rows = self._ask("objects", cls if cls else "-", 1 if born else 0)
-        return self._parse(
-            "objects",
-            rows,
-            lambda r: ObjRow(r[0], r[1], int(r[2]), None if r[3] == "-" else int(r[3])),
+        return self._ask(
+            "objects", cls if cls else "-", 1 if born else 0,
+            fn=lambda r: ObjRow(r[0], r[1], int(r[2]), None if r[3] == "-" else int(r[3])),
         )
 
     def index(self, names):
-        rows = self._ask("index", *names)
-        return self._parse(
-            "index",
-            rows,
-            lambda r: FieldRow(
-                r[0], r[1], r[2], int(r[3]), r[4], 0 if r[5] == "-" else int(r[5])
-            ),
+        return self._ask(
+            "index", *names,
+            fn=lambda r: FieldRow(r[0], r[1], r[2], int(r[3]), r[4], 0 if r[5] == "-" else int(r[5]))
         )
 
     def uvm(self):
-        rows = self._ask("uvm")
-        return [
-            u
-            for u in self._parse("uvm", rows, lambda r: UvmRow(r[0], r[1], r[2]))
-            if u.path
-        ]
+        return [u for u in self._ask("uvm", fn=lambda r: UvmRow(r[0], r[1], r[2])) if u.path]
 
     def vc(self, ids, t0, t1):
         """{idcode: [(t, value)]}: the value in effect at t0 (written at a time
         that can be before t0), then each change in (t0, t1]. Values stay escaped
         (\\\\, \\t, \\n)."""
-        rows = self._ask("vc", t0, t1, *ids)
         out = dict((i, []) for i in ids)
-        for i, t, v in self._parse(
-            "vc", rows, lambda r: (int(r[0]), int(r[1]), r[2] if len(r) > 2 else "")
-        ):
-            out.setdefault(i, []).append((t, v))
+
+        def add(r):
+            row = (int(r[1]), r[2] if len(r) > 2 else "")
+            out.setdefault(int(r[0]), []).append(row)
+
+        self._each(("vc", t0, t1) + tuple(ids), add)
         return out
 
     def edge(self, idcode, x, n):
@@ -272,7 +281,8 @@ class Helper(object):
         return self._parse("edge", rows[:1] or [[""]], lambda r: int(r[0]))[0]
 
     def rising(self, idcode, b, e):
-        return self._parse("rising", self._ask("rising", idcode, b, e), lambda r: int(r[0]))
+        """The rising edges in [b, e] (ticks)."""
+        return self._ask("rising", idcode, b, e, fn=lambda r: int(r[0]))
 
     def _release(self):
         for f in (self.proc.stdin, self.proc.stdout, self._err):

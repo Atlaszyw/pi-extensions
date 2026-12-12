@@ -5,10 +5,11 @@ same line protocol from the JSON file $FAKE_OBJ_DATA instead of an FSDB:
   {"info": [[field, ...], ...], "sig": [[name, idcode, kind, width], ...],
    "objects": [[object, class, nfields, born], ...], "index": {"<object>": [[...], ...]},
    "uvm": [[object, class, path], ...], "vc": {"<idcode>": [[t, "value"], ...]},
-   "edges": {"<idcode>": [rising edge time, ...]}}
+   "edges": {"<idcode>": [rising edge time, ...]}, "raw": {"<request>": [[field, ...], ...]}}
 
 Rows are written as given (fields joined by TAB), values verbatim: they must already be
-escaped. vc, edge and rising are computed from "vc" and "edges" as the helper does.
+escaped. vc, edge and rising are computed from "vc" and "edges" as the helper does, unless
+"raw" holds the rows to reply to that request with.
 $FAKE_OBJ_LOG: each start appends "start", each request its name. $FAKE_OBJ_SLEEP: on an
 objects request, before replying, write the pid to $FAKE_OBJ_PID and sleep that many seconds. FSDB
 /nonexist.fsdb: cannot open, exit 1."""
@@ -58,7 +59,9 @@ def edges(d, i):
 def request(d, sigs, req):
     f = req.split("\t")
     cmd = f[0]
-    if cmd == "info":
+    if cmd in d.get("raw", {}):
+        out(d["raw"][cmd])
+    elif cmd == "info":
         out(d["info"])
     elif cmd == "sig":
         by = {r[0]: r for r in d["sig"]}
