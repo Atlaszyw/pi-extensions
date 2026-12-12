@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""dv-debug MCP server: fsdbq (FSDB waveforms), covq (VCS coverage) and fsdbrc
-(Verdi signal.rc) as MCP tools over stdio.
+"""dv-debug MCP server: fsdbq (FSDB waveforms), objq (class objects in an FSDB,
+no license), covq (VCS coverage) and fsdbrc (Verdi signal.rc) as MCP tools over
+stdio.
 
 Every tool runs the command-line tool it is named after, and its parameters
 are generated from that command's own argparse definition: a tool call does
@@ -16,8 +17,8 @@ are not given and cov_delta compares two items tables, so nothing needs a
 Standard library only; Python 3.6+ (Verdi's bundled Python works).
 
 Environment:
-  DV_DEBUG_TOOL_DIR  take fsdbq, covq and fsdbrc from this directory (a flat
-                     install such as ~/Tools/fsdb_tool) instead of the skills
+  DV_DEBUG_TOOL_DIR  take fsdbq, objq, covq and fsdbrc from this directory (a
+                     flat install such as ~/Tools/fsdb_tool) instead of the skills
   DV_DEBUG_OUT       where outputs are saved
                      (default ~/fsdbq_out/mcp-<date>-<time>-<pid>)
   DV_DEBUG_PROGRESS  seconds between progress notifications (default 10)
