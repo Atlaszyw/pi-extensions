@@ -1188,45 +1188,68 @@ def _drop_options(argv, drop):
     return out
 
 
+def _from_at(at, rel):
+    """-b/-e value rel (+/-..., relative to @T at) as one absolute time: at's
+    terms, then rel's (5ns and +2cyc: 5ns+2cyc). A bare 0 gets a unit."""
+    body = at.lstrip("@")
+    if re.match(r"^0+(?:\.0*)?$", body):
+        body = "0ns"
+    return body + rel
+
+
+def _objs_words(a):
+    """objq words for `fsdbq objs` a: fields of OBJ at @T, else list (its -b/-e
+    made absolute, objq list takes no @T); --clk, --max and --bin kept."""
+    keep = ["--clk", a.clk] if a.clk else []
+    if "--max" in getattr(a, "given", []):
+        keep += ["--max", str(a.max)]
+    if a.radix == "bin":
+        keep.append("--bin")
+    if a.items and a.at:
+        return ["fields", a.fsdb, a.items[0], "@" + a.at.lstrip("@")] + keep
+    words = ["list", a.fsdb]
+    for opt, v in (("--class", a.cls), ("--grep", a.grep), ("-b", a.b), ("-e", a.e)):
+        if v is not None:
+            if opt in ("-b", "-e") and a.at and v[:1] in ("+", "-"):
+                v = _from_at(a.at, v)
+            words += [opt, v]
+    return words + keep
+
+
 def obj_migration(a, argv, fsdbq_prog, objq_prog):
     """Class objects moved to objq, which needs no license: `fsdbq objs ...`
     or a class object field among the names a reads -> QError (exit 1), else
     None. Only the arguments are looked at, so it runs before the license is
     checked out. try: is the objq command when objq answers the same request
     (objs: list, or fields of OBJ @T; value/changes/find/sample when every
-    name but --clk is an object field: the same words, less the options the
-    fsdbq command ignores, which objq refuses). The signature is
-    rc_migration's; no rule here needs fsdbq_prog."""
+    name, --when's included, is an object field and --clk is not: the same
+    words, less the options the fsdbq command ignores, which objq refuses).
+    The signature is rc_migration's; no rule here needs fsdbq_prog."""
     if a.cmd == "objs":
         if len(a.items) > 1:
             return QError(EXIT_USAGE, "give at most one object", usage=True)
-        if a.items and a.at:
-            words = ["fields", a.fsdb, a.items[0], "@" + a.at.lstrip("@")]
-        else:
-            words = ["list", a.fsdb]
-            for opt, v in (("--class", a.cls), ("--grep", a.grep), ("-b", a.b), ("-e", a.e)):
-                if v is not None:
-                    words += [opt, v]
         return QError(EXIT_USAGE, "class objects moved to objq (no license)",
-                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in words])])
+                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in _objs_words(a)])])
     names = []
     for attr in ("items", "sigs", "sig", "valid", "ready"):
         v = getattr(a, attr, None)
         names += [v] if isinstance(v, str) else (v or [])
     when = getattr(a, "when", None)
-    if when and _OBJ_NAME.search(when):  # an RTL-only --when is left to the command
-        names += When(when).names
     clk = getattr(a, "clk", None)
+    if not any(_OBJ_NAME.search(n) for n in names + [when or "", clk or ""]):
+        return None  # RTL only (a --when written wrong is left to the command)
+    if when:
+        names += When(when).names
     objs = [n for n in names + ([clk] if clk else []) if _OBJ_NAME.search(n)]
-    if not objs:
-        return None
     if a.cmd not in _OBJQ_SAME:
         return QError(EXIT_USAGE, "class object field has no RTL driver: %s (objq reads class objects)" % objs[0])
-    if all(_OBJ_NAME.search(n) for n in names):
-        words = _drop_options(argv, set(ignored(a)) | set(["--kdb"]))
-        return QError(EXIT_USAGE, "class object fields moved to objq (no license): %s" % objs[0],
-                      tries=[" ".join([objq_prog] + [shell_quote(w) for w in words])])
-    return QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % objs[0])
+    if not all(_OBJ_NAME.search(n) for n in names):
+        return QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % objs[0])
+    if clk and _OBJ_NAME.search(clk):
+        return QError(EXIT_USAGE, "--clk must be an RTL clock, not a class object field: %s" % clk)
+    words = _drop_options(argv, set(ignored(a)) | set(["--kdb"]))
+    return QError(EXIT_USAGE, "class object fields moved to objq (no license): %s" % objs[0],
+                  tries=[" ".join([objq_prog] + [shell_quote(w) for w in words])])
 
 
 def _subparsers(p):

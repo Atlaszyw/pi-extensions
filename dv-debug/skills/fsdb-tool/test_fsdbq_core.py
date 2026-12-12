@@ -382,6 +382,30 @@ def help_text(cmd):
         sys.stdout = old
 
 
+
+class _FakeFsdb(object):
+    """An FSDB from 0 to 100000 ticks, for core.times."""
+
+    def min_time(self):
+        return 0
+
+    def max_time(self):
+        return 100000
+
+
+class _FakeEdges(object):
+    """Rising edges at 5000, 15000, ..., 95000 ticks."""
+    ticks = list(range(5000, 100000, 10000))
+
+    def edge(self, x, n):
+        ts = [t for t in self.ticks if t > x] if n > 0 else [t for t in self.ticks if t < x][::-1]
+        if len(ts) < abs(n):
+            raise C.EdgeShort(len(ts), x, n)
+        return ts[abs(n) - 1]
+
+    def rising(self, b, e):
+        return [t for t in self.ticks if b <= t <= e]
+
 class TestCommon(unittest.TestCase):
     def test_ignored(self):
         a = C.parse_argv(["drivers", "f", "a.b", "--clk", "c", "@1ns"])
@@ -428,7 +452,7 @@ class TestCommon(unittest.TestCase):
         self.assertEqual((e.code, e.msg), (1, "class objects moved to objq (no license)"))
         self.assertEqual(e.tries, ["objq list u.fsdb --class my_item"])
         e = mig(["objs", "u.fsdb", "--grep", "env.sb", "-b", "15ns", "-e", "25ns", "--max", "5"])
-        self.assertEqual(e.tries, ["objq list u.fsdb --grep env.sb -b 15ns -e 25ns"])
+        self.assertEqual(e.tries, ["objq list u.fsdb --grep env.sb -b 15ns -e 25ns --max 5"])
         e = mig(["objs", "u.fsdb", "my_sb@1", "@25000ps", "--class", "x"])
         self.assertEqual(e.tries, ["objq fields u.fsdb my_sb@1 @25000ps"])
         self.assertEqual(mig(["objs", "u.fsdb", "my_sb@1", "--at", "25ns"]).tries, ["objq fields u.fsdb my_sb@1 @25ns"])
@@ -465,9 +489,7 @@ class TestCommon(unittest.TestCase):
         e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
         self.assertEqual((e.code, e.msg, e.tries), (1, "give at most one object", []))
 
-    def test_obj_migration_try_runs_in_objq(self):
-        """The objq try: line runs as printed: the options the fsdbq command
-        ignores (objq refuses them) and --kdb are left out."""
+    def _objq(self):
         here = os.path.dirname(os.path.abspath(__file__))
         for d in (here, os.path.join(here, "..", "fsdb-class-objects")):  # flat dir, or the skills
             if os.path.isfile(os.path.join(d, "objq.py")):
@@ -476,7 +498,64 @@ class TestCommon(unittest.TestCase):
         else:
             self.skipTest("objq.py not found")
         import objq
+        return objq
+
+    def assertTryRuns(self, argv, want):
+        """The objq try: line for fsdbq argv is want; objq parses it and finds the
+        same @T (fields, value) and -b/-e window (the rest) as fsdbq would."""
         import shlex
+        objq = self._objq()
+        e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
+        self.assertEqual(e.tries, [want], argv)
+        q = objq.parse_argv(shlex.split(want)[1:])
+        a = C.parse_argv(argv)
+        clk = C.Clock("1ps")
+
+        def at(ns):
+            return C.times(_FakeFsdb(), clk, ns, _FakeEdges() if ns.clk else None, window=True)
+
+        got, ref = at(q), at(a)
+        if q.cmd in ("fields", "value"):
+            self.assertEqual(got.anchor, ref.anchor, want)
+        else:
+            self.assertEqual((got.b, got.e), (ref.b, ref.e), want)
+            if q.cmd != "list":
+                self.assertEqual(got.anchor, ref.anchor, want)
+        return q
+
+    def test_obj_migration_objs_try_runs_in_objq(self):
+        """objs keeps --clk, --max and --bin; list's -b/-e relative to @T become
+        absolute (objq list takes no @T)."""
+        for argv, want in (
+            (["objs", "F", "my_sb@1", "@5ns+2cyc", "--clk", "C"], "objq fields F my_sb@1 @5ns+2cyc --clk C"),
+            (["objs", "F", "--clk", "C", "-b", "+2cyc", "@5ns"], "objq list F -b 5ns+2cyc --clk C"),
+            (["objs", "F", "--class", "x", "@25ns", "-b", "-1cyc", "-e=+10ns", "--clk", "C"],
+             "objq list F --class x -b 25ns-1cyc -e 25ns+10ns --clk C"),
+            (["objs", "F", "-b", "15ns", "-e", "+2cyc", "@5ns", "--clk", "C"],
+             "objq list F -b 15ns -e 5ns+2cyc --clk C"),
+            (["objs", "F", "@0", "-e", "+2cyc", "--clk", "C"], "objq list F -e 0ns+2cyc --clk C"),
+            (["objs", "F", "-b", "10ns", "@30ns"], "objq list F -b 10ns"),
+            (["objs", "F", "my_sb@1", "--at", "25ns", "--max", "3", "--bin", "--kdb", "k", "--rel", "cyc"],
+             "objq fields F my_sb@1 @25ns --max 3 --bin"),
+        ):
+            self.assertTryRuns(argv, want)
+
+    def test_obj_migration_when_names_count(self):
+        """An RTL --when name with object fields is the mixed case: no try."""
+        argv = ["sample", "u.fsdb", "--clk", "tb.clk", "--when", "tb.v", "my_sb@1.x"]
+        e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
+        self.assertEqual((e.code, e.msg, e.tries),
+                         (1, "read RTL signals with fsdbq and class object fields with objq: my_sb@1.x", []))
+        # an object field as --clk, the names all object fields: objq refuses it too
+        argv = ["changes", "u.fsdb", "my_sb@1.x", "--clk", "my_sb@1.c"]
+        e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
+        self.assertEqual((e.code, e.msg, e.tries),
+                         (1, "--clk must be an RTL clock, not a class object field: my_sb@1.c", []))
+
+    def test_obj_migration_try_runs_in_objq(self):
+        """The objq try: line runs as printed: the options the fsdbq command
+        ignores (objq refuses them) and --kdb are left out."""
+        objq = self._objq()
         for argv, want in (
             (["value", "u.fsdb", "my_sb@1.cnt", "@1ns", "-b", "0", "-e=1ns", "--rel", "time", "--kdb", "k",
               "--max", "3", "--bin", "--clk", "tb.clk"],
@@ -488,9 +567,7 @@ class TestCommon(unittest.TestCase):
             (["sample", "u.fsdb", "--clk", "tb.clk", "my_sb@1.cnt", "--kdb", "k", "--rel", "cyc", "@5ns"],
              "objq sample u.fsdb --clk tb.clk my_sb@1.cnt --rel cyc @5ns"),
         ):
-            e = C.obj_migration(C.parse_argv(argv), argv, "fsdbq", "objq")
-            self.assertEqual(e.tries, [want], argv)
-            self.assertEqual(objq.parse_argv(shlex.split(want)[1:]).cmd, argv[0])
+            self.assertEqual(self.assertTryRuns(argv, want).cmd, argv[0])
             with self.assertRaises(C.QError):  # the dropped words are what objq refuses
                 objq.parse_argv(argv)
 
