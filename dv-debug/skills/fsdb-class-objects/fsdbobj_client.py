@@ -45,15 +45,29 @@ _BUILD_FAILED = (
 )
 
 
+_SOURCES = ("fsdbobj.cpp", "build_fsdbobj.sh")
+
+
 def build_dirs(here):
     """Where fsdbobj is built: $OBJQ_BUILDDIR alone when it is set (a relative
-    path against the cwd), else <here>/build/<sha1(VERDI_HOME)[:12]>, then, for a
-    directory the user cannot write, ${XDG_CACHE_HOME:-~/.cache}/objq/<same hash>."""
+    path against the cwd), else <here>/build/<key>, then, for a directory the
+    user cannot write, ${XDG_CACHE_HOME:-~/.cache}/objq/<key>. The key hashes
+    VERDI_HOME and the content of fsdbobj.cpp and build_fsdbobj.sh in here: a
+    binary built from other sources is never in its directory, whatever the
+    files' mtimes (a copy that keeps them, rsync -a or cp -p, can make old
+    sources look newer than a binary)."""
     d = os.environ.get("OBJQ_BUILDDIR")
     if d:
         return [os.path.join(os.getcwd(), d)]
-    verdi = os.environ.get("VERDI_HOME", "").encode("utf-8")
-    h = hashlib.sha1(verdi).hexdigest()[:12]
+    key = hashlib.sha1(os.environ.get("VERDI_HOME", "").encode("utf-8"))
+    for n in _SOURCES:
+        key.update(b"\0")
+        try:
+            with open(os.path.join(here, n), "rb") as f:
+                key.update(f.read())
+        except OSError:  # a missing source: the build says so
+            pass
+    h = key.hexdigest()[:12]
     cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache"
     )
@@ -68,7 +82,7 @@ def ensure_fsdbobj():
     if os.environ.get("OBJQ_HELPER"):
         return os.environ["OBJQ_HELPER"]
     here = os.path.dirname(os.path.abspath(__file__))
-    srcs = [os.path.join(here, n) for n in ("fsdbobj.cpp", "build_fsdbobj.sh")]
+    srcs = [os.path.join(here, n) for n in _SOURCES]
     dirs = build_dirs(here)
 
     def fresh(exe):

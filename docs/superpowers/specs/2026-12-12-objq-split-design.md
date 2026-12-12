@@ -139,7 +139,7 @@ objq sample  FSDB --clk C NAME... [--when EXPR] [--post] [-b T] [-e T] [@T] [--r
   - 删掉 `objs` 在 parser、`COLS`、`USAGE`、`USES`、`EXAMPLES` 里的条目；
   - `EXIT_DOC` 里 exit 3 的说明改成只指 KDB。
 - **文件放哪里**：`dv-debug/skills/fsdb-class-objects/`，包括 `objq`、`objq.py`、`fsdbobj.cpp`、`build_fsdbobj.sh`、测试，以及从 `fsdb-tool/testdata/` 移过来的 `testdata/class_obj/`。
-- **编译目录**：先 `<objq 所在目录>/build/<sha1(VERDI_HOME)[:12]>`，不可写时用 `${XDG_CACHE_HOME:-~/.cache}/objq/<同一个 hash>`。
+- **编译目录**：先 `<objq 所在目录>/build/<hash>`，不可写时用 `${XDG_CACHE_HOME:-~/.cache}/objq/<同一个 hash>`。hash 取 `VERDI_HOME` 加上 `fsdbobj.cpp`、`build_fsdbobj.sh` 两个文件内容的 sha1 前 12 位：源码一变就换目录，保留 mtime 的拷贝（`rsync -a`、`cp -p`）也不会让旧的二进制被当成新的（2026-12-13 终审修正）。
 - **环境变量改名**：`FSDBQ_BUILDDIR` 改为 `OBJQ_BUILDDIR`，`FSDBQ_DEBUG` 改为 `OBJQ_DEBUG`（打印编译器输出），`FSDBQ_CXX` 改为 `OBJQ_CXX`（编译器，`build_fsdbobj.sh` 读它）。fsdbq 原来的 `build/` 目录和 `~/.cache/fsdbq/` 不用清理。
 
 ### fsdbq 的变化

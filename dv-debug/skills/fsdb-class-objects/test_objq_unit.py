@@ -218,9 +218,37 @@ class TestEnsure(unittest.TestCase):
         del os.environ["OBJQ_BUILDDIR"]
         os.environ["VERDI_HOME"] = "/v"
         os.environ["XDG_CACHE_HOME"] = "/cache"
-        h = C.hashlib.sha1(b"/v").hexdigest()[:12]
-        self.assertEqual(C.build_dirs(HERE),
-                         [os.path.join(HERE, "build", h), os.path.join("/cache", "objq", h)])
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for n in ("fsdbobj.cpp", "build_fsdbobj.sh"):
+            shutil.copy(os.path.join(HERE, n), d)
+        dirs = C.build_dirs(d)
+        h = os.path.basename(dirs[0])
+        self.assertEqual(dirs, [os.path.join(d, "build", h), os.path.join("/cache", "objq", h)])
+        self.assertRegex(h, "^[0-9a-f]{12}$")
+
+        def key_with(name, text):
+            """The build key with file name of d holding text (then put back)."""
+            path = os.path.join(d, name)
+            with open(path, "rb") as f:
+                old = f.read()
+            with open(path, "wb") as f:
+                f.write(text)
+            try:
+                return os.path.basename(C.build_dirs(d)[0])
+            finally:
+                with open(path, "wb") as f:
+                    f.write(old)
+
+        # the key is VERDI_HOME and the content of both sources: a binary built from other
+        # sources (an older objq, a copy that kept old mtimes) is never taken
+        with open(os.path.join(HERE, "fsdbobj.cpp"), "rb") as f:
+            cpp = f.read()
+        self.assertNotEqual(key_with("fsdbobj.cpp", cpp + b"// changed\n"), h)
+        self.assertNotEqual(key_with("build_fsdbobj.sh", b"# another build\n"), h)
+        self.assertEqual(key_with("fsdbobj.cpp", cpp), h)  # same bytes, new mtime: same key
+        os.environ["VERDI_HOME"] = "/v2"
+        self.assertNotEqual(os.path.basename(C.build_dirs(d)[0]), h)
 
     def test_failed_build_message(self):
         d = tempfile.mkdtemp()
