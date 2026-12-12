@@ -9,6 +9,14 @@
 
 这个包原名 `compaction-model`，2026-12-11 改名并扩成现在的样子。压缩模型的命令、参数、环境变量都没变。
 
+另外带有个人常用的 skill（`skills/`），不用设置文件：
+
+| skill | 用途 |
+|---|---|
+| `slang-lint` | 用 slang 给 RTL 或 UVM 测试平台做 lint 和编译检查。它能直接复用 VCS 的 filelist：附带的 `vcs-compat.f` 会跳过 VCS 专用选项。skill 里有环境报错和代码报错的对照表，说明怎么处理 VCS 加密的 UVM、`$fsdb*` 系统任务、宏跨文件可见和 timescale，什么时候不该用 `--lint-only`，以及怎么开警告、怎么屏蔽第三方代码 |
+
+`slang-lint` 需要 slang 在 PATH 里。目前在 slang 12.2 上验证过，CentOS 7 可以用 musl 静态版。
+
 ## 设置文件
 
 ```json

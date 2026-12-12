@@ -6,7 +6,8 @@
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./extensions/personalize/index.ts"]
+    "extensions": ["./extensions/personalize/index.ts"],
+    "skills": ["./skills"]
   },
   "scripts": {
     "test": "node --test test/*.test.ts",

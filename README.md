@@ -4,7 +4,7 @@
 
 | 包 | 内容 | 命令 |
 |---|---|---|
-| `personalize` | 个性化设置，共用 `~/.pi/agent/personalize.json`：上下文压缩（自动压缩和 `/compact`）改用指定的 provider/模型，对话模型不变；界面里的方括号标签（`[群聊]`、`[skill]` 等）画成彩色胶囊，列位置不变、鼠标点击不受影响；原名 `compaction-model`；说明见 `personalize/README.md` | `/compaction-model`、`/capsule` |
+| `personalize` | 个性化设置，共用 `~/.pi/agent/personalize.json`：上下文压缩（自动压缩和 `/compact`）改用指定的 provider/模型，对话模型不变；界面里的方括号标签（`[群聊]`、`[skill]` 等）画成彩色胶囊，列位置不变、鼠标点击不受影响；原名 `compaction-model`；另带个人常用 skill：`slang-lint`（用 slang 做 lint 和编译检查，可直接复用 VCS filelist）；说明见 `personalize/README.md` | `/compaction-model`、`/capsule` |
 | `subagents` | 子代理：`subagent` 工具把任务交给有名字的子代理，每个在单独的 pi 进程里运行，可并行、嵌套、续接；dv-rampup / dv-vp 的子代理和编排命令靠它派发；替代 pi-subagents，无 npm 依赖；说明见 `subagents/README.md` | `/subagents` |
 | `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；输入框上方实时监视输出，长输出只给模型关键行摘要，定时检查进展（模型按任务时长自动定间隔，也可在面板里选）；输入框下面的 `[后台进程]`、`[转到后台]` 和进程面板全部用鼠标操作；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | – |
 | `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
