@@ -227,11 +227,14 @@ def bits(n, w):
 
 
 # uvm.fsdb in miniature (my_sb@1 points at my_item@2 from 20000ps; my_item@3 is born at
-# 20000ps), plus plain.fsdb's two packages that both hold item@1, and a string with escapes
+# 20000ps), plus plain.fsdb's two packages that both hold item@1, a string with escapes, and
+# RTL signals: clocks tb_top.clk (rising at 5, 15, 25, 35ns) and tb_top.clk2 (10, 30ns), an
+# 8-bit tb_top.bus
 OBJ_DATA = {
     "info": [["unit", "1ps"], ["begin", "0"], ["end", "40000"], ["top", "tb_top"],
              ["top", "$object_root"]],
-    "sig": [["tb_top.clk", "9", "vec", "1"]],
+    "sig": [["tb_top.clk", "9", "vec", "1"], ["tb_top.clk2", "21", "vec", "1"],
+            ["tb_top.bus", "20", "vec", "8"]],
     "objects": [["my_sb@1", "$unit.my_sb", "25", "0"],
                 ["my_item@2", "$unit.my_item", "26", "10000"],
                 ["my_item@3", "$unit.my_item", "26", "20000"],
@@ -259,7 +262,7 @@ OBJ_DATA = {
            "8": [[0, "null"], [20000, "$unit::my_item@2"]],
            "10": [[0, "uvm_test_top.env.sb"]],
            "16": [[0, "old"]],
-           "11": [[10000, bits(0x10, 8)]],
+           "11": [[10000, bits(0x10, 8)], [15000, bits(0x10, 8)], [30000, "zzzzzzzz"]],
            "17": [[20000, bits(0x20, 8)]],
            "12": [[0, "a\\tb\\nc\\\\d"]],
            "18": [[0, "0.25"]],
@@ -267,6 +270,7 @@ OBJ_DATA = {
            "14": [[5000, bits(2, 32)]],
            "15": [[0, "uvm_pkg.uvm_domain@2"]],
            "19": [[0, "uvm"]]},
+    "edges": {"9": [5000, 15000, 25000, 35000], "21": [10000, 30000]},
 }
 
 
@@ -445,6 +449,139 @@ class TestCommands(unittest.TestCase):
                        "@25000ps", FAKE_OBJ_LOG=log)
         with open(log) as f:
             self.assertEqual(f.read().split(), ["start", "info", "objects", "index", "vc"])
+
+    def test_changes(self):
+        out = self.assertRow("40000ps\t32'h00000004", "changes", "F", "my_sb@1.match_cnt", "-b", "0", "-e", "40ns")
+        self.assertEqual(out, ["time\tvalue", "0ps\t32'h00000000", "10000ps\t32'h00000001",
+                               "20000ps\t32'h00000002", "30000ps\t32'h00000003", "40000ps\t32'h00000004"])
+        # the value in effect at -b comes first, at -b
+        out = self.assertRow("25000ps\t32'h00000002", "changes", "F", "my_sb@1.match_cnt", "-b", "25ns")
+        self.assertEqual(out[1:], ["25000ps\t32'h00000002", "30000ps\t32'h00000003", "40000ps\t32'h00000004"])
+        # a write of the same value (15000ps) is no change
+        out = self.assertRow("10000ps\t8'h10", "changes", "F", "my_item@2.addr")
+        self.assertEqual(out[1:], ["10000ps\t8'h10", "30000ps\t8'hzz"])
+        self.assertRow("0ps\tnull", "changes", "F", "my_sb@1.last")
+        self.assertRow("20000ps\tmy_item@2", "changes", "F", "my_sb@1.last")
+
+    def test_changes_born_late(self):
+        # an object born after -b starts at its first value; born after -e: no row
+        rc, out, err = self.objq("changes", "F", "my_item@3.addr", "-b", "5ns", "-e", "30ns")
+        self.assertEqual(out, ["time\tvalue", "20000ps\t8'h20"])
+        rc, out, err = self.objq("changes", "F", "my_item@3.addr", "-e", "15ns")
+        self.assertEqual((rc, out), (0, ["time\tvalue", "(none in 0ps..15000ps)"]))
+
+    def test_changes_several(self):
+        rc, out, err = self.objq("changes", "F", "my_sb@1.match_cnt", "my_item@3.addr", "-b", "15ns", "-e", "25ns")
+        self.assertEqual(out, ["time\tsignal\tvalue", "15000ps\tmy_sb@1.match_cnt\t32'h00000001",
+                               "20000ps\tmy_sb@1.match_cnt\t32'h00000002", "20000ps\tmy_item@3.addr\t8'h20"])
+
+    def test_changes_rel(self):
+        rc, out, err = self.objq("changes", "F", "my_sb@1.match_cnt", "@25000ps", "-b", "-10ns", "-e", "+10ns")
+        self.assertEqual(out, ["# at 25000ps", "time\trel\tvalue", "15000ps\t-10000ps\t32'h00000001",
+                               "20000ps\t-5000ps\t32'h00000002", "30000ps\t+5000ps\t32'h00000003"])
+        # -1cyc / +1cyc from 25000ps: 15000ps..35000ps
+        rc, out, err = self.objq("changes", "F", "my_sb@1.match_cnt", "@25000ps", "-b", "-1cyc", "-e", "+1cyc",
+                                 "--clk", "tb_top.clk")
+        self.assertEqual(out, ["# at 25000ps clk tb_top.clk", "time\trel\tvalue", "15000ps\t-1cyc\t32'h00000001",
+                               "20000ps\t-1cyc\t32'h00000002", "30000ps\t0cyc\t32'h00000003"])
+
+    def test_changes_deref(self):
+        rc, out, err = self.objq("changes", "F", "my_sb@1.last.addr")
+        self.assertEqual((rc, out), (1, []))
+        self.assertIn("only in value", err[0])
+
+    def test_changes_rtl_name(self):
+        rc, out, err = self.objq("changes", "F", "tb_top.clk", "-b", "0")
+        self.assertEqual(rc, 1)
+        self.assertTrue(err[-1].startswith("try: ") and err[-1].endswith(" changes F tb_top.clk -b 0"), err)
+
+    def test_find(self):
+        out = self.assertRow("30000ps\t32'h00000003", "find", "F", "my_sb@1.match_cnt", "--eq", "3")
+        self.assertEqual(out, ["time\tvalue", "30000ps\t32'h00000003"])
+        # the value in effect at -b counts, at -b
+        self.assertRow("35000ps\t32'h00000003", "find", "F", "my_sb@1.match_cnt", "--eq", "'h3", "-b", "35ns")
+        rc, out, err = self.objq("find", "F", "my_sb@1.match_cnt", "--eq", "'h2", "-b", "35ns")
+        self.assertEqual(out, ["time\tvalue", "(none in 35000ps..40000ps)"])
+        self.assertRow("20000ps\tmy_item@2", "find", "F", "my_sb@1.last", "--eq", "my_item@2")
+        self.assertRow("30000ps\t8'hzz", "find", "F", "my_item@2.addr", "--x")
+        # a string field compares as text: 10 is no ambiguous number there
+        rc, out, err = self.objq("find", "F", "pkt@1.name", "--eq", "10")
+        self.assertEqual((rc, out), (0, ["time\tvalue", "(none in 0ps..40000ps)"]), err)
+
+    def test_find_all_and_born_late(self):
+        out = self.assertRow("20000ps\t8'h20", "find", "F", "my_item@3.addr", "--eq", "'h20", "--all")
+        self.assertEqual(out[1:], ["20000ps\t8'h20"])
+        # the time before birth holds no 0
+        rc, out, err = self.objq("find", "F", "my_item@3.addr", "--eq", "0")
+        self.assertEqual(out, ["time\tvalue", "(none in 0ps..40000ps)"])
+
+    def test_find_needs_one_test(self):
+        rc, out, err = self.objq("find", "F", "my_sb@1.match_cnt")
+        self.assertEqual((rc, err[0]), (1, "objq find: error: give exactly one of --eq V or --x"))
+
+    def test_sample(self):
+        out = self.assertRow("2\t25000ps\t32'h00000002",
+                             "sample", "F", "--clk", "tb_top.clk", "my_sb@1.match_cnt", "-e", "40ns")
+        self.assertEqual(out, ["edge\ttime\tmy_sb@1.match_cnt", "0\t5000ps\t32'h00000000",
+                               "1\t15000ps\t32'h00000001", "2\t25000ps\t32'h00000002",
+                               "3\t35000ps\t32'h00000003"])
+        self.assertRow("3\t35000ps\t32'h00000003", "sample", "F", "--clk", "tb_top.clk",
+                       "--when", "my_sb@1.match_cnt == 3", "my_sb@1.match_cnt")
+
+    def test_sample_post_and_born_late(self):
+        # tb_top.clk2 rises at 10000ps, when match_cnt changes: before it 0, --post 1
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk2", "my_sb@1.match_cnt", "my_item@3.addr")
+        self.assertEqual(out, ["edge\ttime\tmy_sb@1.match_cnt\tmy_item@3.addr",
+                               "0\t10000ps\t32'h00000000\t-", "1\t30000ps\t32'h00000002\t8'h20"])
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk2", "my_sb@1.match_cnt", "--post")
+        self.assertEqual(out[1:], ["0\t10000ps\t32'h00000001", "1\t30000ps\t32'h00000003"])
+
+    def test_sample_rel(self):
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "my_sb@1.match_cnt", "@25000ps",
+                                 "-b", "-1cyc", "-e", "+1cyc")
+        self.assertEqual(out, ["# at 25000ps clk tb_top.clk", "edge\ttime\trel\tmy_sb@1.match_cnt",
+                               "0\t15000ps\t-1cyc\t32'h00000001", "1\t25000ps\t0cyc\t32'h00000002",
+                               "2\t35000ps\t+1cyc\t32'h00000003"])
+
+    def test_sample_when_one_vc(self):
+        log = os.path.join(self.tmp, "log")
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "--when", "my_item@3.addr == 8'h20",
+                                 "my_sb@1.match_cnt", FAKE_OBJ_LOG=log)
+        self.assertEqual(out, ["edge\ttime\tmy_sb@1.match_cnt", "2\t25000ps\t32'h00000002",
+                               "3\t35000ps\t32'h00000003"], err)
+        with open(log) as f:
+            reqs = f.read().split()
+        self.assertEqual((reqs.count("start"), reqs.count("vc")), (1, 1), reqs)
+
+    def test_sample_when_rtl_name(self):
+        # --when names are read like the others; --clk is RTL by design
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "--when", "tb_top.rst == 1",
+                                 "my_sb@1.match_cnt")
+        self.assertEqual((rc, err), (1, ["objq sample: error: read RTL signals with fsdbq and class object"
+                                         " fields with objq: tb_top.rst"]))
+
+    def test_value_cyc(self):
+        out = self.assertRow("my_sb@1.match_cnt\t32'h00000002",
+                             "value", "F", "my_sb@1.match_cnt", "@5000ps+2cyc", "--clk", "tb_top.clk")
+        self.assertIn("# at 25000ps clk tb_top.clk", out)
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "@5000ps+9cyc", "--clk", "tb_top.clk")
+        self.assertEqual((rc, err[0]), (1, "objq value: error: @5000ps+9cyc: only 3 rising edges after 5000ps"))
+
+    def test_list_cyc(self):
+        rc, out, err = self.objq("list", "F", "--class", "my_item", "-b", "5000ps+1cyc", "--clk", "tb_top.clk")
+        self.assertEqual(out[1:], ["my_item@3\t$unit.my_item\t-\t20000ps\t26"], err)
+
+    def test_clk_checks(self):  # Review Focus 4
+        rc, out, err = self.objq("sample", "F", "--clk", "my_sb@1.match_cnt", "my_sb@1.match_cnt")
+        self.assertEqual((rc, out, err[0]), (1, [], "objq sample: error: --clk must be an RTL clock,"
+                                                     " not a class object field: my_sb@1.match_cnt"))
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.bus", "my_sb@1.match_cnt")
+        self.assertEqual((rc, out, err[0]), (1, [], "objq sample: error: --clk must be a 1-bit signal:"
+                                                     " tb_top.bus is 8 bits"))
+        rc, out, err = self.objq("sample", "F", "--clk", "no.clk", "my_sb@1.match_cnt")
+        self.assertEqual((rc, out, err[0]), (2, [], "objq sample: error: signal not found: no.clk"))
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "@0", "--clk", "no.clk")
+        self.assertEqual((rc, err[0]), (2, "objq value: error: signal not found: no.clk"))
 
     def start(self, cmd, env):
         """Popen of cmd in its own session (cleaned up with the session)."""

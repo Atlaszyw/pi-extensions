@@ -10,7 +10,9 @@ Names: my_sb@1.match_cnt (class and creation index), pa::item@1.v when two
 packages hold an item@1, or the UVM path uvm_test_top.env.sb.match_cnt;
 inherited fields with or without super.; value follows handle fields
 (my_sb@1.last.addr). RTL signals are fsdbq's: a name starting at an RTL top
-scope exits 1 with the fsdbq command.
+scope exits 1 with the fsdbq command. The one RTL name objq reads is --clk,
+a 1-bit clock (tb_top.clk) whose rising edges fsdbobj counts: sample rows,
+cyc terms (@T+2cyc, -b -5cyc) and the rel column.
 
 Output and times as in fsdbq: TSV with a header row, every time with its
 unit (25000ps), every value with its width (32'h00000002), '-' for an empty
@@ -23,6 +25,7 @@ command), 2 a name is not in the FSDB, 3 fsdbobj cannot be built or run,
 """
 
 import argparse
+import bisect
 import collections
 import difflib
 import errno
@@ -315,32 +318,96 @@ class Ctx(object):
         return self.info.end
 
 
+class HelperEdges(object):
+    """Rising edges (0 -> 1; x -> 1 is none) of the --clk signal, counted by
+    fsdbobj: the edges object core.times and core.Rel take."""
+
+    def __init__(self, helper, idcode):
+        self.helper = helper
+        self.idcode = idcode
+
+    def edge(self, x, n):
+        """The nth rising edge strictly after tick x (n > 0), or the |n|th
+        strictly before it (n < 0); core.EdgeShort when there are fewer."""
+        return self.helper.edge(self.idcode, x, n)
+
+    def rising(self, b, e):
+        """The rising edges in [b, e]."""
+        return self.helper.rising(self.idcode, b, e)
+
+
+def clock_edges(ctx, a):
+    """HelperEdges of --clk, None without it. --clk is a 1-bit RTL signal
+    (fsdbobj knows it from the start: _run passes it as --sig): a class
+    object field or a wider signal exits 1, a name not in the FSDB 2."""
+    name = getattr(a, "clk", None)
+    if not name:
+        return None
+    if re.search(r"@\d+\.", name):
+        raise QError(EXIT_USAGE, "--clk must be an RTL clock, not a class object field: %s" % name)
+    sig = ctx.helper.sig(name)
+    if sig is None:
+        raise QError(EXIT_NOT_FOUND, "signal not found: %s" % name)
+    if sig.width != 1:
+        raise QError(EXIT_USAGE, "--clk must be a 1-bit signal: %s is %d bits" % (name, sig.width))
+    return HelperEdges(ctx.helper, sig.idcode)
+
+
 def _times(ctx, a, window):
-    """core.times for a's @T (and -b/-e when window). cyc terms count no
-    clock edges yet: they exit 1."""
-    return core.times(ctx, ctx.clk, a, None, window=window)
+    """core.times for a's @T (and -b/-e when window); cyc terms count the
+    rising edges of --clk."""
+    return core.times(ctx, ctx.clk, a, clock_edges(ctx, a), window=window)
+
+
+def _window(ctx, a):
+    """(edges, b, e, rel) of a window command: the clock_edges, the -b/-e
+    window (relative to @T when signed) and the rel column; '# at' (and the
+    note that @T only sets rel) when @T is given."""
+    edges = clock_edges(ctx, a)
+    anchor, b, e = core.times(ctx, ctx.clk, a, edges, window=True)
+    return edges, b, e, core.window_rel(ctx.clk, a, anchor, edges, b, e)
+
+
+def _shown(ctx, fld, v):
+    """A value fsdbobj sent for field fld, as objq compares and prints it:
+    bits (vec), canonical object name (handle), repr of the float (real, so
+    it never reads as hex), or the text with fsdbobj's escapes kept (string:
+    \\t, \\n and \\\\ keep a value on one TSV line). None stays None."""
+    if v is not None and fld.kind == "handle":
+        return ctx.idx.canon(v)
+    if v is not None and fld.kind == "real":
+        try:
+            return repr(float(v))
+        except ValueError:
+            pass
+    return v
+
+
+def histories(ctx, flds, t0, t1):
+    """idcode -> [(time, value)] of each field of flds over [t0, t1], read
+    with one vc request: the value in effect at t0 (written at t0 or before),
+    then each change; values as _shown. A field with no value by t0 (an
+    object born later) starts at its first one, and has [] when it has none
+    by t1."""
+    ids = list(collections.OrderedDict.fromkeys(f.idcode for f in flds))
+    hist = ctx.helper.vc(ids, t0, t1) if ids else {}
+    return dict((f.idcode, [(t, _shown(ctx, f, v)) for t, v in hist.get(f.idcode, [])]) for f in flds)
 
 
 def values_at(ctx, flds, t):
-    """idcode -> the value each field of flds holds at t (one vc request), or
-    None before it has one (an object not born yet): bits (vec), canonical
-    object name (handle), repr of the float (real, so it never reads as hex),
-    or the text with fsdbobj's escapes kept (string: \\t, \\n and \\\\ keep a
-    value on one TSV line)."""
-    ids = list(collections.OrderedDict.fromkeys(f.idcode for f in flds))
-    hist = ctx.helper.vc(ids, t, t) if ids else {}
-    out = {}
-    for f in flds:
-        h = hist.get(f.idcode)
-        v = h[-1][1] if h else None
-        if v is not None and f.kind == "handle":
-            v = ctx.idx.canon(v)
-        elif v is not None and f.kind == "real":
-            try:
-                v = repr(float(v))
-            except ValueError:
-                pass
-        out[f.idcode] = v
+    """idcode -> the value (as _shown) each field of flds holds at t (one vc
+    request), or None before it has one (an object not born yet)."""
+    return dict((i, h[-1][1] if h else None) for i, h in histories(ctx, flds, t, t).items())
+
+
+def changes_from(hist, b):
+    """(time, value) of each change in hist, a history read from b: the
+    value in effect at b first, at b (an object born later: its first value,
+    when it was written); writing the same value again is no change."""
+    out = []
+    for t, v in hist:
+        if not out or v != out[-1][1]:
+            out.append((max(t, b), v))
     return out
 
 
@@ -431,6 +498,34 @@ def _no_field(idx, name, canon, rest):
     pre = name[: len(name) - len(rest)]
     near = difflib.get_close_matches(name, [pre + f for f in idx.fields(canon)], n=5, cutoff=0.5)
     return QError(EXIT_NOT_FOUND, "field not found: %s" % name, near=near)
+
+
+def fields_of(idx, names):
+    """[(canonical object, rest, Field or None)] for names, the fields of
+    their objects loaded with one index request; None when rest names no
+    field of the object (a handle chain, or a typo)."""
+    hits = [split_name(idx, n) for n in names]
+    idx.load([c for c, _ in hits])
+    return [(c, rest, idx.field(c, rest)) for c, rest in hits]
+
+
+def window_fields(idx, names):
+    """The Field of each of names, for a command that reads histories: a
+    handle chain (my_sb@1.last.addr) exits 1, a name of no field 2."""
+    flds = []
+    for n, (c, rest, fld) in zip(names, fields_of(idx, names)):
+        if fld is None:
+            hop = _handle_hop(idx, c, rest)
+            if hop is not None:
+                handle = n[: len(n) - len(hop[1]) - 1]
+                raise QError(
+                    EXIT_USAGE,
+                    "handle dereference works only in value: %s (value FSDB %s @T names the object it"
+                    " points to)" % (n, handle),
+                )
+            raise _no_field(idx, n, c, rest)
+        flds.append(fld)
+    return flds
 
 
 def _handle_hop(idx, canon, rest):
@@ -561,13 +656,10 @@ def cmd_value(ctx, a):
     core.need_at(a)
     t = _times(ctx, a, False).anchor
     core.anchor_comment(ctx.clk, t, a)
-    idx = ctx.idx
-    hits = [split_name(idx, n) for n in a.sigs]
-    idx.load([c for c, _ in hits])
-    direct = [idx.field(c, rest) for c, rest in hits]
-    vals = values_at(ctx, [f for f in direct if f is not None], t)
+    hits = fields_of(ctx.idx, a.sigs)
+    vals = values_at(ctx, [f for _, _, f in hits if f is not None], t)
     rows = []
-    for n, (c, rest), fld in zip(a.sigs, hits, direct):
+    for n, (c, rest, fld) in zip(a.sigs, hits):
         if fld is not None:
             rows.append([n, cell(fld, vals[fld.idcode], a.radix)])
             continue
@@ -577,11 +669,94 @@ def cmd_value(ctx, a):
     emit(COLS["value"], rows, a.max)
 
 
+def cmd_changes(ctx, a):
+    """The changes of one or more fields in -b/-e (one vc request), as
+    fsdbq changes: the value in effect at -b first; several fields merge by
+    time, in argument order within one time."""
+    reject_rtl(ctx, a.sigs, a.argv)
+    flds = window_fields(ctx.idx, a.sigs)
+    _, b, e, rel = _window(ctx, a)
+    hist = histories(ctx, flds, b, e)
+    empty = core.none_in(b, e, ctx.clk)
+    if len(flds) == 1:
+        fld = flds[0]
+        rows = [rel.tcells(t) + [cell(fld, v, a.radix)] for t, v in changes_from(hist[fld.idcode], b)]
+        emit(rel.cols("time") + ["value"], rows, a.max, empty)
+        return
+    merged = sorted(  # stable: glitches within one time keep their order
+        ((t, i, v) for i, fld in enumerate(flds) for t, v in changes_from(hist[fld.idcode], b)),
+        key=lambda x: x[:2],
+    )
+    rows = [rel.tcells(t) + [a.sigs[i], cell(flds[i], v, a.radix)] for t, i, v in merged]
+    emit(rel.cols("time") + ["signal", "value"], rows, a.max, empty)
+
+
+def cmd_find(ctx, a):
+    """The first time (--all: each time) in -b/-e the field equals --eq V or
+    holds x/z (--x), as fsdbq find; the value in effect at -b counts, at -b.
+    Only a vector field holds x/z or takes V as a number: other fields
+    (string, handle, real) compare V with the value as printed."""
+    if (a.eq is None) == (not a.x):
+        raise QError(EXIT_USAGE, "give exactly one of --eq V or --x", usage=True)
+    reject_rtl(ctx, [a.sig], a.argv)
+    fld = window_fields(ctx.idx, [a.sig])[0]
+    _, b, e, rel = _window(ctx, a)
+    vec = fld.kind == "vec"
+    num = core.parse_number(a.eq, "eq") if a.eq is not None and vec else None
+
+    def hit(v):
+        if a.x:
+            return vec and core.has_x(v)
+        if num is not None and core.to_int(v) == num:
+            return True
+        return a.eq in (cell(fld, v, "hex"), cell(fld, v, "bin"))  # a value as printed
+
+    rows = []
+    for t, v in changes_from(histories(ctx, [fld], b, e)[fld.idcode], b):
+        if hit(v):
+            rows.append(rel.tcells(t) + [cell(fld, v, a.radix)])
+            if not a.all:
+                break
+    emit(rel.cols("time") + ["value"], rows, a.max, core.none_in(b, e, ctx.clk))
+
+
+def cmd_sample(ctx, a):
+    """One row per rising edge of --clk in -b/-e, as fsdbq sample: each
+    field's value just before the edge (--post: at it), only the edges where
+    --when holds. The fields and the --when names are read with one vc
+    request over [b-1, e]."""
+    when = core.When(a.when) if a.when else None  # a syntax error exits before any lookup
+    wnames = when.names if when else []
+    reject_rtl(ctx, a.sigs + wnames, a.argv)
+    flds = window_fields(ctx.idx, a.sigs + wnames)
+    out, wflds = flds[: len(a.sigs)], flds[len(a.sigs) :]
+    edges, b, e, rel = _window(ctx, a)
+    hist = histories(ctx, flds, max(b - 1, 0), e)
+    times = dict((i, [t for t, _ in h]) for i, h in hist.items())
+
+    def at(fld, t):
+        i = bisect.bisect_right(times[fld.idcode], t) - 1
+        return hist[fld.idcode][i][1] if i >= 0 else None
+
+    # rel cyc has read the edges of a window holding [b, e] already
+    ticks = rel.edges if rel.mode == "cyc" else edges.rising(b, e)
+    rows = []
+    for n, t in enumerate(x for x in ticks if b <= x <= e):
+        ts = t if a.post else max(t - 1, 0)
+        if when is not None and not when.eval(dict((w, at(f, ts)) for w, f in zip(wnames, wflds))):
+            continue
+        rows.append([n] + rel.tcells(t) + [cell(f, at(f, ts), a.radix) for f in out])
+    emit(["edge"] + rel.cols("time") + a.sigs, rows, a.max, core.none_in(b, e, ctx.clk))
+
+
 CMDS = {
     "info": cmd_info,
     "list": cmd_list,
     "fields": cmd_fields,
     "value": cmd_value,
+    "changes": cmd_changes,
+    "find": cmd_find,
+    "sample": cmd_sample,
 }
 
 

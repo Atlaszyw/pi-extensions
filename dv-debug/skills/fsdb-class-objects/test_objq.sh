@@ -157,6 +157,32 @@ expect_row "deref null"     $'my_sb@1.last.addr (=null)\t-'                     
 expect_row "pkg.name handle" $'my_sb@1.m_domain\tuvm_domain@2'                   $O value $U my_sb@1.m_domain @25000ps
 expect_row "deref pkg.name" $'my_sb@1.m_domain.m_leaf_name (=uvm_domain@2.m_leaf_name)\tuvm' $O value $U my_sb@1.m_domain.m_leaf_name @25000ps
 
+# ---- objq: changes, find, sample (from fsdbq's class-object queries), --clk
+expect_row "obj changes"      $'40000ps\t32\'h00000004'                      $O changes $U my_sb@1.match_cnt -b 0 -e 40ns
+expect_row "obj changes 0"    $'0ps\t32\'h00000000'                          $O changes $U my_sb@1.match_cnt -b 0 -e 40ns
+expect_row "obj find"         $'30000ps\t32\'h00000003'                      $O find $U my_sb@1.match_cnt --eq 3
+# an object born after the window start (my_item@3: 20000): changes/find begin at its first change
+expect_row "obj changes late born"     $'20000ps\t32\'h00000066'             $O changes $U my_item@3.data
+expect_row "obj changes born in window" $'20000ps\t32\'h00000066'            $O changes $U my_item@3.data -b 5ns -e 30ns
+same "obj changes born after window: header and (none)" $'time\tvalue\n(none in 0ps..15000ps)' "$($O changes $U my_item@3.data -e 15ns 2>/dev/null)"
+expect_row "obj find late born"        $'20000ps\t32\'h00000066'             $O find $U my_item@3.data --eq "'h66"
+expect_row "obj find --all late born"  $'20000ps\t32\'h00000066'             $O find $U my_item@3.data --eq "'h66" --all
+same "obj find: the empty time before birth is no 0" $'time\tvalue\n(none in 0ps..40000ps)' "$($O find $U my_item@3.addr --eq 0 2>/dev/null)"
+expect_row "obj sample late born"      $'2\t25000ps\t32\'h00000066'          $O sample $U --clk tb_top.clk my_item@3.data -e 40ns
+expect_row "obj sample"       $'2\t25000ps\t32\'h00000002'                   $O sample $U --clk tb_top.clk my_sb@1.match_cnt -e 40ns
+expect_row "obj sample when"  $'3\t35000ps\t32\'h00000003'                   $O sample $U --clk tb_top.clk --when 'my_sb@1.match_cnt == 3' my_sb@1.match_cnt
+expect_row "obj changes rel cyc" $'20000ps\t-1cyc\t32\'h00000002'            $O changes $U my_sb@1.match_cnt @25000ps -b -1cyc -e +1cyc --clk tb_top.clk
+expect_row "value @T+Ncyc"    $'my_sb@1.match_cnt\t32\'h00000002'            $O value $U my_sb@1.match_cnt @5000ps+2cyc --clk tb_top.clk
+expect_row "value @T+Ncyc: # at" '# at 25000ps clk tb_top.clk'              $O value $U my_sb@1.match_cnt @5000ps+2cyc --clk tb_top.clk
+expect_exit "deref in changes" 1                                             $O changes $U my_sb@1.last.addr
+$O changes $U my_sb@1.last.addr 2>&1 >/dev/null | grep -q 'only in value' && pass || fail "deref hint"
+# Review Focus 4: --clk is a 1-bit RTL signal (many.fsdb's top.n is a 32-bit int)
+expect_err "--clk object field: exit 1" 1 "objq sample: error: --clk must be an RTL clock, not a class object field: my_sb@1.match_cnt" \
+  $O sample $U --clk my_sb@1.match_cnt my_sb@1.match_cnt
+expect_err "--clk 32 bits: exit 1" 1 "objq value: error: --clk must be a 1-bit signal: top.n is 32 bits" \
+  $O value $CLS/many.fsdb pkt@1.addr @5ns+1cyc --clk top.n
+expect_err "--clk not in the FSDB: exit 2" 2 "objq sample: error: signal not found: no.clk" $O sample $U --clk no.clk my_sb@1.match_cnt
+
 # ---- objq: list, fields, info
 expect_row "list sb"        $'my_sb@1\t$unit.my_sb\tuvm_test_top.env.sb\t0ps\t25'   $O list $U
 expect_row "list item"      $'my_item@3\t$unit.my_item\t-\t20000ps\t26'            $O list $U --class my_item
@@ -197,6 +223,12 @@ same "value of three fields: one fsdbobj" "serve" "$(cat $BW/calls)"
 rm -f $BW/calls
 OBJQ_HELPER=$BW/fsdbobj $O value $F my_sb@1.x @0 >/dev/null 2>&1
 same "RTL-only FSDB: one fsdbobj" "serve" "$(cat $BW/calls)"
+# sample --when reads the fields and the --when names with one vc request (a wrapper that logs
+# the requests too)
+rm -f $BW/calls
+printf '#!/bin/sh\necho "$1" >> %s/calls\ntee -a %s/reqs | %s/fsdbobj "$@"\n' $BW $BW $OUT > $BW/fsdbobj_tee; chmod +x $BW/fsdbobj_tee
+OBJQ_HELPER=$BW/fsdbobj_tee $O sample $U --clk tb_top.clk --when 'my_sb@1.match_cnt == 3' my_item@3.data my_sb@1.last >/dev/null 2>&1
+same "sample --when: one fsdbobj, one vc" "serve 1" "$(cat $BW/calls) $(grep -c '^vc'$'\t' $BW/reqs)"
 
 # ---- objq: building fsdbobj -- a fresh dir, two concurrent first uses, a failing compiler
 BD=$OUT/bd
@@ -223,15 +255,18 @@ expect_row "unwritable tool dir: built in the cache" $'my_sb@1.match_cnt\t32\'h0
 ls $OUT/xdg/objq/*/fsdbobj >/dev/null 2>&1 && pass || fail "fallback binary in \$XDG_CACHE_HOME/objq/<hash>"
 restore_build; trap - EXIT
 
-# ---- objq on 3000 objects (many.fsdb): list and value under 1 s
+# ---- objq on 3000 objects (many.fsdb): list, value and changes under 1 s
 M=$CLS/many.fsdb
 # ms CMD...  -- wall time of CMD in ms
 ms() { local s; s=$(date +%s%N); "$@" >/dev/null 2>&1; echo $(( ($(date +%s%N) - s) / 1000000 )); }
 t_list=$(ms $O list $M --class pkt --max 5); t_value=$(ms $O value $M pkt@2999.addr @2999ns)
-echo "many.fsdb: list --class pkt --max 5 ${t_list}ms, value pkt@2999.addr ${t_value}ms"
+t_changes=$(ms $O changes $M pkt@2999.addr)
+echo "many.fsdb: list --class pkt --max 5 ${t_list}ms, value pkt@2999.addr ${t_value}ms, changes pkt@2999.addr ${t_changes}ms"
 [ $t_list -lt 1000 ] && pass || fail "list on 3000 objects took ${t_list}ms"
 [ $t_value -lt 1000 ] && pass || fail "value on 3000 objects took ${t_value}ms"
+[ $t_changes -lt 1000 ] && pass || fail "changes on 3000 objects took ${t_changes}ms"
 expect_row "many.fsdb value" $'pkt@2999.addr\t8\'hb6' $O value $M pkt@2999.addr @2999ns
+expect_row "many.fsdb changes" $'2998ns\t8\'hb6' $O changes $M pkt@2999.addr
 
 # ---- helper on big FSDBs (gen_big.sh): a read of 100 clock cycles costs the same in a
 # 10x longer history
@@ -252,6 +287,15 @@ big_read() {
   same "$name: 100 rising edges in $b..$e" "100 $((b + 5000)) $((e - 5000))" \
     "$(grep -vxc '\.' $OUT/$name.out) $(head -1 $OUT/$name.out) $(grep -vx '\.' $OUT/$name.out | tail -1)"
 }
+# best NAME CMD...  -- runs CMD 3 times; ms_NAME is the fastest, in ms; $OUT/NAME.out its output
+best() {
+  local name=$1 i s t b=; shift
+  for i in 1 2 3; do
+    s=$(date +%s%N); "$@" >$OUT/$name.out 2>&1; t=$(( ($(date +%s%N) - s) / 1000000 ))
+    { [ -z "$b" ] || [ $t -lt $b ]; } && b=$t
+  done
+  eval "ms_$name=$b"
+}
 if [ -n "$BIG" ]; then
   if [ -f $BIG/long1.fsdb ] && [ -f $BIG/long10.fsdb ]; then
     big_read long1 $BIG/long1.fsdb 50000000 3
@@ -264,6 +308,34 @@ if [ -n "$BIG" ]; then
     big_read deep $BIG/long10.fsdb 99000000000
     echo "big: long10 @99000000000 ${ms_deep}ms ${kb_deep}KB"
     [ $kb_deep -lt 120000 ] && pass || fail "long10 window at 99000000000: max RSS < 120 MB"
+    # objq on them: sample 100 cycles of ctr@1.cnt (it counts the rising edges of tb_top.clk) and
+    # its value 5 cycles after T. FsdbReader decompresses whole flush sessions: up to 4294965000
+    # both files have the same session 0, where long10 must cost what long1 does (2x margin).
+    # 5ms lies in session 1, which is 6x longer in long10 ([4294965000, 37848825000] against
+    # [4294965000, 9999995000]), and 90ms in long10's session 3: these are recorded, not checked.
+    C=tb_top.clk N=ctr@1.cnt
+    for f in long1 long10; do
+      best s1_$f $O sample $BIG/$f.fsdb --clk $C $N -b 1ms -e 1001us
+      same "$f: sample from 1ms: 100 edges, the first" "101 0"$'\t1000005000ps\t32\'h000186a0' \
+        "$(wc -l < $OUT/s1_$f.out) $(sed -n 2p $OUT/s1_$f.out)"
+      best v1_$f $O value $BIG/$f.fsdb $N @1ms+5cyc --clk $C
+      same "$f: value @1ms+5cyc" $'ctr@1.cnt\t32\'h000186a5' "$(tail -1 $OUT/v1_$f.out)"
+      best s5_$f $O sample $BIG/$f.fsdb --clk $C $N -b 5ms -e 5001us
+      best v5_$f $O value $BIG/$f.fsdb $N @5ms+5cyc --clk $C
+      same "$f: value @5ms+5cyc" $'ctr@1.cnt\t32\'h0007a125' "$(tail -1 $OUT/v5_$f.out)"
+    done
+    same "sample from 5ms: long10 rows = long1 rows" "$(cat $OUT/s5_long1.out)" "$(cat $OUT/s5_long10.out)"
+    echo "big objq from 1ms (best of 3): sample long1 ${ms_s1_long1}ms long10 ${ms_s1_long10}ms," \
+      "value @T+5cyc long1 ${ms_v1_long1}ms long10 ${ms_v1_long10}ms"
+    [ $ms_s1_long10 -le $((2 * ms_s1_long1)) ] && pass || fail "objq sample from 1ms: long10 time <= 2x long1"
+    [ $ms_v1_long10 -le $((2 * ms_v1_long1)) ] && pass || fail "objq value @1ms+5cyc: long10 time <= 2x long1"
+    echo "big objq from 5ms (best of 3, not checked): sample long1 ${ms_s5_long1}ms long10 ${ms_s5_long10}ms," \
+      "value @T+5cyc long1 ${ms_v5_long1}ms long10 ${ms_v5_long10}ms"
+    best sd $O sample $BIG/long10.fsdb --clk $C $N -b 90ms -e 90001us
+    same "long10: sample from 90ms: 100 edges" 101 "$(wc -l < $OUT/sd.out)"
+    best vd $O value $BIG/long10.fsdb $N @90ms+5cyc --clk $C
+    same "long10: value @90ms+5cyc" $'ctr@1.cnt\t32\'h00895445' "$(tail -1 $OUT/vd.out)"
+    echo "big objq deep in long10, from 90ms (best of 3, not checked): sample ${ms_sd}ms, value @T+5cyc ${ms_vd}ms"
   else
     fail "no long1.fsdb/long10.fsdb in $BIG (run gen_big.sh $BIG)"
   fi
