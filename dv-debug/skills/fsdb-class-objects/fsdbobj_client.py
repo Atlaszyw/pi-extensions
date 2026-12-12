@@ -1,0 +1,300 @@
+"""Build and talk to fsdbobj, the class-object reader (FsdbReader, no license).
+
+ensure_fsdbobj() finds or builds the executable; Helper runs one `fsdbobj serve` process
+and speaks its line protocol: a request is one TAB-separated line, the reply is rows
+ending in a line ".", an error reply is "!<TAB>message" and ".". Times are FSDB ticks.
+"""
+import collections
+import fcntl
+import hashlib
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fsdb-tool"))
+from fsdbq_core import EdgeShort  # noqa: E402,F401  (raised by Helper.edge)
+
+Info = collections.namedtuple("Info", "unit begin end tops")
+SigInfo = collections.namedtuple("SigInfo", "idcode kind width")
+ObjRow = collections.namedtuple("ObjRow", "name cls nfields born")  # born: int or None
+FieldRow = collections.namedtuple("FieldRow", "obj cls field idcode kind width")  # 0: not a vector
+UvmRow = collections.namedtuple("UvmRow", "obj cls path")
+
+
+class ObjUnavailable(Exception):
+    """fsdbobj cannot be built or run. str() (also .text) is the full diagnosis
+    (compiler or helper output plus the remedy), .short a one-line reason."""
+
+    def __init__(self, text, short):
+        Exception.__init__(self, text)
+        self.text = text
+        self.short = short
+
+
+class FsdbOpenError(Exception):
+    """The helper cannot open the FSDB; str() is its message."""
+
+
+_BUILD_FAILED = (
+    "fsdbobj build failed: it needs g++ and Verdi's FsdbReader (VERDI_HOME); "
+    "set OBJQ_BUILDDIR=<writable dir> to build it elsewhere\n"
+)
+
+
+def build_dirs(here):
+    """Where fsdbobj is built: $OBJQ_BUILDDIR alone when it is set (a relative
+    path against the cwd), else <here>/build/<sha1(VERDI_HOME)[:12]>, then, for a
+    directory the user cannot write, ${XDG_CACHE_HOME:-~/.cache}/objq/<same hash>."""
+    d = os.environ.get("OBJQ_BUILDDIR")
+    if d:
+        return [os.path.join(os.getcwd(), d)]
+    verdi = os.environ.get("VERDI_HOME", "").encode("utf-8")
+    h = hashlib.sha1(verdi).hexdigest()[:12]
+    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".cache"
+    )
+    return [os.path.join(here, "build", h), os.path.join(cache, "objq", h)]
+
+
+def ensure_fsdbobj():
+    """Path of the fsdbobj executable: $OBJQ_HELPER as it is, else built first when
+    missing or older than fsdbobj.cpp / build_fsdbobj.sh (beside this file), in the
+    first of build_dirs that can be written. Builds hold a flock on <dir>/.lock
+    (build_fsdbobj.sh writes a fixed OUT.tmp). A failed build raises ObjUnavailable."""
+    if os.environ.get("OBJQ_HELPER"):
+        return os.environ["OBJQ_HELPER"]
+    here = os.path.dirname(os.path.abspath(__file__))
+    srcs = [os.path.join(here, n) for n in ("fsdbobj.cpp", "build_fsdbobj.sh")]
+    dirs = build_dirs(here)
+
+    def fresh(exe):
+        try:
+            built = os.path.getmtime(exe)
+            return all(os.path.getmtime(p) <= built for p in srcs)
+        except OSError:
+            return False
+
+    for d in dirs:
+        if fresh(os.path.join(d, "fsdbobj")):
+            return os.path.join(d, "fsdbobj")
+    log = ""
+    for d in dirs:
+        exe = os.path.join(d, "fsdbobj")
+        try:
+            os.makedirs(d, exist_ok=True)
+            if not os.access(d, os.W_OK):
+                raise OSError("%s: directory not writable" % d)
+            lock = open(os.path.join(d, ".lock"), "a")
+        except OSError as ex:  # next dir; a compiler error does not get here
+            log += "%s\n" % ex
+            continue
+        try:
+            with lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if fresh(exe):
+                    return exe
+                # own process group: a cancelled request (client gone,
+                # SIGTERM) kills bash and its g++/ld together, so no orphan
+                # keeps writing OUT.tmp once the lock is free
+                p = subprocess.Popen(
+                    ["bash", srcs[1], exe],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    log += p.communicate()[0].decode("utf-8", "replace")
+                except BaseException:
+                    try:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    p.wait()
+                    try:
+                        os.unlink(exe + ".tmp")
+                    except OSError:
+                        pass
+                    raise
+                if p.returncode == 0 and os.path.isfile(exe):
+                    return exe
+        except OSError as ex:
+            log += "%s\n" % ex
+        break
+    raise ObjUnavailable(log + _BUILD_FAILED, "fsdbobj build failed")
+
+
+class Helper(object):
+    """One `fsdbobj serve fsdb [--sig NAME]...` process. Every method sends one
+    request; ObjUnavailable for an error reply, a helper that died or a reply that
+    does not parse, FsdbOpenError when the FSDB cannot be opened."""
+
+    def __init__(self, fsdb, sigs=()):
+        self._started = False  # a reply has come: the FSDB opened
+        self._sigs = None
+        self._err = tempfile.TemporaryFile()
+        args = [ensure_fsdbobj(), "serve", fsdb]
+        for s in sigs:
+            args += ["--sig", s]
+        try:
+            self.proc = subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._err
+            )
+        except OSError as ex:
+            self._err.close()
+            raise ObjUnavailable("%s\nfsdbobj failed to start\n" % ex, "fsdbobj failed to start")
+
+    def _stderr(self):
+        try:
+            self._err.seek(0)
+            return self._err.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            return ""
+
+    def _dead(self, what):
+        """The helper went away without a reply."""
+        try:
+            rc = self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            rc = self.proc.wait()
+        err = self._stderr()
+        if rc == 1 and not self._started:
+            raise FsdbOpenError(err.strip() or "fsdbobj: cannot open the FSDB")
+        short = "fsdbobj %s failed" % what
+        raise ObjUnavailable("%s%s (rc %d)\n" % (err, short, rc), short)
+
+    def _ask(self, *fields):
+        """The rows (lists of fields) of the reply to one request."""
+        what = fields[0]
+        line = "\t".join(str(f) for f in fields) + "\n"
+        try:
+            self.proc.stdin.write(line.encode("utf-8"))
+            self.proc.stdin.flush()
+        except (OSError, ValueError):  # the helper has already exited
+            self._dead(what)
+        rows = []
+        while True:
+            raw = self.proc.stdout.readline()
+            if not raw:
+                self._dead(what)
+            text = raw.decode("utf-8", "replace").rstrip("\n")
+            if text == ".":
+                break
+            rows.append(text.split("\t"))
+        self._started = True
+        if rows and rows[0][0] == "!":
+            short = "fsdbobj %s failed" % what
+            msg = "\t".join(rows[0][1:])
+            raise ObjUnavailable("%s%s: %s\n" % (self._stderr(), short, msg), short)
+        return rows
+
+    def _parse(self, what, rows, fn):
+        try:
+            return [fn(r) for r in rows]
+        except (ValueError, IndexError):
+            short = "fsdbobj %s failed" % what
+            raise ObjUnavailable(
+                "%s%s: bad reply: %r\n" % (self._stderr(), short, rows[:3]), short
+            )
+
+    def info(self):
+        rows = self._ask("info")
+
+        def build(_):
+            kv = dict((r[0], r[1]) for r in rows if r[0] != "top")
+            return Info(
+                kv["unit"], int(kv["begin"]), int(kv["end"]),
+                [r[1] for r in rows if r[0] == "top"],
+            )
+
+        return self._parse("info", [None], build)[0]
+
+    def sig(self, name):
+        """SigInfo of the RTL variable name given to the constructor, or None."""
+        if self._sigs is None:
+            rows = self._ask("sig")
+            self._sigs = {}
+            for r in self._parse("sig", rows, lambda r: r):
+                if len(r) >= 4:
+                    self._sigs[r[0]] = self._parse(
+                        "sig", [r], lambda r: SigInfo(int(r[1]), r[2], int(r[3]))
+                    )[0]
+        return self._sigs.get(name)
+
+    def objects(self, cls=None, born=False):
+        rows = self._ask("objects", cls if cls else "-", 1 if born else 0)
+        return self._parse(
+            "objects",
+            rows,
+            lambda r: ObjRow(r[0], r[1], int(r[2]), None if r[3] == "-" else int(r[3])),
+        )
+
+    def index(self, names):
+        rows = self._ask("index", *names)
+        return self._parse(
+            "index",
+            rows,
+            lambda r: FieldRow(
+                r[0], r[1], r[2], int(r[3]), r[4], 0 if r[5] == "-" else int(r[5])
+            ),
+        )
+
+    def uvm(self):
+        rows = self._ask("uvm")
+        return [
+            u
+            for u in self._parse("uvm", rows, lambda r: UvmRow(r[0], r[1], r[2]))
+            if u.path
+        ]
+
+    def vc(self, ids, t0, t1):
+        """{idcode: [(t, value)]}: the value in effect at t0 (written at a time
+        that can be before t0), then each change in (t0, t1]. Values stay escaped
+        (\\\\, \\t, \\n)."""
+        rows = self._ask("vc", t0, t1, *ids)
+        out = dict((i, []) for i in ids)
+        for i, t, v in self._parse(
+            "vc", rows, lambda r: (int(r[0]), int(r[1]), r[2] if len(r) > 2 else "")
+        ):
+            out.setdefault(i, []).append((t, v))
+        return out
+
+    def edge(self, idcode, x, n):
+        """Time of the n-th rising edge after (n > 0) or before (n < 0) tick x;
+        EdgeShort(have, x, n) when there are fewer."""
+        rows = self._ask("edge", idcode, x, n)
+        if rows and rows[0][0] == "short":
+            raise EdgeShort(self._parse("edge", rows[:1], lambda r: int(r[1]))[0], x, n)
+        return self._parse("edge", rows[:1] or [[""]], lambda r: int(r[0]))[0]
+
+    def rising(self, idcode, b, e):
+        return self._parse("rising", self._ask("rising", idcode, b, e), lambda r: int(r[0]))
+
+    def _release(self):
+        for f in (self.proc.stdin, self.proc.stdout, self._err):
+            try:
+                f.close()
+            except (OSError, ValueError):
+                pass
+
+    def close(self):
+        """End the helper: close its stdin, wait, kill it after 2 s."""
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.proc.wait(2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+        self._release()
+
+    def kill(self):
+        """End the helper at once."""
+        self.proc.kill()
+        self.proc.wait()
+        self._release()
