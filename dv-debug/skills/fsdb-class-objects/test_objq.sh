@@ -336,6 +336,34 @@ if [ -n "$BIG" ]; then
     best vd $O value $BIG/long10.fsdb $N @90ms+5cyc --clk $C
     same "long10: value @90ms+5cyc" $'ctr@1.cnt\t32\'h00895445' "$(tail -1 $OUT/vd.out)"
     echo "big objq deep in long10, from 90ms (best of 3, not checked): sample ${ms_sd}ms, value @T+5cyc ${ms_vd}ms"
+    # sparse deep reads: pkt@1.addr is written once, at 0 (as a UVM m_name is), and read near
+    # the end. FsdbReader finds the value in effect without walking the flush sessions in
+    # between, so a 10x longer history costs the same: helper (vc at the end; best of 3, max
+    # RSS) and objq (value at 90% and at the end, list; best of 3)
+    for f in long1 long10; do
+      id=$(rows $BIG/$f.fsdb $'index\tpkt@1' | awk -F'\t' '$3=="addr"{print $4}')
+      end=$(rows $BIG/$f.fsdb info | awk -F'\t' '$1=="end"{print $2}')
+      best hv_$f sh -c "printf 'vc\t%s\t%s\t%s\n' $end $end $id | /usr/bin/time -f %M -o $OUT/hv_$f.mem $H $BIG/$f.fsdb 2>/dev/null"
+      same "$f: helper vc of pkt@1.addr at the end: the value written at 0" "$id 0 00000000" \
+        "$(grep -vx '\.' $OUT/hv_$f.out | tr '\t' ' ')"
+      eval "kb_hv_$f=$(tail -1 $OUT/hv_$f.mem)"
+      best ve_$f $O value $BIG/$f.fsdb pkt@1.addr @${end}ps
+      same "$f: value pkt@1.addr at the end" $'pkt@1.addr\t8\'h00' "$(tail -1 $OUT/ve_$f.out)"
+      best ls_$f $O list $BIG/$f.fsdb
+      same "$f: list" $'pkt@1\t$unit.pkt\t-\t0ps\t1' "$(grep '^pkt@1' $OUT/ls_$f.out)"
+    done
+    best vs_long1 $O value $BIG/long1.fsdb pkt@1.addr @9ms
+    best vs_long10 $O value $BIG/long10.fsdb pkt@1.addr @90ms
+    same "long10: value pkt@1.addr @90ms" $'pkt@1.addr\t8\'h00' "$(tail -1 $OUT/vs_long10.out)"
+    echo "big sparse deep read (best of 3): helper vc at the end long1 ${ms_hv_long1}ms ${kb_hv_long1}KB," \
+      "long10 ${ms_hv_long10}ms ${kb_hv_long10}KB; objq value long1 @9ms ${ms_vs_long1}ms, long10 @90ms" \
+      "${ms_vs_long10}ms; at the end long1 ${ms_ve_long1}ms, long10 ${ms_ve_long10}ms; list long1" \
+      "${ms_ls_long1}ms, long10 ${ms_ls_long10}ms"
+    [ $ms_hv_long10 -le $((2 * ms_hv_long1)) ] && pass || fail "helper vc of a field written at 0, at the end: long10 time <= 2x long1"
+    [ $kb_hv_long10 -le $((2 * kb_hv_long1)) ] && pass || fail "helper vc of a field written at 0, at the end: long10 memory <= 2x long1"
+    [ $ms_vs_long10 -le $((2 * ms_vs_long1)) ] && pass || fail "objq value of a field written at 0, at 90%: long10 time <= 2x long1"
+    [ $ms_ve_long10 -le $((2 * ms_ve_long1)) ] && pass || fail "objq value of a field written at 0, at the end: long10 time <= 2x long1"
+    [ $ms_ls_long10 -le $((2 * ms_ls_long1)) ] && pass || fail "objq list: long10 time <= 2x long1"
   else
     fail "no long1.fsdb/long10.fsdb in $BIG (run gen_big.sh $BIG)"
   fi
