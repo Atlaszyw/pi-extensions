@@ -105,29 +105,31 @@ def try_lines(err, argv, prog):
     return out[:2]
 
 
-def _cmd(argv):
-    return argv[0] if argv and argv[0] in USAGE else None
+def _cmd(argv, usage=None):
+    return argv[0] if argv and argv[0] in (USAGE if usage is None else usage) else None
 
 
-def format_error(err, argv, prog):
-    """The stderr block for err (spec 7.2), newline-terminated."""
-    cmd = _cmd(argv)
-    pre = "fsdbq %s" % cmd if cmd else "fsdbq"
+def format_error(err, argv, prog, tool="fsdbq", usage=None):
+    """The stderr block for err (spec 7.2), newline-terminated. tool names
+    the program in the prefix; usage is {cmd: usage line} (default: USAGE)."""
+    usage = USAGE if usage is None else usage
+    cmd = _cmd(argv, usage)
+    pre = "%s %s" % (tool, cmd) if cmd else tool
     lines = ["%s: error: %s" % (pre, err.msg)]
     if err.near:
         lines.append("did you mean: " + " ".join(err.near[:5]))
     if err.usage and cmd:
-        lines.append("usage: " + USAGE[cmd])
+        lines.append("usage: " + usage[cmd])
     lines += ["try: " + t for t in try_lines(err, argv, prog)]
     return "\n".join(lines) + "\n"
 
 
-def format_internal(argv, ex):
+def format_internal(argv, ex, tool="fsdbq", usage=None):
     """One line for an exception no code path expected."""
-    cmd = _cmd(argv)
+    cmd = _cmd(argv, usage)
     msg = str(ex).strip().splitlines()
     return "%s: internal error: %s: %s\n" % (
-        "fsdbq %s" % cmd if cmd else "fsdbq",
+        "%s %s" % (tool, cmd) if cmd else tool,
         type(ex).__name__,
         msg[0] if msg else "",
     )
@@ -1114,8 +1116,8 @@ _NUM = re.compile(r"^-\d")
 _TIME_OPTS = ("-b", "-e", "--at")
 
 
-def _valued_options():
-    p = build_parser()
+def _valued_options(p=None):
+    p = build_parser() if p is None else p
     out = set()
     for sp in [p] + list(_subparsers(p).values()):
         for o, act in sp._option_string_actions.items():
@@ -1124,12 +1126,12 @@ def _valued_options():
     return out
 
 
-def extract_at(argv):
+def extract_at(argv, valued=None):
     """-> (argv without the @T tokens, [@T tokens]). A token starting with '@'
     is a time unless it is the value of an option; a -b/-e/--at value that
     starts with + or - is joined to its option (-b=-2cyc) so argparse does
     not take it for an option."""
-    valued = _valued_options()
+    valued = _valued_options() if valued is None else valued
     out, ats, i = [], [], 0
     while i < len(argv):
         tok = argv[i]
@@ -1146,11 +1148,11 @@ def extract_at(argv):
     return out, ats
 
 
-def parse_argv(argv, description=None):
+def parse_argv(argv, description=None, build=None):
     """argv (without the program name) -> Namespace with .cmd; QError (exit
     1) for anything written wrong, with near names / the owning subcommand
     for an option this subcommand does not have."""
-    p = build_parser(description)
+    p = (build or build_parser)(description)
     subs = _subparsers(p)
     if argv and not argv[0].startswith("-") and argv[0] not in subs:
         raise QError(
@@ -1158,7 +1160,7 @@ def parse_argv(argv, description=None):
             "unknown command %s" % argv[0],
             near=difflib.get_close_matches(argv[0], sorted(subs), n=5, cutoff=0.5),
         )
-    rest, ats = extract_at(argv)
+    rest, ats = extract_at(argv, _valued_options(p))
     a, extra = p.parse_known_args(rest)
     given = []
     for tok in argv:
@@ -1207,3 +1209,127 @@ def parse_argv(argv, description=None):
         a.at_token = times_given[0] if times_given else None
         a.at = times_given[0] if times_given else None
     return a
+
+
+# ---------------------------------------------------------------- @T, window, rel column
+
+Times = collections.namedtuple("Times", "anchor b e")
+
+
+def tick(f, clk, text, token, anchor=None, edge=None, up=False):
+    """One time argument -> ticks; a number without a unit gets try: lines
+    (token with ns / ps) for the values inside the dump."""
+    try:
+        spec = parse_tspec(text)
+    except QError as ex:
+        if ex.msg.endswith("give a unit") and token:
+            ex.fix = (token, bare_fix(token, clk, f.min_time(), f.max_time()))
+        raise
+    return eval_tspec(spec, clk, anchor=anchor, edge=edge, up=up)
+
+
+def times(f, clk, a, edges=None, window=None):
+    """@T and the -b/-e window of a command (spec 6.1, 7.4). @T must lie in
+    the dump; -b/-e default to its begin/end, a leading +/- is relative to
+    @T, and a window running past the dump is clipped (a '# window clipped'
+    comment). cyc terms count edges of the clock (--clk), via edges."""
+    begin, end = f.min_time(), f.max_time()
+    edge = edges.edge if edges is not None else None
+    anchor = None
+    at = getattr(a, "at", None)
+    if at:
+        try:
+            anchor = tick(f, clk, at, a.at_token, edge=edge)
+        except EdgeShort as ex:
+            raise QError(
+                EXIT_USAGE,
+                "%s: only %d rising edges %s %s"
+                % (at, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
+            )
+        check_at(anchor, begin, end, at, clk)
+    b, e, clipped = begin, end, False
+    if window is None:  # -b/-e of a command that does not use them are ignored (a note says so)
+        window = "-b" in USES.get(a.cmd, ())
+    for name in ("b", "e") if window else ():
+        text = getattr(a, name, None)
+        if not text:
+            continue
+        try:
+            t = tick(f, clk, text, text, anchor=anchor, edge=edge, up=(name == "b"))
+        except EdgeShort as ex:
+            if (name == "b") == (ex.n > 0):  # -b past the last edge, -e before the first: no window
+                raise QError(
+                    EXIT_USAGE,
+                    "-%s %s: only %d rising edges %s %s"
+                    % (name, text, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
+                )
+            t, clipped = (begin if ex.n < 0 else end), True
+        if name == "b":
+            b = t
+        else:
+            e = t
+    b, e, c2 = clip_window(b, e, begin, end, clk)
+    if clipped or c2:
+        comment("window clipped to %s..%s" % (clk.fmt(b), clk.fmt(e)))
+    return Times(anchor, b, e)
+
+
+def need_clk(a):
+    if not getattr(a, "clk", None):
+        raise QError(EXIT_USAGE, "%s needs --clk" % a.cmd, usage=True)
+
+
+def need_at(a):
+    if not getattr(a, "at", None):
+        raise QError(EXIT_USAGE, "%s needs @T" % a.cmd, usage=True)
+
+
+def anchor_comment(clk, anchor, a, extra=""):
+    """'# at <T>[ clk C]' before the header of a command with an anchor."""
+    name = getattr(a, "clk", None)
+    comment("at %s%s%s" % (clk.fmt(anchor), " clk %s" % name if name else "", extra))
+
+
+def window_note(a, anchor):
+    """A window command given @T whose -b/-e are absolute: @T only sets rel."""
+    rel = [x for x in (a.b, a.e) if x and parse_tspec(x).rel]
+    if anchor is not None and not rel:
+        note("@T sets only the rel column; the window is -b/-e")
+
+
+class Rel(object):
+    """The rel column (spec 5.2): rising edges of the clock from the anchor
+    (cyc), or the time difference (time). Edges are read once over
+    [min(anchor, lo), max(anchor, hi)], which must cover every row's time."""
+
+    def __init__(self, clk, a, anchor, edges, lo, hi):
+        self.clk, self.anchor = clk, anchor
+        self.mode = rel_mode(getattr(a, "rel", None), anchor is not None, edges is not None)
+        self.on = self.mode is not None
+        self.edges = []
+        if self.mode == "cyc":
+            self.edges = edges.rising(min(anchor, lo), max(anchor, hi))
+
+    def cols(self, name):
+        return [name, "rel"] if self.on else [name]
+
+    def cell(self, t):
+        if t is None:
+            return "-"
+        if self.mode == "cyc":
+            return fmt_rel("cyc", cyc_offset(self.edges, self.anchor, t), self.clk)
+        return fmt_rel("time", t - self.anchor, self.clk)
+
+    def tcells(self, t):
+        """[time] or [time, rel] for row time t."""
+        tt = self.clk.fmt(t) if t is not None else "-"
+        return [tt, self.cell(t)] if self.on else [tt]
+
+
+
+def window_rel(clk, a, anchor, edges, b, e):
+    """Rel of a window command; '# at' and the @T-only note when anchored."""
+    if anchor is not None:
+        anchor_comment(clk, anchor, a)
+        window_note(a, anchor)
+    return Rel(clk, a, anchor, edges, b, e)

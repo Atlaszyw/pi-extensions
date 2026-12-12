@@ -479,5 +479,52 @@ class TestReviewFixes(unittest.TestCase):
                          ["fsdbq find f a.b \"--eq='h10\"", "fsdbq find f a.b \"--eq='d10\""])
 
 
+class FakeFile(object):
+    def min_time(self): return 0
+    def max_time(self): return 100000
+
+
+class FakeEdges(object):
+    E = [5000, 15000, 25000, 35000]
+
+    def edge(self, x, n):
+        if n > 0:
+            after = [t for t in self.E if t > x]
+            if len(after) < n: raise C.EdgeShort(len(after), x, n)
+            return after[n - 1]
+        before = [t for t in self.E if t < x][::-1]
+        if len(before) < -n: raise C.EdgeShort(len(before), x, n)
+        return before[-n - 1]
+
+    def rising(self, b, e): return [t for t in self.E if b <= t <= e]
+
+
+class TestShared(unittest.TestCase):
+    """The time/window code and error formatting both tools use."""
+
+    def test_times_cyc_anchor(self):
+        clk = C.Clock("1ps")
+        a = C.parse_argv(["value", "f", "tb.x", "@5000ps+2cyc", "--clk", "tb.clk"])
+        self.assertEqual(C.times(FakeFile(), clk, a, FakeEdges()).anchor, 25000)
+
+    def test_rel_cyc(self):
+        clk = C.Clock("1ps")
+        a = C.parse_argv(["changes", "f", "tb.x", "@25000ps", "--clk", "tb.clk", "-b", "0", "-e", "40ns"])
+        r = C.Rel(clk, a, 25000, FakeEdges(), 0, 40000)
+        self.assertEqual(r.tcells(5000), ["5000ps", "-2cyc"])
+
+    def test_parse_argv_other_parser(self):
+        def build(description=None):
+            p = C._Parser(prog="objq"); s = p.add_subparsers(dest="cmd")
+            sp = s.add_parser("value"); sp.add_argument("fsdb"); sp.add_argument("sigs", nargs="+"); sp.add_argument("--at")
+            return p
+        a = C.parse_argv(["value", "f", "o@1.x", "@1ns"], build=build)
+        self.assertEqual((a.cmd, a.at), ("value", "@1ns"))
+
+    def test_format_error_tool(self):
+        out = C.format_error(C.QError(1, "x", usage=True), ["list", "f"], "objq", tool="objq", usage={"list": "objq list FSDB"})
+        self.assertTrue(out.startswith("objq list: error: x\nusage: objq list FSDB\n"), out)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -884,28 +884,30 @@ def cmd_sigs(f, clk, a):
     emit(["signal", "width"], rows(), a.max)
 
 
-Times = collections.namedtuple("Times", "anchor b e")
+class NpiEdges(object):
+    """Rising edges of the --clk signal, read through npi: the edges object
+    that fsdbq_core.times/Rel take (edge(x, n) and rising(b, e))."""
 
+    def __init__(self, clk_sig):
+        self.sig = clk_sig
 
-def edge_fn(clk_sig):
-    """edge(x, n) for eval_tspec: the nth rising edge (0 -> 1, as in
-    rising_edges) strictly after tick x for n > 0, the |n|th strictly before
-    it for n < 0; EdgeShort when the dump has fewer."""
+    def _val(self, vct):
+        return self.sig.cut(str(vct.value(BIN)))
 
-    def val(vct):
-        return clk_sig.cut(str(vct.value(BIN)))
-
-    def edge(x, n):
-        vct = clk_sig.hdl.create_vct()
+    # edge(x, n) for eval_tspec: the nth rising edge (0 -> 1, as in rising)
+    # strictly after tick x for n > 0, the |n|th strictly before it for
+    # n < 0; EdgeShort when the dump has fewer.
+    def edge(self, x, n):
+        vct = self.sig.hdl.create_vct()
         try:
             count = 0
             if n > 0:
                 # x before the first change: start there (its value is no edge)
                 if not vct.goto_time(x) and not vct.goto_first():
                     raise core.EdgeShort(0, x, n)
-                prev = val(vct)
+                prev = self._val(vct)
                 while vct.goto_next():
-                    v = val(vct)
+                    v = self._val(vct)
                     if prev == "0" and v == "1" and vct.time() > x:
                         count += 1
                         if count == n:
@@ -915,10 +917,10 @@ def edge_fn(clk_sig):
             if x <= 0 or not vct.goto_time(x - 1):
                 raise core.EdgeShort(0, x, n)
             while True:
-                t, v = vct.time(), val(vct)
+                t, v = vct.time(), self._val(vct)
                 if not vct.goto_prev():
                     break
-                if v == "1" and val(vct) == "0":
+                if v == "1" and self._val(vct) == "0":
                     count += 1
                     if count == -n:
                         return t
@@ -926,80 +928,30 @@ def edge_fn(clk_sig):
         finally:
             vct.release()
 
-    return edge
-
-
-def _tick(f, clk, text, token, anchor=None, edge=None, up=False):
-    """One time argument -> ticks; a number without a unit gets try: lines
-    (token with ns / ps) for the values inside the dump."""
-    try:
-        spec = core.parse_tspec(text)
-    except QError as ex:
-        if ex.msg.endswith("give a unit") and token:
-            ex.fix = (token, core.bare_fix(token, clk, f.min_time(), f.max_time()))
-        raise
-    return core.eval_tspec(spec, clk, anchor=anchor, edge=edge, up=up)
-
-
-def times(f, clk, a, clk_sig=None, window=None):
-    """@T and the -b/-e window of a command (spec 6.1, 7.4). @T must lie in
-    the dump; -b/-e default to its begin/end, a leading +/- is relative to
-    @T, and a window running past the dump is clipped (a '# window clipped'
-    comment). cyc terms count edges of clk_sig (--clk)."""
-    begin, end = f.min_time(), f.max_time()
-    edge = edge_fn(clk_sig) if clk_sig is not None else None
-    anchor = None
-    at = getattr(a, "at", None)
-    if at:
+    def rising(self, b, e):
+        """Times in [b, e] where the clock goes 0 -> 1 (x -> 1 is not an edge)."""
+        vct = self.sig.hdl.create_vct()
+        out = []
         try:
-            anchor = _tick(f, clk, at, a.at_token, edge=edge)
-        except core.EdgeShort as ex:
-            raise QError(
-                EXIT_USAGE,
-                "%s: only %d rising edges %s %s"
-                % (at, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
-            )
-        core.check_at(anchor, begin, end, at, clk)
-    b, e, clipped = begin, end, False
-    if window is None:  # -b/-e of a command that does not use them are ignored (a note says so)
-        window = "-b" in core.USES.get(a.cmd, ())
-    for name in ("b", "e") if window else ():
-        text = getattr(a, name, None)
-        if not text:
-            continue
-        try:
-            t = _tick(f, clk, text, text, anchor=anchor, edge=edge, up=(name == "b"))
-        except core.EdgeShort as ex:
-            if (name == "b") == (ex.n > 0):  # -b past the last edge, -e before the first: no window
-                raise QError(
-                    EXIT_USAGE,
-                    "-%s %s: only %d rising edges %s %s"
-                    % (name, text, ex.have, "after" if ex.n > 0 else "before", clk.fmt(ex.base)),
-                )
-            t, clipped = (begin if ex.n < 0 else end), True
-        if name == "b":
-            b = t
-        else:
-            e = t
-    b, e, c2 = core.clip_window(b, e, begin, end, clk)
-    if clipped or c2:
-        core.comment("window clipped to %s..%s" % (clk.fmt(b), clk.fmt(e)))
-    return Times(anchor, b, e)
+            if _goto_or_born(vct, max(b - 1, 0), e) is None:
+                return out
+            prev = self.sig.cut(str(vct.value(BIN)))
+            while vct.goto_next():
+                t = vct.time()
+                if t > e:
+                    break
+                v = self.sig.cut(str(vct.value(BIN)))
+                if t >= b and prev == "0" and v == "1":
+                    out.append(t)
+                prev = v
+        finally:
+            vct.release()
+        return out
 
 
-def need_clk(a):
-    if not getattr(a, "clk", None):
-        raise QError(EXIT_USAGE, "%s needs --clk" % a.cmd, usage=True)
-
-
-def need_at(a):
-    if not getattr(a, "at", None):
-        raise QError(EXIT_USAGE, "%s needs @T" % a.cmd, usage=True)
-
-
-def _clk_sig(f, a):
-    """The --clk signal when given (cyc terms), else None."""
-    return open_sig(f, a.clk) if getattr(a, "clk", None) else None
+def _edges(f, a):
+    """NpiEdges of the --clk signal when given (cyc terms), else None."""
+    return NpiEdges(open_sig(f, a.clk)) if getattr(a, "clk", None) else None
 
 
 def fsdb_comment(f, clk, path):
@@ -1011,54 +963,12 @@ def fsdb_comment(f, clk, path):
     )
 
 
-def anchor_comment(clk, anchor, a, extra=""):
-    """'# at <T>[ clk C]' before the header of a command with an anchor."""
-    name = getattr(a, "clk", None)
-    core.comment("at %s%s%s" % (clk.fmt(anchor), " clk %s" % name if name else "", extra))
-
-
-def window_note(a, anchor):
-    """A window command given @T whose -b/-e are absolute: @T only sets rel."""
-    rel = [x for x in (a.b, a.e) if x and core.parse_tspec(x).rel]
-    if anchor is not None and not rel:
-        core.note("@T sets only the rel column; the window is -b/-e")
-
-
-class Rel(object):
-    """The rel column (spec 5.2): rising edges of clk_sig from the anchor
-    (cyc), or the time difference (time). Edges are read once over
-    [min(anchor, lo), max(anchor, hi)], which must cover every row's time."""
-
-    def __init__(self, clk, a, anchor, clk_sig, lo, hi):
-        self.clk, self.anchor = clk, anchor
-        self.mode = core.rel_mode(getattr(a, "rel", None), anchor is not None, clk_sig is not None)
-        self.on = self.mode is not None
-        self.edges = []
-        if self.mode == "cyc":
-            self.edges = rising_edges(clk_sig, min(anchor, lo), max(anchor, hi))
-
-    def cols(self, name):
-        return [name, "rel"] if self.on else [name]
-
-    def cell(self, t):
-        if t is None:
-            return "-"
-        if self.mode == "cyc":
-            return core.fmt_rel("cyc", core.cyc_offset(self.edges, self.anchor, t), self.clk)
-        return core.fmt_rel("time", t - self.anchor, self.clk)
-
-    def tcells(self, t):
-        """[time] or [time, rel] for row time t."""
-        tt = self.clk.fmt(t) if t is not None else "-"
-        return [tt, self.cell(t)] if self.on else [tt]
-
-
 def cmd_value(f, clk, a):
     """Names resolve first, so the object fields among them load in one vc
     call; then handle chains (my_sb@1.last.addr) are followed at t."""
-    need_at(a)
-    names, t = a.items, times(f, clk, a, _clk_sig(f, a)).anchor
-    anchor_comment(clk, t, a)
+    core.need_at(a)
+    names, t = a.items, core.times(f, clk, a, _edges(f, a)).anchor
+    core.anchor_comment(clk, t, a)
     sigs = [resolve_sig(f, n) for n in names]
     rows = []
     for n, s in zip(names, sigs):
@@ -1112,15 +1022,15 @@ def cmd_objs(f, clk, a):
     if len(names) > 1:
         raise QError(EXIT_USAGE, "give at most one object", usage=True)
     if names:
-        need_at(a)
+        core.need_at(a)
         idx = obj_index(f) if _has_objects(f) else None
         if idx is None or not idx.objects:
             raise QError(EXIT_NOT_FOUND, "object not found: %s (no class objects)" % names[0])
         for opt, v in (("--class", a.cls), ("--grep", a.grep), ("-b", a.b), ("-e", a.e)):
             if v:
                 core.note("objs OBJ ignores %s" % opt)
-        t = times(f, clk, a, _clk_sig(f, a), window=False).anchor
-        anchor_comment(clk, t, a)
+        t = core.times(f, clk, a, _edges(f, a), window=False).anchor
+        core.anchor_comment(clk, t, a)
         canon = _find_obj(idx, names[0])
         emit(["field", "width", "value"], _obj_fields(idx, canon, t, a.radix), a.max)
         return
@@ -1148,7 +1058,7 @@ def cmd_objs(f, clk, a):
         for c, o in picked
     )
     hist = idx.vc([i for c, _ in picked for i in own[c]])
-    tw = times(f, clk, a, _clk_sig(f, a))
+    tw = core.times(f, clk, a, _edges(f, a))
     b = tw.b if a.b else None
     e = tw.e if a.e else None
     rows = []
@@ -1177,19 +1087,11 @@ def cmd_objs(f, clk, a):
     )
 
 
-def _window_rel(f, clk, a, anchor, clk_sig, b, e):
-    """Rel of a window command; '# at' and the @T-only note when anchored."""
-    if anchor is not None:
-        anchor_comment(clk, anchor, a)
-        window_note(a, anchor)
-    return Rel(clk, a, anchor, clk_sig, b, e)
-
-
 def cmd_changes(f, clk, a):
     sigs = [open_sig(f, n) for n in a.sigs]
-    cs = _clk_sig(f, a)
-    anchor, b, e = times(f, clk, a, cs)
-    rel = _window_rel(f, clk, a, anchor, cs, b, e)
+    cs = _edges(f, a)
+    anchor, b, e = core.times(f, clk, a, cs)
+    rel = core.window_rel(clk, a, anchor, cs, b, e)
     if len(sigs) == 1:
         rows = (rel.tcells(t) + [fmt_val(v, a.radix)] for t, v in iter_changes(sigs[0], b, e))
         emit(rel.cols("time") + ["value"], rows, a.max, none_in(b, e, clk))
@@ -1229,39 +1131,18 @@ class Prober(object):
             v.release()
 
 
-def rising_edges(clk_sig, b, e):
-    """Times in [b, e] where the clock goes 0 -> 1 (x -> 1 is not an edge)."""
-    vct = clk_sig.hdl.create_vct()
-    out = []
-    try:
-        if _goto_or_born(vct, max(b - 1, 0), e) is None:
-            return out
-        prev = clk_sig.cut(str(vct.value(BIN)))
-        while vct.goto_next():
-            t = vct.time()
-            if t > e:
-                break
-            v = clk_sig.cut(str(vct.value(BIN)))
-            if t >= b and prev == "0" and v == "1":
-                out.append(t)
-            prev = v
-    finally:
-        vct.release()
-    return out
-
-
 def cmd_sample(f, clk, a):
-    need_clk(a)
-    clock = open_sig(f, a.clk)
+    core.need_clk(a)
+    clock = _edges(f, a)
     sigs = [open_sig(f, n) for n in a.sigs]
     when = When(a.when) if a.when else None
     wsigs = dict((n, open_sig(f, n)) for n in (when.names if when else []))
-    anchor, b, e = times(f, clk, a, clock)
-    rel = _window_rel(f, clk, a, anchor, clock, b, e)
+    anchor, b, e = core.times(f, clk, a, clock)
+    rel = core.window_rel(clk, a, anchor, clock, b, e)
     pr = Prober()
 
     def rows():
-        for idx, t in enumerate(rising_edges(clock, b, e)):
+        for idx, t in enumerate(clock.rising(b, e)):
             ts = t if a.post else max(t - 1, 0)
             if when is not None:
                 env = dict((n, pr.at(s, ts)) for n, s in wsigs.items())
@@ -1281,9 +1162,9 @@ def cmd_find(f, clk, a):
     if (a.eq is None) == (not a.x):
         raise QError(EXIT_USAGE, "give exactly one of --eq V or --x", usage=True)
     s = open_sig(f, a.sig)
-    cs = _clk_sig(f, a)
-    anchor, b, e = times(f, clk, a, cs)
-    rel = _window_rel(f, clk, a, anchor, cs, b, e)
+    cs = _edges(f, a)
+    anchor, b, e = core.times(f, clk, a, cs)
+    rel = core.window_rel(clk, a, anchor, cs, b, e)
     num = core.parse_number(a.eq, "eq") if a.eq is not None else None  # None: a name / printed value
 
     seen = []  # enum literal names met while scanning, for the no-match note
@@ -1340,10 +1221,10 @@ def scope_sigs(f, root, depth):
 
 def cmd_xscan(f, clk, a):
     root = open_scope(f, a.scope)
-    need_at(a)
-    cs = _clk_sig(f, a)
-    t = times(f, clk, a, cs).anchor
-    anchor_comment(clk, t, a)
+    core.need_at(a)
+    cs = _edges(f, a)
+    t = core.times(f, clk, a, cs).anchor
+    core.anchor_comment(clk, t, a)
     found = []
     for s in scope_sigs(f, root, a.depth):
         if s.fmt != BIN:
@@ -1352,7 +1233,7 @@ def cmd_xscan(f, clk, a):
         if xs is not None:
             found.append((xs, s.name, value_at(s, t)))
     found.sort()
-    rel = Rel(clk, a, t, cs, found[0][0] if found else t, t)
+    rel = core.Rel(clk, a, t, cs, found[0][0] if found else t, t)
     emit(
         ["signal"] + rel.cols("x_since") + ["value"],
         ([n] + rel.tcells(xs) + [fmt_val(v, a.radix)] for xs, n, v in found),
@@ -1362,9 +1243,9 @@ def cmd_xscan(f, clk, a):
 
 def cmd_last_activity(f, clk, a):
     root = open_scope(f, a.scope)
-    cs = _clk_sig(f, a)
-    end = times(f, clk, a, cs).anchor if a.at else f.max_time()  # default anchor: end of dump
-    anchor_comment(clk, end, a)
+    cs = _edges(f, a)
+    end = core.times(f, clk, a, cs).anchor if a.at else f.max_time()  # default anchor: end of dump
+    core.anchor_comment(clk, end, a)
     found = []
     for s in scope_sigs(f, root, a.depth):
         vct = s.hdl.create_vct()
@@ -1374,7 +1255,7 @@ def cmd_last_activity(f, clk, a):
         finally:
             vct.release()
     found.sort()
-    rel = Rel(clk, a, end, cs, found[0][0] if found else end, end)
+    rel = core.Rel(clk, a, end, cs, found[0][0] if found else end, end)
     emit(
         ["signal"] + rel.cols("last_change") + ["value"],
         ([n] + rel.tcells(t) + [fmt_val(v, a.radix)] for t, n, v in found),
@@ -1383,17 +1264,18 @@ def cmd_last_activity(f, clk, a):
 
 
 def cmd_hs(f, clk, a):
-    need_clk(a)
-    clock, valid, ready = (open_sig(f, n) for n in (a.clk, a.valid, a.ready))
-    anchor, b, e = times(f, clk, a, clock)
-    rel = _window_rel(f, clk, a, anchor, clock, b, e)
+    core.need_clk(a)
+    clock = _edges(f, a)
+    valid, ready = (open_sig(f, n) for n in (a.valid, a.ready))
+    anchor, b, e = core.times(f, clk, a, clock)
+    rel = core.window_rel(clk, a, anchor, clock, b, e)
     pr = Prober()
     xfer = []
     best = (0, None, None)  # (cycles, begin, end)
     run_n, run_b = 0, None
     last_pending = 0
     try:
-        for t in rising_edges(clock, b, e):
+        for t in clock.rising(b, e):
             v = pr.at(valid, t - 1) == "1"
             r = pr.at(ready, t - 1) == "1"
             last_pending = int(v and not r)
@@ -1609,9 +1491,9 @@ def last_change(sig, t):
 def cmd_xtrace(f, clk, a):
     root = open_sig(f, a.sig)
     reject_obj(root)
-    need_at(a)
-    cs = _clk_sig(f, a)
-    t = times(f, clk, a, cs).anchor
+    core.need_at(a)
+    cs = _edges(f, a)
+    t = core.times(f, clk, a, cs).anchor
     if not has_x(value_at(root, t)):
         sys.stdout.write("no X on %s at %s\n" % (a.sig, clk.text_at(t)))
         return
@@ -1651,9 +1533,9 @@ def cmd_xtrace(f, clk, a):
                     visit(rn, hit, depth + 1)
 
     visit(a.sig, t, 0)
-    anchor_comment(clk, t, a)
+    core.anchor_comment(clk, t, a)
     rows = chain + sources
-    rel = Rel(clk, a, t, cs, min([r[2] for r in rows] + [t]), t)
+    rel = core.Rel(clk, a, t, cs, min([r[2] for r in rows] + [t]), t)
     emit(
         ["depth", "signal"] + rel.cols("changed") + ["file:line"],
         ([r[0], r[1]] + rel.tcells(r[2]) + [r[3]] for r in rows),
@@ -1783,7 +1665,7 @@ def walk_upstream(
     t=None,
     max_stages=8,
     clk=None,
-    clk_sig=None,
+    edges=None,
     follow=(),
     stop=(),
     radix="hex",
@@ -1931,7 +1813,7 @@ def walk_upstream(
         exp = {"reg": 1, "comb": 0}.get(kind, "-")
         act = "-"
         if up is not None:
-            act = len(rising_edges(clk_sig, up_prod + 1, tc)) if tc > up_prod else 0
+            act = len(edges.rising(up_prod + 1, tc)) if tc > up_prod else 0
             if kind == "reg" and act - 1 > 0:
                 note.append("held %d" % (act - 1))
         if has_x(val):
@@ -1999,14 +1881,14 @@ def cmd_path(f, clk, a):
 
 def cmd_timeline(f, clk, a):
     reject_obj(open_sig(f, a.sig))
-    need_at(a)
-    need_clk(a)
-    clk_sig = open_sig(f, a.clk)
+    core.need_at(a)
+    core.need_clk(a)
+    edges = _edges(f, a)
     for n in (a.follow or []) + (a.stop or []):
         open_sig(f, n)
-    t = times(f, clk, a, clk_sig).anchor
+    t = core.times(f, clk, a, edges).anchor
     fsdb_comment(f, clk, os.path.join(_cwd(), a.fsdb))
-    anchor_comment(clk, t, a, " period %s" % clk.fmt(_clock_period(f, clk_sig)))
+    core.anchor_comment(clk, t, a, " period %s" % clk.fmt(_clock_period(f, edges)))
     seen_reads = set()
     load_kdb(a)
     trunc = []
@@ -2016,7 +1898,7 @@ def cmd_timeline(f, clk, a):
         t,
         a.max_stages,
         clk,
-        clk_sig,
+        edges,
         a.follow or [],
         a.stop or [],
         a.radix,
@@ -2028,7 +1910,7 @@ def cmd_timeline(f, clk, a):
         if x not in seen_reads:
             core.note("--follow %s: no stage of this chain reads it" % x)
     prods = [r["produced"] for r in rows if r["produced"] != ""]
-    rel = Rel(clk, a, t, clk_sig, min(prods + [t]), max(prods + [t]))
+    rel = core.Rel(clk, a, t, edges, min(prods + [t]), max(prods + [t]))
     emit(
         ["stage", "kind", "signal", "value", "produced"]
         + (["produced_rel"] if rel.on else [])
@@ -2085,9 +1967,9 @@ def cmd_fanin(f, clk, a):
     change in the window, merged in time order (drivers before SIG)."""
     target = open_sig(f, a.sig)
     reject_obj(target)
-    cs = _clk_sig(f, a)
-    anchor, b, e = times(f, clk, a, cs)
-    rel = _window_rel(f, clk, a, anchor, cs, b, e)
+    cs = _edges(f, a)
+    anchor, b, e = core.times(f, clk, a, cs)
+    rel = core.window_rel(clk, a, anchor, cs, b, e)
     load_kdb(a)
     net = _through_ports(f, a.sig, set())
     stmts = [r for r in stmt_rows(lang.trace_driver2(_vec_base(net))) if r[0] != "port"]
@@ -2448,14 +2330,14 @@ def cmd_errors(f, clk, a):
 # ---------------------------------------------------------------- rc (moved to fsdbrc)
 
 
-def _clock_period(f, clk_sig):
+def _clock_period(f, edges):
     """Ticks between two rising edges of the clock (first ones in the dump)."""
     b0, e0 = f.min_time(), f.max_time()
     span = 1000
     while True:
-        edges = rising_edges(clk_sig, b0, min(e0, b0 + span))
-        if len(edges) >= 2:
-            return edges[1] - edges[0]
+        rising = edges.rising(b0, min(e0, b0 + span))
+        if len(rising) >= 2:
+            return rising[1] - rising[0]
         if b0 + span >= e0:
             return 1
         span *= 10
