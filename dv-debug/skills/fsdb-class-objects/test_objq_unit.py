@@ -594,6 +594,24 @@ class TestCommands(unittest.TestCase):
                                "0\t15000ps\t-1cyc\t32'h00000001", "1\t25000ps\t0cyc\t32'h00000002",
                                "2\t35000ps\t+1cyc\t32'h00000003"])
 
+    def test_sample_window_edges(self):
+        # -b on an edge where the field changes (clk2 rises at 10000ps, match_cnt 0 -> 1 then):
+        # the value just before the edge is read too
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk2", "my_sb@1.match_cnt", "-b", "10ns")
+        self.assertEqual(out, ["edge\ttime\tmy_sb@1.match_cnt", "0\t10000ps\t32'h00000000",
+                               "1\t30000ps\t32'h00000002"], err)
+        # @T outside an absolute -b/-e: rel cyc reads the edges from @T, the rows are the
+        # window's edges only, numbered from 0
+        note = "# note: @T sets only the rel column; the window is -b/-e"
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "my_sb@1.match_cnt", "@5000ps",
+                                 "-b", "20ns", "-e", "30ns")
+        self.assertEqual(out, [note, "# at 5000ps clk tb_top.clk", "edge\ttime\trel\tmy_sb@1.match_cnt",
+                               "0\t25000ps\t+2cyc\t32'h00000002"], err)
+        rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "my_sb@1.match_cnt", "@35000ps",
+                                 "-b", "10ns", "-e", "20ns")
+        self.assertEqual(out, [note, "# at 35000ps clk tb_top.clk", "edge\ttime\trel\tmy_sb@1.match_cnt",
+                               "0\t15000ps\t-2cyc\t32'h00000001"], err)
+
     def test_sample_when_one_vc(self):
         log = os.path.join(self.tmp, "log")
         rc, out, err = self.objq("sample", "F", "--clk", "tb_top.clk", "--when", "my_item@3.addr == 8'h20",
