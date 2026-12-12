@@ -456,8 +456,8 @@ class Server(object):
             done.set()
             with self.lock:
                 self.running.pop(rid, None)
-        out = out.decode("utf-8", "replace").replace(exe, tool.family)
-        err = err.decode("utf-8", "replace").replace(exe, tool.family)
+        out = short_paths(out.decode("utf-8", "replace"))
+        err = short_paths(err.decode("utf-8", "replace"))
         code = proc.returncode
         tail = []
         if code == 0 and tool.saved and out.strip():
@@ -524,6 +524,16 @@ class Server(object):
 def tool_path(family):
     d = os.environ.get("DV_DEBUG_TOOL_DIR")
     return os.path.join(os.path.expanduser(d), family) if d else os.path.join(SRC[family], family)
+
+
+def short_paths(text):
+    """text with every tool's path written as its name, the called tool's and
+    the others' (fsdbq's try: line for objq, objq's for fsdbq), so a try:
+    line maps to a call. A longer path that only starts like one
+    (.../fsdbq_client.py) stays."""
+    for family in sorted(SRC, key=lambda f: -len(tool_path(f))):
+        text = re.sub(re.escape(tool_path(family)) + r"(?![\w./-])", family, text)
+    return text
 
 
 def kill(proc, grace=5):

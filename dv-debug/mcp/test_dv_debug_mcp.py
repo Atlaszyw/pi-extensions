@@ -47,6 +47,12 @@ if "fail2" in args:
     sys.exit(2)
 if "empty" in args:
     sys.exit(0)
+if "xfam" in args:  # try: lines naming the other tools by path, and a path that only starts like one
+    d = os.path.dirname(sys.argv[0])
+    sys.stderr.write("%s value: error: moved\ntry: %s value F x@1.y @0\ntry: %s value F tb.a @0\n"
+                     "debug: %s_client.py\n" % (sys.argv[0], os.path.join(d, "objq"),
+                                                 os.path.join(d, "fsdbq"), os.path.join(d, "fsdbq")))
+    sys.exit(1)
 print(json.dumps({"argv": args, "cwd": os.getcwd(), "prog": os.path.basename(sys.argv[0])}))
 '''
 
@@ -241,6 +247,27 @@ class ServerTest(unittest.TestCase):
         self.assertNotIn("# saved", text(r))
         r = self.c.call("fsdb_value", {"fsdb": "F", "signals": ["empty"]})
         self.assertEqual(text(r), "(no output)")
+
+    def test_other_tools_paths(self):
+        """Every tool's path in the output is its name, not only the called tool's: fsdbq's
+        try: line for objq and objq's for fsdbq run as calls too."""
+        tools = os.path.join(self.tmp, "tools")
+        for name, prog in (("fsdb_value", "fsdbq"), ("obj_value", "objq")):
+            r = self.c.call(name, {"fsdb": "F", "signals": ["xfam"], "at": "0"})
+            self.assertEqual(text(r).splitlines(), [
+                "exit 1 (%s)" % mcp.EXIT_MEANING[prog][1], "%s value: error: moved" % prog,
+                "try: objq value F x@1.y @0", "try: fsdbq value F tb.a @0",
+                "debug: %s_client.py" % os.path.join(tools, "fsdbq")], name)
+
+    def test_short_paths_skills_layout(self):
+        env = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(env)))
+        os.environ.pop("DV_DEBUG_TOOL_DIR", None)
+        objq = os.path.join(SKILLS, "fsdb-class-objects", "objq")
+        fsdbq = os.path.join(SKILLS, "fsdb-tool", "fsdbq")
+        self.assertEqual(mcp.short_paths("try: %s value F a@1.b @0\ntry: %s value F tb.a @0\n%s_core.py"
+                                         % (objq, fsdbq, fsdbq)),
+                         "try: objq value F a@1.b @0\ntry: fsdbq value F tb.a @0\n%s_core.py" % fsdbq)
 
     def test_argument_errors(self):
         for args, want in (
