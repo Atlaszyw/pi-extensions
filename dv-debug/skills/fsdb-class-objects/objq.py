@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""objq -- SystemVerilog class object fields from an FSDB, no license needed.
+
+The objects a simulation dumped ($fsdbDumpClassObjectByFile, UVM COMPWAVE)
+are read by fsdbobj, a small FsdbReader program built on first use (g++ and
+Verdi's FsdbReader; no license). One fsdbobj process serves a whole command.
+Always run through the `objq` wrapper, which picks the Python.
+
+Names: my_sb@1.match_cnt (class and creation index), pa::item@1.v when two
+packages hold an item@1, or the UVM path uvm_test_top.env.sb.match_cnt;
+inherited fields with or without super.; value follows handle fields
+(my_sb@1.last.addr). RTL signals are fsdbq's: a name starting at an RTL top
+scope exits 1 with the fsdbq command.
+
+Output and times as in fsdbq: TSV with a header row, every time with its
+unit (25000ps), every value with its width (32'h00000002), '-' for an empty
+cell, '(none)' or '(none in <b>..<e>)' for no rows, '# note:' lines before
+the header. Time arguments need a unit (only 0 may be bare); @T stands
+anywhere. Exit codes: 0 ok (also when nothing matched), 1 the command is
+written wrong (stderr says how to fix it; a try: line is the corrected
+command), 2 a name is not in the FSDB, 3 fsdbobj cannot be built or run,
+4 the FSDB cannot be opened, or an internal error (OBJQ_DEBUG=1: details).
+"""
+
+import argparse
+import collections
+import difflib
+import errno
+import io
+import os
+import re
+import signal
+import sys
+import traceback
+
+from fsdbobj_client import FsdbOpenError, Helper, ObjUnavailable  # puts fsdbq_core on the path
+
+import fsdbq_core as core  # noqa: E402
+from fsdbq_core import EXIT_ENV, EXIT_NO_DEP, EXIT_NOT_FOUND, EXIT_USAGE, QError, emit  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ---------------------------------------------------------------- command line
+
+USAGE = {
+    "info": "objq info FSDB",
+    "list": "objq list FSDB [--class TEXT] [--grep TEXT] [-b T] [-e T] [--clk C] [--bin] [--max N]",
+    "fields": "objq fields FSDB OBJ @T [--clk C] [--bin] [--max N]",
+    "value": "objq value FSDB NAME... @T [--clk C] [--bin] [--max N]",
+    "changes": "objq changes FSDB NAME... [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
+    "find": "objq find FSDB NAME (--eq V | --x) [@T] [--all] [-b T] [-e T] [--clk C] "
+    "[--rel cyc|time|none] [--bin] [--max N]",
+    "sample": "objq sample FSDB --clk C NAME... [@T] [--post] [--when EXPR] [-b T] [-e T] "
+    "[--rel cyc|time|none] [--bin] [--max N]",
+}
+
+EXAMPLES = {  # what -h ends with; test_objq_unit parses each
+    "info": ["objq info F"],
+    "list": ["objq list F --class my_item", "objq list F --grep env.sb"],
+    "fields": ["objq fields F my_sb@1 @25000ps", "objq fields F uvm_test_top.env.sb @25000ps"],
+    "value": [
+        "objq value F my_sb@1.match_cnt uvm_test_top.env.sb.m_name @25000ps",
+        "objq value F my_sb@1.last.addr @25000ps",
+    ],
+    "changes": [
+        "objq changes F my_sb@1.match_cnt -b 10ns -e 40ns",
+        "objq changes F my_sb@1.match_cnt @25000ps -b -2cyc -e +2cyc --clk tb_top.clk",
+    ],
+    "find": ["objq find F my_sb@1.match_cnt --eq 3", "objq find F my_item@3.data --eq \"32'h66\" --all"],
+    "sample": [
+        "objq sample F --clk tb_top.clk my_sb@1.match_cnt -e 40ns",
+        "objq sample F --clk tb_top.clk --when 'my_sb@1.match_cnt == 3' my_item@3.data",
+    ],
+}
+
+# Every column (or key) each command can print.
+COLS = {
+    "info": ["file", "unit", "begin", "end", "top"],
+    "list": ["object", "class", "uvm_path", "born", "fields"],
+    "fields": ["field", "width", "value"],
+    "value": ["signal", "value"],
+    "changes": ["time", "rel", "signal", "value"],
+    "find": ["time", "rel", "value"],
+    "sample": ["edge", "time", "rel"],
+}
+
+# Options fsdbq has too: defaults and help as in fsdbq_core.build_parser (--clk's help
+# without fsdbq's hs/timeline).
+_OPTS = {
+    "--max": dict(type=int, default=200, help="max data rows (0 = unlimited, default 200)"),
+    "--bin": dict(dest="radix", action="store_const", const="bin", default="hex", help="binary values"),
+    "--clk": dict(help="clock: sample edges, cyc terms, the rel column"),
+    "--at": dict(metavar="T", help="the time (same as @T)"),
+    "-b": dict(help="window begin (e.g. 100ns; with @T, +/- is relative to it)"),
+    "-e": dict(help="window end"),
+    "--rel": dict(
+        choices=("cyc", "time", "none"),
+        help="offset column after each time, from @T (default: cyc with --clk, else time)",
+    ),
+}
+
+
+def build_parser(description=None):
+    p = core._Parser(
+        prog="objq",
+        description=description,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    sub = p.add_subparsers(dest="cmd", parser_class=core._Parser)
+
+    def add(name, help_text, opts, **required):
+        sp = sub.add_parser(
+            name,
+            help=help_text,
+            allow_abbrev=False,
+            epilog="examples:\n" + "\n".join("  " + e for e in EXAMPLES[name]),
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
+        sp.set_defaults(cmd=name)
+        sp.add_argument("fsdb", help="FSDB file")
+        for o in opts:
+            kw = dict(_OPTS[o])
+            if o in required:
+                kw["required"] = True
+            sp.add_argument(o, **kw)
+        return sp
+
+    add("info", "time unit, begin, end, RTL tops", [])
+    sp = add("list", "class objects: object, class, uvm_path, born, fields",
+             ["-b", "-e", "--clk", "--max", "--bin"])
+    sp.add_argument("--class", dest="cls", help="substring of the class scope")
+    sp.add_argument("--grep", help="substring of the object name or UVM path")
+    sp = add("fields", "one object's fields at @T", ["--at", "--clk", "--max", "--bin"])
+    sp.add_argument("obj", metavar="OBJ")
+    sp = add("value", "field values at one time: NAME... @T", ["--at", "--clk", "--max", "--bin"])
+    sp.add_argument("sigs", nargs="+", metavar="NAME")
+    wopts = ["-b", "-e", "--at", "--clk", "--rel", "--max", "--bin"]
+    sp = add("changes", "changes of one or more fields", wopts)
+    sp.add_argument("sigs", nargs="+", metavar="NAME")
+    sp = add("find", "first (or --all) time NAME == V or has X", wopts)
+    sp.add_argument("sig", metavar="NAME")
+    sp.add_argument("--eq", help="hex value (5a), enum literal (RUN), or a value as printed")
+    sp.add_argument("--x", action="store_true", help="value contains x/z")
+    sp.add_argument("--all", action="store_true")
+    sp = add("sample", "per-rising-edge table (value just BEFORE the edge)", wopts, **{"--clk": True})
+    sp.add_argument("--post", action="store_true", help="value just after the edge")
+    sp.add_argument("--when", help="keep edges where expr holds, e.g. 'a.valid && a.ready'")
+    sp.add_argument("sigs", nargs="+", metavar="NAME")
+    return p
+
+
+def parse_argv(argv):
+    """argv (without the program name) -> Namespace with .cmd; QError (exit 1)."""
+    return core.parse_argv(argv, description=__doc__, build=build_parser)
+
+
+# ---------------------------------------------------------------- class objects
+#
+# An object's canonical name is its FSDB name (my_sb@1), or <pkg>::<name> when
+# that name occurs in more than one package (pa::item@1, pb::item@1); <pkg> is
+# the first part of the class scope ($unit, pa, uvm_pkg). Should that still
+# clash (pa.item and pa.outer.item), a longer scope prefix is used.
+
+Obj = collections.namedtuple("Obj", "name cls pkg nfields")  # name as in the FSDB
+Field = collections.namedtuple("Field", "idcode kind width")  # kind: vec/string/handle/real
+
+
+def _obj_forms(name, cls):
+    """Canonical-name candidates for object name of class scope cls,
+    shortest first: item@1, the class's enclosing scopes (pa::item@1,
+    pa::outer::item@1), then the full class scope (pa::outer::item::item@1),
+    which no other object shares."""
+    parts = cls.split(".")
+    forms = [name, "::".join(parts[:-1] + [name]), "::".join(parts + [name])]
+    return list(collections.OrderedDict.fromkeys(forms))
+
+
+class ObjIndex(object):
+    """The class objects of the FSDB (one `objects` request, on first use) and
+    the fields of the objects named so far (`index`, cached)."""
+
+    def __init__(self, helper):
+        self.helper = helper
+        self._objects = None
+        self._alias = None  # spelling -> [canonical names]
+        self._canon = None  # (FSDB name, class) -> canonical name
+        self._fields = {}  # canonical name -> OrderedDict field -> Field
+        self._uvm = None
+
+    @property
+    def objects(self):
+        """OrderedDict canonical name -> Obj, in FSDB order."""
+        self._load()
+        return self._objects
+
+    def _load(self):
+        if self._objects is not None:
+            return
+        found = collections.OrderedDict()  # (FSDB name, class) -> nfields
+        for r in self.helper.objects():
+            found.setdefault((r.name, r.cls), r.nfields)
+        classes = collections.defaultdict(list)  # FSDB name -> class scopes
+        for name, cls in found:
+            classes[name].append(cls)
+        self._objects = collections.OrderedDict()
+        self._alias = collections.defaultdict(list)
+        self._canon = {}
+        for (name, cls), n in found.items():
+            forms = _obj_forms(name, cls)
+            taken = set(x for c in classes[name] if c != cls for x in _obj_forms(name, c))
+            canon = next((x for x in forms if x not in taken), forms[-1])
+            pkg = cls.split(".", 1)[0]
+            self._objects[canon] = Obj(name, cls, pkg, n)
+            self._canon[(name, cls)] = canon
+            for x in collections.OrderedDict.fromkeys(forms + ["%s::%s" % (pkg, name)]):
+                self._alias[x].append(canon)
+
+    def canon_of(self, name, cls):
+        """Canonical name of the object FSDB name, class scope cls, or None."""
+        self._load()
+        return self._canon.get((name, cls))
+
+    def lookup(self, text):
+        """Object name in any spelling (_obj_forms) -> canonical name, or
+        None. A spelling shared by several objects (a bare name held in two
+        packages) is an error (EXIT_NOT_FOUND)."""
+        if text in self.objects:
+            return text
+        hits = self._alias.get(text, [])
+        if len(hits) > 1:
+            raise QError(EXIT_NOT_FOUND, "ambiguous object %s: %s" % (text, " ".join(hits)), near=hits)
+        return hits[0] if hits else None
+
+    def canon(self, handle):
+        """Handle value ($unit::my_item@2, uvm_pkg.uvm_domain@2; null or
+        empty) -> canonical name."""
+        if handle in ("", "null"):
+            return "null"
+        self._load()
+        hits = self._alias.get(handle, [])
+        if not hits and "." in handle:  # <pkg>.<name>: as <pkg>::<name>
+            hits = self._alias.get(handle.replace(".", "::", 1), [])
+        return hits[0] if len(hits) == 1 else handle
+
+    def load(self, canons):
+        """Read the fields of the objects canons that are not cached yet, with
+        one index request."""
+        need = [c for c in collections.OrderedDict.fromkeys(canons) if c not in self._fields]
+        if not need:
+            return
+        names = collections.OrderedDict.fromkeys(self.objects[c].name for c in need)
+        got = collections.OrderedDict()  # canonical name -> fields
+        for r in self.helper.index(list(names)):
+            c = self.canon_of(r.obj, r.cls)
+            if c is None:
+                continue
+            fields = got.setdefault(c, collections.OrderedDict())
+            if r.field not in fields:
+                fields[r.field] = Field(r.idcode, r.kind, r.width)
+        for c in need:
+            got.setdefault(c, collections.OrderedDict())
+        for c, fields in got.items():
+            self._fields.setdefault(c, fields)
+
+    def fields(self, canon):
+        """OrderedDict field name -> Field of object canon, in index order."""
+        self.load([canon])
+        return self._fields[canon]
+
+    def field(self, canon, name):
+        """Field of object canon named name, else the one named
+        super.[super. ...]name with the fewest super. prefixes; None if
+        there is none."""
+        fields = self.fields(canon)
+        fld = fields.get(name)
+        if fld is not None:
+            return fld
+        best = None
+        for key, fld in fields.items():
+            depth = 0
+            while key.startswith("super."):
+                key, depth = key[6:], depth + 1
+            if key == name and (best is None or depth < best[0]):
+                best = (depth, fld)
+        return best[1] if best else None
+
+    def uvm_paths(self):
+        """UVM path -> canonical name, for objects with m_name and m_parent
+        fields (uvm_component): in UVM 1.2 the last m_name is the full path."""
+        if self._uvm is None:
+            self._uvm = {}
+            for u in self.helper.uvm():
+                c = self.canon_of(u.obj, u.cls)
+                if c is not None:
+                    self._uvm.setdefault(u.path, c)
+        return self._uvm
+
+
+class Ctx(object):
+    """What a command works with: the helper, its FSDB's Info, the time unit
+    (core.Clock) and the ObjIndex. min_time/max_time make it the FSDB that
+    core.times takes."""
+
+    def __init__(self, helper, info, clk, idx):
+        self.helper = helper
+        self.info = info
+        self.clk = clk
+        self.idx = idx
+
+    def min_time(self):
+        return self.info.begin
+
+    def max_time(self):
+        return self.info.end
+
+
+def _times(ctx, a, window):
+    """core.times for a's @T (and -b/-e when window). cyc terms count no
+    clock edges yet: they exit 1."""
+    return core.times(ctx, ctx.clk, a, None, window=window)
+
+
+def values_at(ctx, flds, t):
+    """idcode -> the value each field of flds holds at t (one vc request), or
+    None before it has one (an object not born yet): bits (vec), canonical
+    object name (handle), repr of the float (real, so it never reads as hex),
+    or the text with fsdbobj's escapes kept (string: \\t, \\n and \\\\ keep a
+    value on one TSV line)."""
+    ids = list(collections.OrderedDict.fromkeys(f.idcode for f in flds))
+    hist = ctx.helper.vc(ids, t, t) if ids else {}
+    out = {}
+    for f in flds:
+        h = hist.get(f.idcode)
+        v = h[-1][1] if h else None
+        if v is not None and f.kind == "handle":
+            v = ctx.idx.canon(v)
+        elif v is not None and f.kind == "real":
+            try:
+                v = repr(float(v))
+            except ValueError:
+                pass
+        out[f.idcode] = v
+    return out
+
+
+def cell(fld, v, radix):
+    """A value as printed: a vec with its width and radix, anything else as is."""
+    if v is None:
+        return ""
+    return core.fmt_val(v, radix) if fld.kind == "vec" else v
+
+
+# ---------------------------------------------------------------- names
+
+
+def prog_name():
+    """How the caller ran objq (try: lines start with it)."""
+    return os.environ.get("OBJQ_PROG") or "objq"
+
+
+def fsdbq_prog():
+    """fsdbq as the caller would type it: beside objq in a flat tool
+    directory (install-tools.sh), else ../fsdb-tool/fsdbq (the skills)."""
+    d = os.path.dirname(prog_name())
+    if not d:
+        return "fsdbq"
+    if os.path.isfile(os.path.join(HERE, "fsdbq")):
+        return os.path.join(d, "fsdbq")
+    return os.path.normpath(os.path.join(d, "..", "fsdb-tool", "fsdbq"))
+
+
+def reject_rtl(ctx, name, a, argv):
+    """name starts at an RTL top scope: it is fsdbq's (exit 1, try: the same
+    arguments with fsdbq)."""
+    first = name.split(".", 1)[0]
+    if first in [t for t in ctx.info.tops if not t.startswith("$")]:
+        raise QError(
+            EXIT_USAGE,
+            "objq reads class object fields only: %s" % name,
+            tries=[" ".join([core.shell_quote(fsdbq_prog())] + [core.shell_quote(w) for w in argv])],
+        )
+
+
+def _obj_part(name):
+    """The object a field name starts with, as far as it can be told: up to
+    <object>@<n>, else all but the last part (a UVM path)."""
+    m = re.match(r"^(.*?@\d+)(?:\.|$)", name)
+    if m:
+        return m.group(1)
+    return name.rsplit(".", 1)[0]
+
+
+def _need_objects(idx, name):
+    if not idx.objects:
+        raise QError(EXIT_NOT_FOUND, "object not found: %s (no class objects)" % name)
+
+
+def split_name(idx, name):
+    """[<pkg>::]<object>@<n>.<rest> or <uvm_path>.<rest> -> (canonical
+    object name, rest); of the UVM paths prefixing name, the longest is
+    taken. A name of no object exits 2 with close object names."""
+    _need_objects(idx, _obj_part(name))
+    for m in re.finditer(r"@\d+\.", name):
+        canon = idx.lookup(name[: m.end() - 1])
+        if canon is not None:
+            return canon, name[m.end() :]
+    paths = idx.uvm_paths()
+    cut = len(name)
+    while True:
+        cut = name.rfind(".", 0, cut)
+        if cut <= 0:
+            break
+        canon = paths.get(name[:cut])
+        if canon is not None:
+            return canon, name[cut + 1 :]
+    if idx.lookup(name) is not None or name in paths:
+        raise QError(EXIT_USAGE, "%s is an object: name one of its fields (objq fields lists them)" % name)
+    part = _obj_part(name)
+    near = difflib.get_close_matches(part, list(idx.objects) + list(paths), n=5, cutoff=0.5)
+    raise QError(EXIT_NOT_FOUND, "object not found: %s" % part, near=near)
+
+
+def _no_field(idx, name, canon, rest):
+    """QError for name, whose rest names no field of object canon."""
+    pre = name[: len(name) - len(rest)]
+    near = difflib.get_close_matches(name, [pre + f for f in idx.fields(canon)], n=5, cutoff=0.5)
+    return QError(EXIT_NOT_FOUND, "field not found: %s" % name, near=near)
+
+
+def _handle_hop(idx, canon, rest):
+    """rest = <handle field>.<more> -> (handle Field, more), taking the
+    shortest field name that is a handle (field names may hold dots:
+    super.m_parent); None if rest starts with no handle field."""
+    i = rest.find(".")
+    while i > 0:
+        fld = idx.field(canon, rest[:i])
+        if fld is not None and fld.kind == "handle":
+            return fld, rest[i + 1 :]
+        i = rest.find(".", i + 1)
+    return None
+
+
+def resolve_deref(ctx, name, canon, rest, t):
+    """<object>.<handle>[.<handle>...].<field> at t -> (Field, label), each
+    handle replaced by the object it points to at t. The label shows where
+    name led: 'my_sb@1.last.addr (=my_item@2.addr)', or '... (=null)' with
+    Field None when a handle is null. A handle to an object not in the FSDB,
+    or a chain that ends in no field, exits 2."""
+    idx = ctx.idx
+    hops = 0
+    while True:
+        fld = idx.field(canon, rest) if hops else None
+        if fld is not None:
+            return fld, "%s (=%s.%s)" % (name, canon, rest)
+        hop = _handle_hop(idx, canon, rest)
+        if hop is None:
+            raise _no_field(idx, name, canon, rest)
+        hfld, rest = hop
+        hops += 1
+        target = values_at(ctx, [hfld], t)[hfld.idcode]
+        if target in (None, "null"):
+            return None, "%s (=null)" % name
+        canon = idx.lookup(target)
+        if canon is None:
+            raise QError(
+                EXIT_NOT_FOUND,
+                "%s: object %s is not in the FSDB (dump with a higher +object_level)" % (name, target),
+            )
+
+
+def _find_obj(idx, text):
+    """Object name (any spelling ObjIndex.lookup takes) or UVM path ->
+    canonical name; not found exits EXIT_NOT_FOUND with near names."""
+    canon = idx.lookup(text)
+    if canon is None:
+        canon = idx.uvm_paths().get(text)
+    if canon is None:
+        near = difflib.get_close_matches(text, list(idx.objects) + list(idx.uvm_paths()), n=5, cutoff=0.5)
+        raise QError(EXIT_NOT_FOUND, "object not found: %s" % text, near=near)
+    return canon
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_info(ctx, a):
+    """File, time unit, begin, end and the RTL top scopes ($object_root and
+    the like left out); no header, as fsdbq info."""
+    clk = ctx.clk
+    rows = [
+        ["file", core.rel_path(os.path.join(os.getcwd(), a.fsdb), os.getcwd())],
+        ["unit", clk.text],
+        ["begin", clk.fmt(ctx.info.begin)],
+        ["end", clk.fmt(ctx.info.end)],
+    ]
+    rows += [["top", t] for t in ctx.info.tops if not t.startswith("$")]
+    for r in rows:
+        sys.stdout.write("\t".join(str(c) for c in r) + "\n")
+
+
+def cmd_list(ctx, a):
+    """The class objects (--class, --grep), or those born in -b/-e."""
+    tw = _times(ctx, a, True)
+    b = tw.b if a.b else None
+    e = tw.e if a.e else None
+    empty = core.none_in(tw.b, tw.e, ctx.clk) if a.b or a.e else "(none)"
+    idx = ctx.idx
+    if not idx.objects:
+        emit(COLS["list"], [], a.max, empty)
+        return
+    path_of = dict((c, p) for p, c in idx.uvm_paths().items())
+    rows = []
+    for o in ctx.helper.objects(a.cls, born=True):
+        c = idx.canon_of(o.name, o.cls)
+        if c is None:
+            continue
+        if a.grep is not None and a.grep not in c and a.grep not in path_of.get(c, ""):
+            continue
+        if (b is not None or e is not None) and (
+            o.born is None or (b is not None and o.born < b) or (e is not None and o.born > e)
+        ):
+            continue
+        born = ctx.clk.fmt(o.born) if o.born is not None else "-"
+        rows.append([c, o.cls, path_of.get(c, "-"), born, o.nfields])
+    emit(COLS["list"], rows, a.max, empty)
+
+
+def _obj_fields(ctx, canon, t, radix):
+    """[field, width, value at t] of one object: own fields first, then by
+    the number of super. prefixes, index order within each level."""
+    flds = ctx.idx.fields(canon)
+    vals = values_at(ctx, list(flds.values()), t)
+    rows = []
+    for name, fld in flds.items():
+        width = fld.width if fld.kind == "vec" else fld.kind
+        rows.append([name, width, cell(fld, vals[fld.idcode], radix)])
+    rows.sort(key=lambda r: len(re.match(r"(super\.)*", r[0]).group(0)))  # stable
+    return rows
+
+
+def cmd_fields(ctx, a):
+    """One object's fields at @T."""
+    core.need_at(a)
+    _need_objects(ctx.idx, a.obj)
+    t = _times(ctx, a, False).anchor
+    core.anchor_comment(ctx.clk, t, a)
+    canon = _find_obj(ctx.idx, a.obj)
+    emit(COLS["fields"], _obj_fields(ctx, canon, t, a.radix), a.max)
+
+
+def cmd_value(ctx, a):
+    """Names resolve first, so the fields among them load with one index and
+    one vc request; then handle chains (my_sb@1.last.addr) are followed at t."""
+    for n in a.sigs:
+        reject_rtl(ctx, n, a, a.argv)
+    core.need_at(a)
+    t = _times(ctx, a, False).anchor
+    core.anchor_comment(ctx.clk, t, a)
+    idx = ctx.idx
+    hits = [split_name(idx, n) for n in a.sigs]
+    idx.load([c for c, _ in hits])
+    direct = [idx.field(c, rest) for c, rest in hits]
+    vals = values_at(ctx, [f for f in direct if f is not None], t)
+    rows = []
+    for n, (c, rest), fld in zip(a.sigs, hits, direct):
+        if fld is not None:
+            rows.append([n, cell(fld, vals[fld.idcode], a.radix)])
+            continue
+        fld, label = resolve_deref(ctx, n, c, rest, t)
+        v = values_at(ctx, [fld], t)[fld.idcode] if fld is not None else None
+        rows.append([label, cell(fld, v, a.radix)])
+    emit(COLS["value"], rows, a.max)
+
+
+CMDS = {
+    "info": cmd_info,
+    "list": cmd_list,
+    "fields": cmd_fields,
+    "value": cmd_value,
+}
+
+
+# ---------------------------------------------------------------- main
+
+_LIVE = {}  # "helper": the Helper of the running command, for _on_signal
+
+
+class _Cancelled(BaseException):
+    """TERM/HUP/INT before fsdbobj runs (while it is built, say)."""
+
+
+def _on_signal(signum, frame):
+    """TERM/HUP/INT (the objq wrapper forwards them; a cancelled MCP call
+    sends one): end fsdbobj at once, even in the middle of a reply, and exit
+    143 with nothing on stdout. Before fsdbobj runs, _Cancelled unwinds
+    instead, so that a build in progress is killed on the way out."""
+    h = _LIVE.get("helper")
+    if h is not None:
+        try:
+            h.kill()
+        except Exception:  # noqa: BLE001 -- the interrupted read still holds its pipe
+            pass
+        os._exit(143)
+    raise _Cancelled()
+
+
+def obj_unavailable(ex):
+    """QError (EXIT_NO_DEP) for ObjUnavailable ex: its last line (the remedy,
+    or which request failed) is the error; OBJQ_DEBUG=1 also prints the full
+    diagnosis (compiler or helper output) first."""
+    text = ex.text
+    if os.environ.get("OBJQ_DEBUG") == "1":
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return QError(EXIT_NO_DEP, lines[-1] if lines else ex.short)
+
+
+def main(argv):
+    """Run one command; return its exit code. stdout is buffered and written
+    only when the command succeeds ('# note:'/'#' lines first); a QError
+    writes the error block to stderr and nothing to stdout; any other
+    exception is one 'internal error' line, exit 4 (OBJQ_DEBUG=1: traceback).
+    SystemExit (argparse -h) keeps what was printed."""
+    core.reset_head()
+    real = sys.stdout
+    buf = sys.stdout = io.StringIO()
+    prog = prog_name()
+
+    def flush():
+        """Write the buffered result. A reader that went away (| head, | true)
+        is not an error of the command; any other write failure is."""
+        try:
+            real.write(core.head_text() + buf.getvalue())
+            real.flush()
+        except (BrokenPipeError, IOError, OSError) as ex:
+            if getattr(ex, "errno", None) != errno.EPIPE:
+                raise
+            _drop_stdout(real)
+
+    try:
+        try:
+            rc = _run(argv)
+        finally:
+            sys.stdout = real
+    except QError as ex:
+        sys.stderr.write(core.format_error(ex, argv, prog, tool="objq", usage=USAGE) + core.notes_text())
+        sys.stderr.flush()
+        return ex.code
+    except SystemExit as ex:
+        return _internal(argv, flush) or exit_code(ex)
+    except Exception as ex:  # noqa: BLE001 -- one line instead of a traceback
+        return _report_internal(argv, ex)
+    return _internal(argv, flush) or rc
+
+
+def _report_internal(argv, ex):
+    if os.environ.get("OBJQ_DEBUG") == "1":
+        traceback.print_exc()
+    sys.stderr.write(core.format_internal(argv, ex, tool="objq", usage=USAGE))
+    sys.stderr.flush()
+    return EXIT_ENV
+
+
+def _internal(argv, step):
+    """step(); 0, or EXIT_ENV after the internal-error line when it raises."""
+    try:
+        step()
+    except Exception as ex:  # noqa: BLE001
+        return _report_internal(argv, ex)
+    return 0
+
+
+def _drop_stdout(stream):
+    """The reader of stream is gone: point fd 1 at /dev/null so the final
+    flushes at exit do not fail again."""
+    try:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def exit_code(ex):
+    """SystemExit -> process exit code; a message goes to stderr as code 1."""
+    if isinstance(ex.code, str):
+        sys.stderr.write(ex.code + "\n")
+        return 1
+    return ex.code or 0
+
+
+def _run(argv):
+    a = parse_argv(argv)
+    if not getattr(a, "cmd", None):
+        build_parser(__doc__).print_help()
+        return 1
+    fn = CMDS[a.cmd]
+    a.argv = argv
+    path = os.path.join(os.getcwd(), a.fsdb)
+    if not os.path.isfile(path):
+        raise QError(EXIT_USAGE, "no such FSDB: %s" % path)
+    try:
+        # the --clk name goes to fsdbobj at start: it reads the tree only once
+        helper = Helper(path, [a.clk] if getattr(a, "clk", None) else [])
+        _LIVE["helper"] = helper
+        try:
+            info = helper.info()
+            fn(Ctx(helper, info, core.Clock(info.unit), ObjIndex(helper)), a)
+        finally:
+            helper.close()
+            _LIVE.pop("helper", None)
+    except FsdbOpenError:
+        raise QError(EXIT_ENV, "cannot open FSDB: %s" % path)
+    except ObjUnavailable as ex:
+        raise obj_unavailable(ex)
+    return 0
+
+
+if __name__ == "__main__":
+    for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(_sig, _on_signal)
+    try:
+        rc = main(sys.argv[1:])
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except _Cancelled:
+        rc = 143
+    os._exit(rc)

@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# objq: SystemVerilog class object fields from an FSDB, through the fsdbobj
+# helper (FsdbReader), with no license and no Verdi Python modules. Runs
+# objq.py in the caller's cwd, so relative paths stay as given.
+# Python: $OBJQ_PYTHON, else python3 from PATH when it is 3.6 or newer, else the
+# newest python3.N Verdi bundles (VERDI_HOME or NOVAS_HOME; when neither is
+# set, ~/.bashrc is read in a subshell to find it). Only that choice is made
+# here: nothing of the Verdi environment is exported.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export OBJQ_PROG=$0 # try: lines start with the path the caller typed
+py=${OBJQ_PYTHON:-}
+if [ -z "$py" ] && python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))' >/dev/null 2>&1; then
+	py=python3
+fi
+if [ -z "$py" ]; then
+	verdi=${VERDI_HOME:-${NOVAS_HOME:-}}
+	if [ -z "$verdi" ]; then
+		verdi=$(source ~/.bashrc >/dev/null 2>&1 </dev/null; printf '%s' "${VERDI_HOME:-${NOVAS_HOME:-}}")
+	fi
+	py=$(ls -1 "$verdi"/platform/linux64/Python/bin/ 2>/dev/null |
+		grep -E '^python3\.[0-9]+$' | sort -t. -k2,2n | tail -1)
+	py=${py:+$verdi/platform/linux64/Python/bin/$py}
+fi
+if [ -z "$py" ] || ! command -v "$py" >/dev/null 2>&1; then
+	echo "objq: no Python 3.6 or newer (python3 on PATH, or Verdi's under VERDI_HOME); set OBJQ_PYTHON" >&2
+	exit 4
+fi
+# objq.py runs as a child so that TERM/HUP/INT sent to this wrapper are
+# forwarded to it: it ends fsdbobj and exits 143 instead of being orphaned.
+# stdin is passed through.
+child=
+got=
+trap 'got=1; [ -n "$child" ] && kill -TERM $child 2>/dev/null' TERM HUP INT
+"$py" "$here/objq.py" "$@" <&0 &
+child=$!
+[ -n "$got" ] && kill -TERM $child 2>/dev/null
+wait $child
+rc=$?
+while [ -n "$got" ]; do # wait was interrupted by the trap: wait for the real exit
+	got=
+	wait $child 2>/dev/null
+	r=$?
+	[ $r -eq 127 ] && break
+	rc=$r
+done
+exit $rc

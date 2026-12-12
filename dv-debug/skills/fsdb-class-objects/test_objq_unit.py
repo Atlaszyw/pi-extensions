@@ -1,8 +1,11 @@
-"""Unit tests for fsdbobj_client against fake_fsdbobj.py (no Verdi, no g++)."""
+"""Unit tests for fsdbobj_client and objq against fake_fsdbobj.py (no Verdi, no g++)."""
 import json
 import os
+import shlex
 import shutil
+import signal
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -11,6 +14,21 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fsdbobj_client as C  # noqa: E402
+from fsdbq_core import QError  # noqa: E402  (fsdbobj_client put it on the path)
+
+OBJQ = os.path.join(HERE, "objq")
+
+
+def write_script(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+
+
+def write_fake_helper(path):
+    """An executable at path that runs fake_fsdbobj.py, for OBJQ_HELPER."""
+    write_script(path, '#!/bin/sh\nexec "%s" "%s" "$@"\n'
+                 % (sys.executable, os.path.join(HERE, "fake_fsdbobj.py")))
 
 DATA = {
     "info": [["unit", "1ps"], ["begin", "0"], ["end", "160000"], ["top", "tb_top"],
@@ -32,10 +50,7 @@ class TestHelper(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.data = os.path.join(self.tmp, "data.json")
         self.helper = os.path.join(self.tmp, "helper")
-        with open(self.helper, "w") as f:
-            f.write('#!/bin/sh\nexec "%s" "%s" "$@"\n'
-                    % (sys.executable, os.path.join(HERE, "fake_fsdbobj.py")))
-        os.chmod(self.helper, os.stat(self.helper).st_mode | stat.S_IXUSR)
+        write_fake_helper(self.helper)
         self.env = {"OBJQ_HELPER": self.helper, "FAKE_OBJ_DATA": self.data}
         self.old = {k: os.environ.get(k) for k in self.env}
         self.addCleanup(self.restore)
@@ -205,6 +220,359 @@ class TestEnsure(unittest.TestCase):
             "fsdbobj build failed: it needs g++ and Verdi's FsdbReader (VERDI_HOME); "
             "set OBJQ_BUILDDIR=<writable dir> to build it elsewhere")
         self.assertEqual(cm.exception.short, "fsdbobj build failed")
+
+
+def bits(n, w):
+    return format(n, "0%db" % w)
+
+
+# uvm.fsdb in miniature (my_sb@1 points at my_item@2 from 20000ps; my_item@3 is born at
+# 20000ps), plus plain.fsdb's two packages that both hold item@1, and a string with escapes
+OBJ_DATA = {
+    "info": [["unit", "1ps"], ["begin", "0"], ["end", "40000"], ["top", "tb_top"],
+             ["top", "$object_root"]],
+    "sig": [["tb_top.clk", "9", "vec", "1"]],
+    "objects": [["my_sb@1", "$unit.my_sb", "25", "0"],
+                ["my_item@2", "$unit.my_item", "26", "10000"],
+                ["my_item@3", "$unit.my_item", "26", "20000"],
+                ["pkt@1", "$unit.pkt", "1", "0"],
+                ["item@1", "pa.item", "1", "0"],
+                ["item@1", "pb.item", "1", "5000"],
+                ["uvm_domain@2", "uvm_pkg.uvm_domain", "1", "0"]],
+    "index": {
+        "my_sb@1": [["my_sb@1", "$unit.my_sb", "match_cnt", "7", "vec", "32"],
+                    ["my_sb@1", "$unit.my_sb", "last", "8", "handle", "-"],
+                    ["my_sb@1", "$unit.my_sb", "m_domain", "15", "handle", "-"],
+                    ["my_sb@1", "$unit.my_sb", "super.m_name", "10", "string", "-"],
+                    ["my_sb@1", "$unit.my_sb", "super.super.m_name", "16", "string", "-"]],
+        "my_item@2": [["my_item@2", "$unit.my_item", "addr", "11", "vec", "8"]],
+        "my_item@3": [["my_item@3", "$unit.my_item", "addr", "17", "vec", "8"]],
+        "pkt@1": [["pkt@1", "$unit.pkt", "name", "12", "string", "-"],
+                  ["pkt@1", "$unit.pkt", "ratio", "18", "real", "-"]],
+        "item@1": [["item@1", "pa.item", "v", "13", "vec", "32"],
+                   ["item@1", "pb.item", "v", "14", "vec", "32"]],
+        "uvm_domain@2": [["uvm_domain@2", "uvm_pkg.uvm_domain", "m_leaf_name", "19", "string", "-"]],
+    },
+    "uvm": [["my_sb@1", "$unit.my_sb", "uvm_test_top.env.sb"]],
+    "vc": {"7": [[0, bits(0, 32)], [10000, bits(1, 32)], [20000, bits(2, 32)],
+                 [30000, bits(3, 32)], [40000, bits(4, 32)]],
+           "8": [[0, "null"], [20000, "$unit::my_item@2"]],
+           "10": [[0, "uvm_test_top.env.sb"]],
+           "16": [[0, "old"]],
+           "11": [[10000, bits(0x10, 8)]],
+           "17": [[20000, bits(0x20, 8)]],
+           "12": [[0, "a\\tb\\nc"]],
+           "18": [[0, "0.25"]],
+           "13": [[0, bits(1, 32)]],
+           "14": [[5000, bits(2, 32)]],
+           "15": [[0, "uvm_pkg.uvm_domain@2"]],
+           "19": [[0, "uvm"]]},
+}
+
+
+class TestCommands(unittest.TestCase):
+    """The objq wrapper end to end, with fake_fsdbobj.py as the helper."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.data = os.path.join(self.tmp, "data.json")
+        helper = os.path.join(self.tmp, "helper")
+        write_fake_helper(helper)
+        open(os.path.join(self.tmp, "F"), "w").close()  # objq checks the FSDB exists
+        self.write(OBJ_DATA)
+        # objq.py runs under the Python running the tests (THU: 3.6)
+        self.env = dict(os.environ, OBJQ_HELPER=helper, FAKE_OBJ_DATA=self.data,
+                        OBJQ_PYTHON=sys.executable)
+        for k in ("FAKE_OBJ_LOG", "FAKE_OBJ_SLEEP", "FAKE_OBJ_PID", "OBJQ_DEBUG"):
+            self.env.pop(k, None)
+
+    def write(self, d):
+        with open(self.data, "w") as f:
+            json.dump(d, f)
+
+    def objq(self, *args, **env):
+        """(exit code, stdout lines, stderr lines) of `objq ARGS` run in the temp dir."""
+        p = subprocess.Popen([OBJQ] + list(args), cwd=self.tmp, env=dict(self.env, **env),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = p.communicate()
+        return (p.returncode, out.decode("utf-8").splitlines(),
+                err.decode("utf-8").splitlines())
+
+    def assertRow(self, row, *args, **env):
+        rc, out, err = self.objq(*args, **env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn(row, out)
+        return out
+
+    def test_value(self):
+        out = self.assertRow("my_sb@1.match_cnt\t32'h00000002",
+                             "value", "F", "my_sb@1.match_cnt", "@25000ps")
+        self.assertEqual(out, ["# at 25000ps", "signal\tvalue", "my_sb@1.match_cnt\t32'h00000002"])
+
+    def test_value_names(self):
+        self.assertRow("$unit::my_sb@1.match_cnt\t32'h00000002",
+                       "value", "F", "$unit::my_sb@1.match_cnt", "@25000ps")
+        self.assertRow("uvm_test_top.env.sb.match_cnt\t32'h00000002",
+                       "value", "F", "uvm_test_top.env.sb.match_cnt", "@25000ps")
+        # super. may be left out; the fewest super. prefixes win
+        self.assertRow("my_sb@1.m_name\tuvm_test_top.env.sb", "value", "F", "my_sb@1.m_name", "@25000ps")
+        self.assertRow("pa::item@1.v\t32'h00000001", "value", "F", "pa::item@1.v", "@0")
+        self.assertRow("pkt@1.ratio\t0.25", "value", "F", "pkt@1.ratio", "@0")
+        self.assertRow("my_sb@1.match_cnt\t32'b00000000000000000000000000000010",
+                       "value", "F", "my_sb@1.match_cnt", "@25000ps", "--bin")
+
+    def test_value_handles(self):
+        self.assertRow("my_sb@1.last\tmy_item@2", "value", "F", "my_sb@1.last", "@25000ps")
+        self.assertRow("my_sb@1.last\tnull", "value", "F", "my_sb@1.last", "@5000ps")
+        self.assertRow("my_sb@1.m_domain\tuvm_domain@2", "value", "F", "my_sb@1.m_domain", "@0")
+
+    def test_value_deref(self):
+        self.assertRow("my_sb@1.last.addr (=my_item@2.addr)\t8'h10",
+                       "value", "F", "my_sb@1.last.addr", "@25000ps")
+        self.assertRow("my_sb@1.last.addr (=null)\t-", "value", "F", "my_sb@1.last.addr", "@5000ps")
+        self.assertRow("my_sb@1.m_domain.m_leaf_name (=uvm_domain@2.m_leaf_name)\tuvm",
+                       "value", "F", "my_sb@1.m_domain.m_leaf_name", "@0")
+
+    def test_value_before_birth(self):
+        self.assertRow("my_item@3.addr\t-", "value", "F", "my_item@3.addr", "@10000ps")
+
+    def test_value_string_escapes_stay_on_one_line(self):  # Review Focus 3
+        out = self.assertRow("pkt@1.name\ta\\tb\\nc", "value", "F", "pkt@1.name", "@0")
+        self.assertEqual(out[-2:], ["signal\tvalue", "pkt@1.name\ta\\tb\\nc"])
+
+    def test_value_rtl_name(self):
+        rc, out, err = self.objq("value", "F", "tb_top.clk", "@0")
+        self.assertEqual((rc, out), (1, []))
+        self.assertIn("objq value: error: objq reads class object fields only: tb_top.clk", err)
+        tries = [ln for ln in err if ln.startswith("try: ")]
+        self.assertEqual(len(tries), 1, err)
+        self.assertIn("fsdbq value F tb_top.clk @0", tries[0])
+
+    def test_value_not_found(self):
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnnt", "@0")
+        self.assertEqual((rc, out), (2, []))
+        self.assertEqual(err[0], "objq value: error: field not found: my_sb@1.match_cnnt")
+        self.assertIn("my_sb@1.match_cnt", err[1].split()[3:])
+        rc, out, err = self.objq("value", "F", "my_sb@9.match_cnt", "@0")
+        self.assertEqual(rc, 2)
+        self.assertEqual(err[0], "objq value: error: object not found: my_sb@9")
+        self.assertIn("my_sb@1", err[1].split()[3:])
+        rc, out, err = self.objq("value", "F", "uvm_test_top.env.sbb.match_cnt", "@0")
+        self.assertEqual(rc, 2)
+        self.assertEqual(err[:2], ["objq value: error: object not found: uvm_test_top.env.sbb",
+                                   "did you mean: uvm_test_top.env.sb"])
+        rc, out, err = self.objq("value", "F", "my_sb@1.last.adr", "@25000ps")
+        self.assertEqual(rc, 2)
+        self.assertEqual(err[:2], ["objq value: error: field not found: my_sb@1.last.adr",
+                                   "did you mean: my_sb@1.last.addr"])
+
+    def test_value_of_an_object(self):
+        rc, out, err = self.objq("value", "F", "my_sb@1", "@0")
+        self.assertEqual(rc, 1)
+        self.assertEqual(err[0], "objq value: error: my_sb@1 is an object: name one of its fields"
+                                 " (objq fields lists them)")
+
+    def test_value_ambiguous(self):
+        rc, out, err = self.objq("value", "F", "item@1.v", "@0")
+        self.assertEqual(rc, 2)
+        self.assertEqual(err[:2], ["objq value: error: ambiguous object item@1: pa::item@1 pb::item@1",
+                                   "did you mean: pa::item@1 pb::item@1"])
+
+    def test_value_needs_at(self):
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt")
+        self.assertEqual(rc, 1)
+        self.assertEqual(err[0], "objq value: error: value needs @T")
+
+    def test_no_class_objects(self):  # Review Focus 5
+        self.write(dict(OBJ_DATA, objects=[], index={}, uvm=[]))
+        rc, out, err = self.objq("value", "F", "my_sb@1.x", "@0")
+        self.assertEqual((rc, out), (2, []))
+        self.assertEqual(err[0], "objq value: error: object not found: my_sb@1 (no class objects)")
+        self.assertEqual(self.objq("list", "F")[:2],
+                         (0, ["object\tclass\tuvm_path\tborn\tfields", "(none)"]))
+        rc, out, err = self.objq("fields", "F", "my_sb@1", "@0")
+        self.assertEqual(err[0], "objq fields: error: object not found: my_sb@1 (no class objects)")
+
+    def test_list(self):
+        out = self.assertRow("my_sb@1\t$unit.my_sb\tuvm_test_top.env.sb\t0ps\t25", "list", "F")
+        self.assertEqual(out[0], "object\tclass\tuvm_path\tborn\tfields")
+        self.assertIn("pa::item@1\tpa.item\t-\t0ps\t1", out)
+        self.assertIn("pb::item@1\tpb.item\t-\t5000ps\t1", out)
+        rc, out, err = self.objq("list", "F", "--class", "my_item")
+        self.assertEqual(out, ["object\tclass\tuvm_path\tborn\tfields",
+                               "my_item@2\t$unit.my_item\t-\t10000ps\t26",
+                               "my_item@3\t$unit.my_item\t-\t20000ps\t26"])
+        rc, out, err = self.objq("list", "F", "--grep", "env.sb")
+        self.assertEqual(out[1:], ["my_sb@1\t$unit.my_sb\tuvm_test_top.env.sb\t0ps\t25"])
+        rc, out, err = self.objq("list", "F", "--class", "my_item", "-b", "15ns", "-e", "25ns")
+        self.assertEqual(out[1:], ["my_item@3\t$unit.my_item\t-\t20000ps\t26"])
+        rc, out, err = self.objq("list", "F", "--class", "my_item", "-e", "5ns")
+        self.assertEqual(out[1:], ["(none in 0ps..5000ps)"])
+
+    def test_fields(self):
+        out = self.assertRow("last\thandle\tmy_item@2", "fields", "F", "my_sb@1", "@25000ps")
+        # own fields first, then by the number of super. prefixes
+        self.assertEqual(out, ["# at 25000ps", "field\twidth\tvalue",
+                               "match_cnt\t32\t32'h00000002", "last\thandle\tmy_item@2",
+                               "m_domain\thandle\tuvm_domain@2",
+                               "super.m_name\tstring\tuvm_test_top.env.sb",
+                               "super.super.m_name\tstring\told"])
+        self.assertRow("super.m_name\tstring\tuvm_test_top.env.sb",
+                       "fields", "F", "uvm_test_top.env.sb", "@25000ps")
+        rc, out, err = self.objq("fields", "F", "my_sb@2", "@0")
+        self.assertEqual((rc, err[0]), (2, "objq fields: error: object not found: my_sb@2"))
+        self.assertTrue(err[1].startswith("did you mean: my_sb@1 "), err)
+
+    def test_info(self):
+        rc, out, err = self.objq("info", "F")
+        self.assertEqual(out, ["file\tF", "unit\t1ps", "begin\t0ps", "end\t40000ps", "top\ttb_top"])
+
+    def test_one_helper_per_command(self):
+        log = os.path.join(self.tmp, "log")
+        self.assertRow("my_sb@1.last\tmy_item@2", "value", "F", "my_sb@1.match_cnt", "my_sb@1.last",
+                       "@25000ps", FAKE_OBJ_LOG=log)
+        with open(log) as f:
+            self.assertEqual(f.read().split(), ["start", "info", "objects", "index", "vc"])
+
+    def test_sigterm_ends_the_helper(self):  # Review Focus 1
+        pidf = os.path.join(self.tmp, "pid")
+        p = subprocess.Popen([OBJQ, "list", "F"], cwd=self.tmp,
+                             env=dict(self.env, FAKE_OBJ_SLEEP="30", FAKE_OBJ_PID=pidf),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        end = time.time() + 10
+        text = ""
+        while not text.endswith("\n") and time.time() < end:
+            time.sleep(0.01)
+            if os.path.exists(pidf):
+                with open(pidf) as f:
+                    text = f.read()
+        pid = int(text)
+
+        def reap():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(reap)
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        out, err = p.communicate(timeout=10)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual(p.returncode, 143, err)
+        self.assertEqual(out, b"")
+        with self.assertRaises(OSError):
+            os.kill(pid, 0)
+
+    def test_cannot_open(self):
+        bad = os.path.join(self.tmp, "bad")
+        write_script(bad, '#!/bin/sh\necho "fsdbobj: cannot open $2" >&2\nexit 1\n')
+        rc, out, err = self.objq("info", "F", OBJQ_HELPER=bad)
+        self.assertEqual((rc, out), (4, []))
+        cwd = os.path.realpath(self.tmp)
+        self.assertEqual(err, ["objq info: error: cannot open FSDB: %s" % os.path.join(cwd, "F")])
+        rc, out, err = self.objq("info", "nosuch.fsdb")
+        self.assertEqual((rc, err[0]), (1, "objq info: error: no such FSDB: %s"
+                                         % os.path.join(cwd, "nosuch.fsdb")))
+
+    def test_helper_fails(self):
+        bad = os.path.join(self.tmp, "bad")
+        write_script(bad, '#!/bin/sh\necho "fsdbobj: crashed" >&2\nexit 3\n')
+        rc, out, err = self.objq("list", "F", OBJQ_HELPER=bad)
+        self.assertEqual((rc, out, err), (3, [], ["objq list: error: fsdbobj info failed (rc 3)"]))
+        rc, out, err = self.objq("list", "F", OBJQ_HELPER=bad, OBJQ_DEBUG="1")
+        self.assertEqual((rc, err), (3, ["fsdbobj: crashed", "fsdbobj info failed (rc 3)",
+                                         "objq list: error: fsdbobj info failed (rc 3)"]))
+
+    def test_usage_errors(self):
+        rc, out, err = self.objq("list", "F", "@0")
+        self.assertEqual((rc, err[0]), (1, "objq list: error: unexpected argument @0"))
+        rc, out, err = self.objq("list", "F", "--at", "0")
+        self.assertEqual((rc, err[0]), (1, "objq list: error: --at belongs to fields, value, changes,"
+                                           " find, sample"))
+        rc, out, err = self.objq("objs", "F")
+        self.assertEqual((rc, err[0]), (1, "objq: error: unknown command objs"))
+
+    def test_help(self):
+        rc, out, err = self.objq()
+        self.assertEqual(rc, 1)
+        self.assertTrue(out[0].startswith("usage: objq"), out)
+        rc, out, err = self.objq("value", "-h")
+        self.assertEqual(rc, 0)
+        self.assertIn("  objq value F my_sb@1.match_cnt uvm_test_top.env.sb.m_name @25000ps", out)
+
+    def test_python_choice(self):
+        """python3 from PATH only when it is 3.6 or newer, else the newest python3.N
+        under $VERDI_HOME/platform/linux64/Python/bin; none: exit 4."""
+        bin_dir = os.path.join(self.tmp, "bin")
+        pydir = os.path.join(self.tmp, "verdi", "platform", "linux64", "Python", "bin")
+        os.makedirs(bin_dir)
+        os.makedirs(pydir)
+        marker = os.path.join(self.tmp, "ran")
+        for name, text in (("python3", "#!/bin/sh\nexit 1\n"),  # too old: the version check fails
+                           ("python3.10", None), ("python3.6", None), ("python3.9-config", None)):
+            d = bin_dir if name == "python3" else pydir
+            write_script(os.path.join(d, name), text or '#!/bin/sh\necho %s >> %s\nexec "%s" "$@"\n'
+                         % (name, marker, sys.executable))
+        env = dict(self.env, PATH=bin_dir + os.pathsep + os.environ["PATH"], HOME=self.tmp,
+                   VERDI_HOME=os.path.join(self.tmp, "verdi"))
+        del env["OBJQ_PYTHON"]
+        p = subprocess.Popen([OBJQ, "info", "F"], cwd=self.tmp, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = p.communicate()
+        self.assertEqual(p.returncode, 0, err)
+        with open(marker) as f:
+            self.assertEqual(f.read(), "python3.10\n")
+        env["VERDI_HOME"] = self.tmp  # no Python there
+        p = subprocess.Popen([OBJQ, "info", "F"], cwd=self.tmp, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out, err = p.communicate()
+        self.assertEqual((p.returncode, out), (4, b""))
+        self.assertIn(b"set OBJQ_PYTHON", err)
+
+    def test_source_has_no_license_code(self):
+        for name in ("objq.py", "objq"):
+            with open(os.path.join(HERE, name)) as f:
+                src = f.read()
+            for word in ("pynpi", "npisys", "SNPSLMD_LICENSE_FILE", "LM_LICENSE_FILE", "fsdb_tool"):
+                self.assertNotIn(word, src, name)
+
+
+class TestParser(unittest.TestCase):
+    def setUp(self):
+        import objq
+        self.Q = objq
+
+    def test_examples_parse(self):
+        for cmd, examples in self.Q.EXAMPLES.items():
+            self.assertTrue(1 <= len(examples) <= 2, cmd)
+            for ex in examples:
+                self.assertTrue(ex.startswith("objq %s F" % cmd), ex)
+                self.assertEqual(self.Q.parse_argv(shlex.split(ex)[1:]).cmd, cmd)
+        self.assertEqual(set(self.Q.EXAMPLES), set(self.Q.USAGE))
+        self.assertEqual(set(self.Q.COLS), set(self.Q.USAGE))
+
+    def test_options(self):
+        P = self.Q.parse_argv
+        a = P(["list", "F", "--class", "my_item", "--grep", "sb", "-b", "1ns", "-e", "2ns",
+               "--clk", "tb_top.clk", "--max", "5", "--bin"])
+        self.assertEqual((a.fsdb, a.cls, a.grep, a.b, a.e, a.clk, a.max, a.radix),
+                         ("F", "my_item", "sb", "1ns", "2ns", "tb_top.clk", 5, "bin"))
+        a = P(["fields", "F", "my_sb@1", "@25000ps"])
+        self.assertEqual((a.obj, a.at, a.max, a.radix), ("my_sb@1", "@25000ps", 200, "hex"))
+        a = P(["value", "F", "a@1.x", "b@1.y", "--at", "5ns", "--clk", "c"])
+        self.assertEqual((a.sigs, a.at, a.clk), (["a@1.x", "b@1.y"], "5ns", "c"))
+        a = P(["changes", "F", "a@1.x", "@5ns", "-b", "-2cyc", "-e", "+2cyc", "--rel", "cyc"])
+        self.assertEqual((a.sigs, a.at, a.b, a.e, a.rel), (["a@1.x"], "@5ns", "-2cyc", "+2cyc", "cyc"))
+        a = P(["find", "F", "a@1.x", "--eq", "3", "--all"])
+        self.assertEqual((a.sig, a.eq, a.x, a.all), ("a@1.x", "3", False, True))
+        a = P(["sample", "F", "--clk", "c", "a@1.x", "--when", "a@1.x == 1", "--post"])
+        self.assertEqual((a.sigs, a.clk, a.when, a.post), (["a@1.x"], "c", "a@1.x == 1", True))
+        for argv in (["sample", "F", "a@1.x"], ["info", "F", "--max", "3"]):
+            with self.assertRaises(QError) as cm:
+                P(argv)
+            self.assertEqual(cm.exception.code, 1, argv)
 
 
 if __name__ == "__main__":

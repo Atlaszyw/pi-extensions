@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for objq and its fsdbobj helper. Runs ON THU, with the license variables pointing
-# nowhere (objq must not need a license):
+# nowhere (objq must not need a license; the one fsdbq run, a try: line, gets them back in a
+# subshell):
 #   cat test_objq.sh | ssh THU 'bash -s -- ~/Tools/fsdb_tool_dev ~/Projects/fsdb_debug_lab/fixture [~/Tools/fsdb_tool_dev/big]'
 # <tooldir> holds objq, build_fsdbobj.sh and testdata/class_obj; <rtl_fixture_dir>/fixture.fsdb
 # is an FSDB without class objects; [bigdir] holds gen_big.sh's FSDBs (their tests run only
@@ -129,6 +130,108 @@ same "error: window begin after its end" $'!\twindow begin 20 is after its end 1
 same "error: edge count 0" $'!\tbad edge count: 0\n.' "$(ask $U $'edge\t'$CID$'\t0\t0')"
 same "error: idcode not in the FSDB" $'!\tno idcode 99999999\n.' "$(ask $U $'vc\t0\t10\t99999999')"
 same "error: not a 1-bit signal" $'!\tidcode '$ID$' is not a 1-bit signal\n.' "$(ask $U $'edge\t'$ID$'\t0\t1')"
+
+# ---- objq: values and names (from fsdbq's class-object queries)
+O=$D/objq
+PL=$CLS/plain.fsdb
+expect_row "obj value"        $'my_sb@1.match_cnt\t32\'h00000002'            $O value $U my_sb@1.match_cnt @25000ps
+expect_row "obj pkg prefix"   $'$unit::my_sb@1.match_cnt\t32\'h00000002'     $O value $U '$unit::my_sb@1.match_cnt' @25000ps
+expect_row "obj uvm path"     $'uvm_test_top.env.sb.match_cnt\t32\'h00000002' $O value $U uvm_test_top.env.sb.match_cnt @25000ps
+expect_row "obj super field"  $'my_sb@1.m_name\tuvm_test_top.env.sb'       $O value $U my_sb@1.m_name @25000ps
+expect_row "obj handle"       $'my_sb@1.last\tmy_item@2'                   $O value $U my_sb@1.last @25000ps
+expect_row "obj handle null"  $'my_sb@1.last\tnull'                        $O value $U my_sb@1.last @5000ps
+expect_row "obj before born"  $'my_item@3.addr\t-'                         $O value $U my_item@3.addr @10000ps
+expect_row "obj item"         $'my_item@3.data\t32\'h00000066'               $O value $U my_item@3.data @30000ps
+expect_row "plain new obj"    $'pkt@2.addr\t8\'haa'                         $O value $PL pkt@2.addr @45ns
+expect_row "plain old obj"    $'pkt@1.addr\t8\'h09'                         $O value $PL pkt@1.addr @40ns
+expect_row "plain string"     $'pkt@1.name\tp0'                            $O value $PL pkt@1.name @40ns
+expect_row "plain real"       $'pkt@1.ratio\t0.25'                         $O value $PL pkt@1.ratio @40ns
+expect_row "pkg qualified"    $'pa::item@1.v\t32\'h00000001'                 $O value $PL pa::item@1.v @10ns
+expect_exit "obj not found"   2                                            $O value $U my_sb@1.match_cnnt @0
+$O value $U my_sb@1.match_cnnt @0 2>&1 >/dev/null | grep -qE '^did you mean: (.* )?my_sb@1\.match_cnt( |$)' && pass || fail "obj suggests field"
+expect_exit "obj ambiguous"   2                                            $O value $PL item@1.v @10ns
+$O value $PL item@1.v @10ns 2>&1 >/dev/null | grep -q 'pa::item@1.*pb::item@1' && pass || fail "ambiguous lists both"
+$O value $PL item@1.v @10ns 2>&1 >/dev/null | grep -qE '^did you mean: .*pa::item@1.*pb::item@1' && pass || fail "ambiguous candidates on the did-you-mean line"
+expect_row "deref"          $'my_sb@1.last.addr (=my_item@2.addr)\t8\'h10'           $O value $U my_sb@1.last.addr @25000ps
+expect_row "deref null"     $'my_sb@1.last.addr (=null)\t-'                        $O value $U my_sb@1.last.addr @5000ps
+expect_row "pkg.name handle" $'my_sb@1.m_domain\tuvm_domain@2'                   $O value $U my_sb@1.m_domain @25000ps
+expect_row "deref pkg.name" $'my_sb@1.m_domain.m_leaf_name (=uvm_domain@2.m_leaf_name)\tuvm' $O value $U my_sb@1.m_domain.m_leaf_name @25000ps
+
+# ---- objq: list, fields, info
+expect_row "list sb"        $'my_sb@1\t$unit.my_sb\tuvm_test_top.env.sb\t0ps\t25'   $O list $U
+expect_row "list item"      $'my_item@3\t$unit.my_item\t-\t20000ps\t26'            $O list $U --class my_item
+[ "$($O list $U --class '$unit.my_item' | tail -n +2 | wc -l)" -eq 4 ] && pass || fail "list --class count"
+[ "$($O list $U --class my_item -b 15ns -e 25ns | tail -n +2 | cut -f1)" = "my_item@3" ] && pass || fail "list born window"
+same "list --grep: name or UVM path" "my_sb@1" "$($O list $U --grep env.sb | tail -n +2 | cut -f1)"
+expect_row "list pkgs"      $'pa::item@1\tpa.item\t-\t0ns\t1'                      $O list $PL --class item
+expect_row "fields"         $'match_cnt\t32\t32\'h00000002'                         $O fields $U my_sb@1 @25000ps
+expect_row "fields handle"  $'last\thandle\tmy_item@2'                           $O fields $U my_sb@1 @25000ps
+expect_row "fields by path" $'super.m_name\tstring\tuvm_test_top.env.sb'         $O fields $U uvm_test_top.env.sb @25000ps
+expect_row "info unit" $'unit\t1ps'   $O info $U
+expect_row "info top"  $'top\ttb_top' $O info $U
+same "info: no \$ tops" "" "$($O info $U | awk -F'\t' '$1=="top" && $2 ~ /^\$/')"
+: > $OUT/empty.fsdb
+expect_err "not an FSDB: exit 4" 4 "objq info: error: cannot open FSDB: $OUT/empty.fsdb" $O info $OUT/empty.fsdb
+
+# an RTL name is fsdbq's: exit 1, and the try: line (fsdbq, so it needs the license) runs
+expect_err "RTL name: exit 1" 1 "objq value: error: objq reads class object fields only: tb_top.clk" $O value $U tb_top.clk @0
+same "RTL name: try: line" "try: $D/fsdbq value $U tb_top.clk @0" "$($O value $U tb_top.clk @0 2>&1 | grep '^try: ')"
+( unset SNPSLMD_LICENSE_FILE LM_LICENSE_FILE; source ~/.bashrc >/dev/null 2>&1; export FSDBQ_DAEMON=0
+  try_ok $O value $U tb_top.clk @0 ) </dev/null && pass || fail "RTL name: the try: line runs (fsdbq)"
+
+# Review Focus 2: a relative FSDB path (MCP passes cwd), a path with a space
+rel_value() { (cd $CLS && $O value uvm.fsdb my_sb@1.match_cnt @25000ps); }
+expect_row "relative FSDB path" $'my_sb@1.match_cnt\t32\'h00000002' rel_value
+ln -s $U "$OUT/a b.fsdb"
+expect_row "FSDB path with a space" $'my_sb@1.match_cnt\t32\'h00000002' $O value "$OUT/a b.fsdb" my_sb@1.match_cnt @25000ps
+expect_row "info of a path with a space" "file	$OUT/a b.fsdb" $O info "$OUT/a b.fsdb"
+
+# Review Focus 5: an RTL-only FSDB has no objects
+same "RTL-only FSDB: list is the header and (none)" $'object\tclass\tuvm_path\tborn\tfields\n(none)' "$($O list $F)"
+expect_err "RTL-only FSDB: value exit 2" 2 "objq value: error: object not found: my_sb@1 (no class objects)" $O value $F my_sb@1.x @0
+# one fsdbobj process per command (a logging wrapper as the helper)
+BW=$OUT/bw; mkdir -p $BW
+printf '#!/bin/sh\necho "$1" >> %s/calls\nexec %s/fsdbobj "$@"\n' $BW $OUT > $BW/fsdbobj; chmod +x $BW/fsdbobj
+OBJQ_HELPER=$BW/fsdbobj $O value $U my_sb@1.match_cnt my_sb@1.last.addr my_item@3.data @25000ps >/dev/null 2>&1
+same "value of three fields: one fsdbobj" "serve" "$(cat $BW/calls)"
+rm -f $BW/calls
+OBJQ_HELPER=$BW/fsdbobj $O value $F my_sb@1.x @0 >/dev/null 2>&1
+same "RTL-only FSDB: one fsdbobj" "serve" "$(cat $BW/calls)"
+
+# ---- objq: building fsdbobj -- a fresh dir, two concurrent first uses, a failing compiler
+BD=$OUT/bd
+OBJQ_BUILDDIR=$BD $O value $U my_sb@1.match_cnt @0 >$OUT/c1 2>$OUT/c1.err & P1=$!
+OBJQ_BUILDDIR=$BD $O value $PL pkt@1.cnt @0 >$OUT/c2 2>$OUT/c2.err & P2=$!
+wait $P1; R1=$?; wait $P2; R2=$?
+[ $R1 -eq 0 ] && [ $R2 -eq 0 ] && grep -qx $'my_sb@1.match_cnt\t32\'h00000000' $OUT/c1 \
+  && grep -qx $'pkt@1.cnt\t32\'h00000000' $OUT/c2 && pass || fail "concurrent first build (rc $R1 $R2)"
+[ -x $BD/fsdbobj ] && [ ! -e $BD/fsdbobj.tmp ] && pass || fail "built into OBJQ_BUILDDIR, no partial binary"
+OBJQ_BUILDDIR=$OUT/bd2 OBJQ_CXX=false $O value $U my_sb@1.match_cnt @0 >/dev/null 2>$OUT/bf; [ $? -eq 3 ] && pass || fail "build failure rc 3"
+grep -q 'fsdbobj build failed' $OUT/bf && pass || fail "build failure message"
+grep -q 'OBJQ_BUILDDIR' $OUT/bf && pass || fail "build failure names OBJQ_BUILDDIR"
+expect_exit "build failure: list rc 3" 3 env OBJQ_BUILDDIR=$OUT/bd2 OBJQ_CXX=false $O list $U
+# an explicit OBJQ_BUILDDIR never falls back; the default dir falls back to the user's cache
+mkdir -p $OUT/ro; chmod 555 $OUT/ro
+OBJQ_BUILDDIR=$OUT/ro/bd XDG_CACHE_HOME=$OUT/xdg0 $O value $U my_sb@1.match_cnt @0 >/dev/null 2>$OUT/ro.err; r=$?
+[ $r -eq 3 ] && grep -q OBJQ_BUILDDIR $OUT/ro.err && [ ! -e $OUT/xdg0 ] && pass || fail "unwritable OBJQ_BUILDDIR: rc 3, no fallback (rc=$r)"
+chmod 755 $OUT/ro
+restore_build() { chmod 755 $D/build 2>/dev/null; rmdir $D/build 2>/dev/null; [ -e $D/build.keep ] && mv $D/build.keep $D/build; }
+trap restore_build EXIT
+[ -e $D/build ] && mv $D/build $D/build.keep
+mkdir $D/build; chmod 555 $D/build
+expect_row "unwritable tool dir: built in the cache" $'my_sb@1.match_cnt\t32\'h00000000' env XDG_CACHE_HOME=$OUT/xdg $O value $U my_sb@1.match_cnt @0
+ls $OUT/xdg/objq/*/fsdbobj >/dev/null 2>&1 && pass || fail "fallback binary in \$XDG_CACHE_HOME/objq/<hash>"
+restore_build; trap - EXIT
+
+# ---- objq on 3000 objects (many.fsdb): list and value under 1 s
+M=$CLS/many.fsdb
+# ms CMD...  -- wall time of CMD in ms
+ms() { local s; s=$(date +%s%N); "$@" >/dev/null 2>&1; echo $(( ($(date +%s%N) - s) / 1000000 )); }
+t_list=$(ms $O list $M --class pkt --max 5); t_value=$(ms $O value $M pkt@2999.addr @2999ns)
+echo "many.fsdb: list --class pkt --max 5 ${t_list}ms, value pkt@2999.addr ${t_value}ms"
+[ $t_list -lt 1000 ] && pass || fail "list on 3000 objects took ${t_list}ms"
+[ $t_value -lt 1000 ] && pass || fail "value on 3000 objects took ${t_value}ms"
+expect_row "many.fsdb value" $'pkt@2999.addr\t8\'hb6' $O value $M pkt@2999.addr @2999ns
 
 # ---- helper on big FSDBs (gen_big.sh): a read of 100 clock cycles costs the same in a
 # 10x longer history
