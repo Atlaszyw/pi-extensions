@@ -97,5 +97,5 @@ export function startPi({ agentDir, workDir, model, args = [], env = {}, timeout
 			setTimeout(() => child.kill("SIGTERM"), 3000).unref();
 		});
 
-	return { send, prompt, events, notifications, assistantErrors, stop, stderr: () => stderr };
+	return { pid: child.pid, send, prompt, waitFor, events, notifications, assistantErrors, stop, stderr: () => stderr };
 }

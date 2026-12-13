@@ -3,6 +3,7 @@
  * file, <agentDir>/personalize.json.
  *
  *   compaction-model.ts   compaction runs on a provider/model of your choice   /compaction-model
+ *   open-sessions.ts      a session open in another pi is not resumed            (no command)
  *
  * A new feature is a module exporting register<Feature>(pi, store), called below.
  */
@@ -12,6 +13,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { registerCompactionModel } from "./compaction-model.ts";
+import { registerOpenSessions } from "./open-sessions.ts";
 import { fileStore } from "./settings.ts";
 
 export default function personalize(pi: ExtensionAPI) {
@@ -21,4 +23,5 @@ export default function personalize(pi: ExtensionAPI) {
 		() => join(getAgentDir(), "compaction-model.json"),
 	);
 	registerCompactionModel(pi, store);
+	registerOpenSessions(pi, () => join(getAgentDir(), "open-sessions"));
 }

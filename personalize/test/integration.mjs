@@ -11,9 +11,9 @@
  * Run: node test/integration.mjs
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 
@@ -192,6 +192,7 @@ beforeEach(() => {
 	anthropicFails = false;
 	writeFileSync(join(agentDir, "personalize.json"), "{}\n");
 	rmSync(join(agentDir, "compaction-model.json"), { force: true });
+	rmSync(join(agentDir, "open-sessions"), { recursive: true, force: true });
 });
 
 test("conversation stays on main model; compaction uses the chosen provider (flag)", async () => {
@@ -340,6 +341,102 @@ test("a compaction model saved by older versions in compaction-model.json is use
 		await pi.prompt("/compaction-model mock-compact/compact-model");
 		assert.equal(existsSync(legacy), false, "legacy file folded in and removed");
 		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { compactionModel: "mock-compact/compact-model" });
+	} finally {
+		await pi.stop();
+	}
+});
+
+// ---------------------------------------------------------------- open sessions
+
+const openDir = () => join(agentDir, "open-sessions");
+const entryOf = (pid) => join(openDir(), `${hostname()}-${pid}.json`);
+const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+
+async function until(check, ms = 2000) {
+	const end = Date.now() + ms;
+	while (!check()) {
+		if (Date.now() > end) return false;
+		await sleep(50);
+	}
+	return true;
+}
+
+/** A pi with a session file on disk: one prompt writes it. */
+async function piWithSession(opts) {
+	const pi = startPi(opts);
+	try {
+		await pi.prompt("hello");
+		const state = await pi.send({ type: "get_state" });
+		const sessionFile = state.data.sessionFile;
+		assert.ok(sessionFile && existsSync(sessionFile), `no session file: ${JSON.stringify(state)}`);
+		return { pi, sessionFile };
+	} catch (err) {
+		await pi.stop();
+		throw err;
+	}
+}
+
+test("a session open in another pi is not resumed; after that pi exits it is", async () => {
+	const { pi: a, sessionFile } = await piWithSession();
+	const b = startPi();
+	try {
+		assert.ok(await until(() => existsSync(entryOf(a.pid))), "A registered its session");
+		assert.equal(JSON.parse(readFileSync(entryOf(a.pid), "utf8")).sessionFile, sessionFile);
+
+		const refused = await b.send({ type: "switch_session", sessionPath: sessionFile });
+		assert.equal(refused.data?.cancelled, true, JSON.stringify(refused));
+		assert.ok(
+			b.notifications().some((m) => m.includes("没有恢复") && m.includes(`pid ${a.pid}`)),
+			b.notifications().join("\n"),
+		);
+
+		await a.stop();
+		assert.ok(await until(() => !existsSync(entryOf(a.pid))), "A removed its entry on exit");
+		const resumed = await b.send({ type: "switch_session", sessionPath: sessionFile });
+		assert.equal(resumed.data?.cancelled, false, JSON.stringify(resumed));
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("opening a session that runs elsewhere warns at startup", async () => {
+	const { pi: a, sessionFile } = await piWithSession();
+	let c;
+	try {
+		assert.ok(await until(() => existsSync(entryOf(a.pid))), "A registered its session");
+		c = startPi({ args: ["--session", sessionFile] });
+		const note = await c.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(`同时在 pid ${a.pid}`),
+			10000,
+		);
+		assert.equal(note.notifyType, "warning");
+	} finally {
+		await a.stop();
+		await c?.stop();
+	}
+});
+
+test("--no-session registers nothing", async () => {
+	const d = startPi({ args: ["--no-session"] });
+	try {
+		await d.prompt("hi");
+		await sleep(300);
+		const mine = existsSync(openDir()) ? readdirSync(openDir()).filter((n) => n.endsWith(`-${d.pid}.json`)) : [];
+		assert.deepEqual(mine, []);
+	} finally {
+		await d.stop();
+	}
+});
+
+test("the heartbeat rewrites the entry", async () => {
+	const { pi } = await piWithSession({ env: { PI_OPEN_SESSIONS_HEARTBEAT_MS: "200" } });
+	try {
+		assert.ok(await until(() => existsSync(entryOf(pi.pid))));
+		const first = JSON.parse(readFileSync(entryOf(pi.pid), "utf8")).beat;
+		await sleep(700);
+		const later = JSON.parse(readFileSync(entryOf(pi.pid), "utf8")).beat;
+		assert.ok(later > first, `beat ${first} -> ${later}`);
 	} finally {
 		await pi.stop();
 	}
