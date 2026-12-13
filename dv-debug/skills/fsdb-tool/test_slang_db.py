@@ -249,5 +249,75 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(self.ix.drivers("top.nope"), [])
 
 
+
+@unittest.skipIf(S.find_slang() is None, "slang not found (FSDBQ_SLANG, PATH, ~/.local/bin)")
+class TestLoad(TempDir):
+    def setUp(self):
+        TempDir.setUp(self)
+        os.environ["FSDBQ_CACHE"] = os.path.join(self.tmp, "cache")
+        self.src = os.path.join(self.tmp, "src", "design.sv")
+        write(self.src, open(DESIGN).read())
+        self.daidir = os.path.join(self.tmp, "src", "simv.daidir")
+        write(os.path.join(self.daidir, "vcs_rebuild"), "vcs '-sverilog' 'design.sv' '-o' 'simv' 2>&1\n")
+        old = os.path.getmtime(self.daidir + "/vcs_rebuild") - 100
+        os.utime(self.src, (old, old))
+        # a wrapper that counts slang runs
+        self.count = os.path.join(self.tmp, "runs")
+        self.wrap = os.path.join(self.tmp, "bin", "slang")
+        write(self.wrap, '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' % (self.count, S.find_slang()), stat.S_IRWXU)
+        os.environ["FSDBQ_SLANG"] = self.wrap
+
+    def runs(self):
+        return len(open(self.count).read().split()) if os.path.exists(self.count) else 0
+
+    def test_cache_hit(self):
+        a = S.load(self.daidir, ["top"])
+        b = S.load(self.daidir, ["top"])
+        self.assertEqual(self.runs(), 1)  # the second load is a cache hit: slang not started
+        self.assertEqual(a.drivers("top.cnt"), b.drivers("top.cnt"))
+        self.assertIn("top.cnt", b.names)
+
+    def test_cache_invalidated_by_rebuild(self):
+        S.load(self.daidir, ["top"])
+        n = self.runs()
+        t = os.path.getmtime(self.daidir + "/vcs_rebuild") + 10
+        os.utime(self.daidir + "/vcs_rebuild", (t, t))
+        S.load(self.daidir, ["top"])
+        self.assertEqual(self.runs(), n + 1)
+
+    def test_source_changed_note(self):
+        self.assertEqual(S.load(self.daidir, ["top"]).notes, [])
+        t = os.path.getmtime(self.daidir + "/vcs_rebuild") + 10
+        os.utime(self.src, (t, t))
+        want = "%s changed after the compile; file:line may not match the simulation" % os.path.realpath(self.src)
+        self.assertEqual(S.load(self.daidir, ["top"]).notes, [want])
+        self.assertEqual(S.load(self.daidir, ["top"]).notes, [want])  # also from the cache
+
+    def test_unavailable_reasons(self):
+        with self.assertRaises(S.SlangUnavailable) as cm:
+            S.load(os.path.join(self.tmp, "none.daidir"), ["top"])
+        self.assertIn("no vcs_rebuild", str(cm.exception))
+        os.environ["FSDBQ_SLANG"] = "/nonexistent/slang"
+        with self.assertRaises(S.SlangUnavailable) as cm:
+            S.load(self.daidir, ["top"])
+        self.assertIn("slang not found", str(cm.exception))
+        bad = os.path.join(self.tmp, "bin", "bad")
+        write(bad, "#!/bin/sh\necho boom >&2\nexit 7\n", stat.S_IRWXU)
+        os.environ["FSDBQ_SLANG"] = bad
+        with self.assertRaises(S.SlangUnavailable) as cm:
+            S.load(self.daidir, ["top"])
+        self.assertIn("exit 7", str(cm.exception))
+
+    def test_errors_kept(self):
+        with open(self.src, "a") as fh:
+            fh.write("\nmodule extra; import nopkg::*; endmodule\n")
+        old = os.path.getmtime(self.daidir + "/vcs_rebuild") - 100
+        os.utime(self.src, (old, old))
+        ix = S.load(self.daidir, ["top"])
+        self.assertIn("top.cnt", ix.names)
+        self.assertTrue(ix.errors)
+        self.assertIn("nopkg", ix.errors[0])
+
+
 if __name__ == "__main__":
     unittest.main()

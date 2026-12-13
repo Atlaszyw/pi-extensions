@@ -542,3 +542,92 @@ def index_from_ast(ast, cwd):
                     out.append(r)
             tab[k] = out
     return b.ix
+
+
+# ---------------------------------------------------------------- run + cache
+
+def _cache_dir():
+    return os.path.join(os.path.expanduser(os.environ.get("FSDBQ_CACHE", "~/.cache/fsdbq")), "slang")
+
+
+def _mtime(p):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return None
+
+
+def _slang_id(slang):
+    real = os.path.realpath(slang)
+    try:
+        st = os.stat(real)
+    except OSError:
+        return None
+    return [real, st.st_mtime, st.st_size]
+
+
+def _changed_notes(ix, built):
+    return ["%s changed after the compile; file:line may not match the simulation" % f
+            for f in sorted(ix.files) if (_mtime(f) or 0) > built]
+
+
+def load(daidir, tops):
+    """The Index of the design compiled into daidir (scoped to tops), from
+    the cache when vcs_rebuild, the sources and slang are unchanged, else
+    from a new slang run. Raises SlangUnavailable with the reason."""
+    import hashlib
+    import json
+    import subprocess
+    import tempfile
+
+    rebuild = os.path.join(daidir, "vcs_rebuild")
+    built = _mtime(rebuild)
+    if built is None:
+        raise SlangUnavailable("no vcs_rebuild in %s" % daidir)
+    slang = find_slang()
+    sid = _slang_id(slang) if slang else None
+    if sid is None or not os.access(sid[0], os.X_OK):
+        raise SlangUnavailable("slang not found%s" % (": %s" % slang if slang else
+                                                       " (set FSDBQ_SLANG, or put slang on PATH)"))
+    key = hashlib.sha1("\0".join([os.path.realpath(daidir)] + list(tops) + [sid[0]]).encode()).hexdigest()
+    cdir = _cache_dir()
+    cfile = os.path.join(cdir, key + ".json")
+    stamp = {"rebuild": built, "slang": sid, "tops": list(tops)}
+    try:
+        with open(cfile) as fh:
+            rec = json.load(fh)
+        if rec.get("stamp") == stamp and all(_mtime(f) == t for f, t in rec["files"].items()):
+            ix = Index.from_json(rec["index"])
+            ix.errors = rec.get("errors", [])
+            ix.notes = _changed_notes(ix, built)
+            return ix
+    except (IOError, OSError, ValueError, KeyError):
+        pass
+
+    if not os.path.isdir(cdir):
+        os.makedirs(cdir)
+    fd, jpath = tempfile.mkstemp(prefix=key + ".", suffix=".ast", dir=cdir)
+    os.close(fd)
+    try:
+        argv, cwd = build_command(daidir, tops, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"))
+        if not os.path.isdir(cwd):
+            raise SlangUnavailable("compile directory %s does not exist" % cwd)
+        p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, errors="replace")
+        out = p.stdout or ""
+        if os.path.getsize(jpath) == 0:
+            last = [ln for ln in out.splitlines() if ln.strip()][-1:] or [""]
+            raise SlangUnavailable("slang produced no AST (exit %d): %s" % (p.returncode, last[0].strip()))
+        with open(jpath) as fh:
+            ix = index_from_ast(json.load(fh), cwd)
+    finally:
+        os.remove(jpath)
+    ix.errors = [ln.strip() for ln in out.splitlines() if ": error:" in ln]
+    rec = {"stamp": stamp, "files": {f: _mtime(f) for f in ix.files},
+           "errors": ix.errors, "index": ix.to_json()}
+    fd, tmp = tempfile.mkstemp(prefix=key + ".", suffix=".tmp", dir=cdir)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(rec, fh)
+    os.rename(tmp, cfile)
+    ix.notes = _changed_notes(ix, built)
+    return ix
