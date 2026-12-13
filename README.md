@@ -10,7 +10,7 @@
 | `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
-| `dv-debug` | 波形调试（FSDB）、覆盖率库查询（VCS vdb）、Verdi signal.rc 视图，DUT 行为检查器的生成、映射、分诊（10 个 skill），以及把 fsdbq/covq/fsdbrc 包成工具的 MCP server | – |
+| `dv-debug` | 波形调试（FSDB）、覆盖率库查询（VCS vdb）、Verdi signal.rc 视图，DUT 行为检查器的生成、映射、分诊（10 个 skill），只有 RTL 时的 slang 查询工具 rtlq，以及把 fsdbq/covq/fsdbrc 包成工具的 MCP server | – |
 
 `dv-rampup` 和 `dv-vp` 互相引用对方的 skill，要一起装。
 
@@ -37,8 +37,10 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
 - Python 3：各 skill 的脚本只用标准库
 - `fsdb-tool` / `vcs-coverage-tool` / `debugging-with-waveforms`：Verdi（通过 Verdi 自带的 Python NPI 读 FSDB 和 vdb）；`fsdb-class-objects`：g++ 加 Verdi 的 FsdbReader（首次使用时编译一个读类对象的小程序），不需要 license
 - `fsdb-tool` 的追溯命令（drivers/loads/fanin/xtrace/path/timeline）：slang（`FSDBQ_SLANG`、PATH 或 `~/.local/bin`），它按 `simv.daidir/vcs_rebuild` 展开设计，编译不需要 `-kdb`；没有 slang 时退回 Verdi KDB（要用 `-kdb` 编译）
-- `generating-behavior-checkers` 一组：slang，以及 VCS + UVM 跑 smoke
-- `dv-rampup`：可选 `pyslang`（`pip install pyslang`），有它结构和数据流分析更准
+- `generating-behavior-checkers` 一组：slang（第 2 阶段 lint 用它核对 signal_map 的信号、位宽和 Evidence），以及 VCS + UVM 跑 smoke
+- `rtlq`（`dv-debug/skills/fsdb-tool/rtlq.py`，dv-vp 和 dv-rampup 各带一份副本，改原件后运行 `dv-debug/scripts/sync-rtlq.sh`）：slang，不需要仿真
+- `dv-rampup`：可选 slang，它自带的 rtlq 让结构和数据流分析更准
+- `dv-vp`：可选 slang，`scan-rtl` 的 fsm/param/uninit-q/cdc 四类改由 slang 精确给出，没有时用 grep
 
 ## dv-debug 的 MCP server
 

@@ -233,8 +233,7 @@ def rows_procs(ix, inst):
 def _stmt_rows(ix, rows, name):
     out = []
     for r in rows:
-        text = r[2] if r[0] != "port" else ".%s" % r[2]
-        out.append((name, r[0], r[1], text, r[3]))
+        out.append((name, r[0], r[1], r[2], r[3]))  # a port row's statement is the port name, as in fsdbq
     return out
 
 

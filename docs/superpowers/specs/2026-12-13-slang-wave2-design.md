@@ -143,3 +143,19 @@ rtlq <command> [args] --cmd '<编译命令>' [--cwd D] [--scope S]
 - 各命令的具体实现和内部数据结构。
 - `[slang]` 片段的措辞。
 - rtlq-usage.md 的样例取自哪个夹具。
+
+## 实现中的调整
+
+- **时钟和复位按实例记录（slang_db `FORMAT` 11）。** 原来时钟/复位表的键是进程的源码行，同一模块的多个实例都报第一个实例的时钟（`gl[1].u.q` 报 `gl[0].u.clk`）。rtlq 的 writer、procs、cdc 需要每个实例自己的时钟，所以改为"实例|进程"做键；fsdbq 的 `--clk` 推断、`sva`、`state` 也随之正确。
+- **复位极性**：索引另记复位事件的边沿（`reset_edge`），uninit 据此判断哪一支是复位分支（FORMAT 12）。
+- **drivers/loads 的列与 fsdbq 相同**（signal kind file:line statement reads/drives），不是计划里的 3 列。
+- **短名**：名字在各顶层下都找不到时，还会试唯一的"以 .名字 结尾"的全名，并用 `# note:` 说明解析结果。
+- **fsm 的 states 列给状态名列表**，不是计数。
+- **cdc 的 signal 列**是另一域那条语句读到的信号（经组合逻辑时是中间信号，如 `a_w`）；时钟和复位自身的读取不算跨域；复位跨域（RDC）不报。
+- **rtlq.md 的样例都是真实输出**，`test_rtlq.TestDoc` 逐条重跑核对。
+- **编译命令识别**：程序路径存在也算命令（mini_hub 的编译命令就是 `/…/slang --top …`）；判定为"多个词、第一个不是选项也不是 HDL 文件"。
+- **mini_hub 夹具的 signal_map 按事实改正**（Scope 为空、Evidence 为第 5/8 行），triage 测试里沿用旧 Scope 的断言同步改正。
+- **第 2 阶段派发文档给出 rtlq 路径**，映射 agent 才能运行指南第 2 节的命令。
+- **scan-rtl**：grep 版 survey 的 EXACT 时钟清单原来打印的是 `posedge` 而不是时钟名（正则分组取错），一并修正；`--engine=slang` 在 slang 不可用时退出 3（auto 退回 grep）；同一 file:line 的多条 slang 结果合成一行。
+- **rtlq-usage.md 不带样例输出**（样例在 rtlq.md，且有测试核对）；test_rampup.sh 检查命令名真实存在、副本能单独运行。
+- 原有、与本批无关的测试问题：`dv-vp/skills/vplan-tools/test_schema.sh` 12 条失败（main 上相同）；`dv-rampup/.../test_rampup.sh` 44 条失败（它调用已不存在的 `rampup.csh` 和没有安装的 tcsh）。

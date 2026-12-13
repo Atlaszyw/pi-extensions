@@ -118,7 +118,8 @@ testdata/slang/rtl/core.sv:39	always_ff	posedge clk	-	m,pr
 ## Data flow
 
 `drivers SIG` / `loads SIG` — every statement that writes / reads SIG, followed through ports
-(columns as in fsdbq). Port rows show `.port` with the signal on the other side.
+(columns as in fsdbq). A port row (kind `port`) shows the port's name and, in the last column,
+the signal on the other side.
 
 ```
 $ rtlq drivers top.u_core.busy_q testdata/slang/rtl
