@@ -60,8 +60,9 @@ class TestCommand(TempDir):
         self.assertEqual(argv[3:3 + len(vcs)], vcs)
         rest = argv[3 + len(vcs):]
         for flag in ("--single-unit", "-Wno-unknown-sys-name", "--ignore-unknown-modules",
-                     "--disable-instance-caching", "--ast-json-source-info", "--ast-json-detailed-types"):
+                     "--disable-instance-caching", "--ast-json-source-info"):
             self.assertIn(flag, rest)
+        self.assertNotIn("--ast-json-detailed-types", rest)  # types stay strings: logic[3:0]$[0:3]
         self.assertNotIn("2>&1", argv)
         pairs = list(zip(rest, rest[1:]))
         self.assertIn(("--compat", "vcs"), pairs)
@@ -308,6 +309,47 @@ class TestIndex(unittest.TestCase):
     def test_conditional_tie(self):
         self.assertEqual(self.rows("drivers", "top.gc[0].u.ld", "port"), [["port", mark("gc"), "ld", ""]])
         self.assertEqual([r[3] for r in self.rows("drivers", "top.gc[1].u.ld", "port")], ["top.ld"])
+
+    def test_proc_kinds(self):
+        self.assertEqual(self.ix.proc(mark("cnt_inc"))[0], "always_ff")
+        self.assertEqual(self.ix.proc(mark("sub_q"))[0], "assign")
+        self.assertEqual(self.ix.proc(mark("init_a"))[0], "initial")
+        self.assertEqual(self.ix.proc(mark("lut_1"))[0], "always_comb")
+
+    def test_clock_and_reset(self):
+        self.assertEqual(self.ix.clock("top.cnt"), ("posedge", "top.clk"))
+        self.assertEqual(self.ix.reset("top.cnt"), "top.rst_n")
+        self.assertEqual(self.ix.clock("top.u_a.r"), ("posedge", "top.u_a.clk"))
+        self.assertIsNone(self.ix.reset("top.u_a.r"))
+        self.assertIsNone(self.ix.clock("top.w0"))
+        self.assertIsNone(self.ix.clock("top.lut"))
+
+    def test_dims(self):
+        self.assertEqual(self.ix.dims("top.mem"), [(0, 3)])
+        self.assertEqual(self.ix.dims("top.cnt"), [])
+
+    def test_param(self):
+        self.assertEqual(self.ix.param("top.P"), "2")
+        self.assertEqual(self.ix.param("top.W"), "4")
+        self.assertIsNone(self.ix.param("top.cnt"))
+
+    def test_tied(self):
+        self.assertEqual(self.ix.tied("top.gc[0].u.ld"), "1'b0")
+        self.assertIsNone(self.ix.tied("top.gc[1].u.ld"))
+        self.assertEqual(self.ix.tied("top.u_tie.ld"), "1'b1")
+        self.assertEqual(self.ix.tied("top.tz"), "1'b0")
+        self.assertIsNone(self.ix.tied("top.wn"))
+        self.assertIsNone(self.ix.tied("top.a"))  # set in an initial block after a delay
+
+    def test_pruned_per_instance(self):
+        self.assertTrue(self.ix.pruned_at("top", mark("dead")))
+        self.assertFalse(self.ix.pruned_at("top.u_a", mark("dead")))
+
+    def test_conditions(self):
+        self.assertEqual(self.ix.conditions(mark("cnt_inc")), ["!(!rst_n)", "en"])
+        self.assertEqual(self.ix.conditions(mark("lut_1")), ["sel == 2'd1"])
+        self.assertEqual(self.ix.conditions(mark("lut_def")), ["sel: default"])
+        self.assertEqual(self.ix.conditions(mark("sub_q")), [])
 
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))

@@ -101,6 +101,8 @@ module top;
   logic [3:0] v0 = 4'h2;
   initial v0 = 4'h3;                                   // L:v0_init
   logic en_init = 1'b1;                                // L:en_init
+  logic tz;
+  assign tz = 1'b0;                                    // L:tz
 
   logic go, seen2;
   bus_if bif (.clk(clk));

@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 3
+FORMAT = 4
 
 
 def find_slang():
@@ -135,7 +135,7 @@ def build_command(daidir, tops, json_out, slang, compat, uvm=None, deps_out=None
         "--single-unit", "--compat", "vcs", "-Wno-unknown-sys-name",
         "--ignore-unknown-modules", "--disable-instance-caching",
         "--error-limit", "0",
-        "--ast-json", json_out, "--ast-json-source-info", "--ast-json-detailed-types",
+        "--ast-json", json_out, "--ast-json-source-info",
     ]
     for t in tops:
         argv += ["--ast-json-scope", t]
@@ -196,6 +196,14 @@ class Index(object):
         self._ports = {}
         self._nb = set()
         self._have = {}  # (table, name) -> rows already added (building only)
+        self._proc = {}       # statement file:line -> (process kind, process file:line)
+        self._clk = {}        # process file:line -> (edge, clock)
+        self._rst = {}        # process file:line -> reset signal
+        self._dims = {}       # signal -> [(lo, hi)] unpacked dimensions
+        self._params = {}     # instance-level parameter -> value text
+        self._pruned_in = set()  # (instance, file:line) under a constant-false condition
+        self._const = {}      # signal -> {file:line: constant it is driven with there}
+        self._conds = {}      # statement file:line -> enclosing conditions, outermost first
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -237,6 +245,72 @@ class Index(object):
     def nonblocking(self, loc):
         return loc in self._nb
 
+    def proc(self, loc):
+        """(kind, process file:line) of the statement at loc: kind is
+        always_ff always_comb always_latch always initial assign init port
+        subroutine; None when loc holds no indexed statement."""
+        v = self._proc.get(loc)
+        return tuple(v) if v else None
+
+    def _proc_of(self, name, table):
+        for r in self._drv.get(self.known(name) or base(name), ()):
+            if r[0] == "data":
+                p = self._proc.get(r[1])
+                if p and p[1] in table:
+                    return table[p[1]]
+        return None
+
+    def clock(self, name):
+        """(edge, clock) of the process that writes name; None for logic
+        without a clock event (assign, always_comb, initial)."""
+        v = self._proc_of(name, self._clk)
+        return tuple(v) if v else None
+
+    def reset(self, name):
+        """The reset of the process that writes name (an event signal its
+        first if tests), or None."""
+        return self._proc_of(name, self._rst)
+
+    def dims(self, name):
+        return [tuple(x) for x in self._dims.get(self.known(name) or base(name), [])]
+
+    def param(self, name):
+        return self._params.get(name)
+
+    def pruned_at(self, instance, loc):
+        return (instance, loc) in self._pruned_in
+
+    def tied(self, name, _seen=None):
+        """The constant name is always driven with (assign x = 1'b0, a port
+        tied off, through ports), or None."""
+        n = self.known(name) or base(name)
+        rows = self._drv.get(n, ())
+        if not rows:
+            return None
+        seen = _seen or set([n])
+        vals = set()
+        for r in rows:
+            if r[0] == "ctrl":
+                return None  # a condition or a delay decides when: not a tie
+            if r[0] == "data" or (r[0] == "port" and not r[3]):
+                c = self._const.get(n, {}).get(r[1])
+            else:
+                o = base(r[3])
+                if o in seen:
+                    return None
+                seen.add(o)
+                c = self.tied(o, seen)
+            if c is None:
+                return None
+            vals.add(c)
+        return vals.pop() if len(vals) == 1 else None
+
+    def conditions(self, loc):
+        """What must hold for the statement at loc to run: the enclosing
+        conditions, outermost first ('!(c)' in an else, 'sel == L' in a case
+        item, 'sel: default')."""
+        return list(self._conds.get(loc, []))
+
     # -- building
     def _add(self, tab, name, row):
         row = tuple(row)
@@ -251,7 +325,10 @@ class Index(object):
                 "files": sorted(self.files), "nb": sorted(self._nb),
                 "drv": {k: [list(r) for r in v] for k, v in self._drv.items()},
                 "lds": {k: [list(r) for r in v] for k, v in self._lds.items()},
-                "ports": self._ports}
+                "ports": self._ports, "proc": self._proc, "clk": self._clk, "rst": self._rst,
+                "dims": self._dims, "params": self._params,
+                "pruned_in": sorted(list(x) for x in self._pruned_in),
+                "const": self._const, "conds": self._conds}
 
     @classmethod
     def from_json(cls, d):
@@ -263,6 +340,14 @@ class Index(object):
         ix._drv = {k: [tuple(r) for r in v] for k, v in d["drv"].items()}
         ix._lds = {k: [tuple(r) for r in v] for k, v in d["lds"].items()}
         ix._ports = d["ports"]
+        ix._proc = {k: tuple(v) for k, v in d["proc"].items()}
+        ix._clk = {k: tuple(v) for k, v in d["clk"].items()}
+        ix._rst = d["rst"]
+        ix._dims = d["dims"]
+        ix._params = d["params"]
+        ix._pruned_in = set(tuple(x) for x in d["pruned_in"])
+        ix._const = d["const"]
+        ix._conds = d["conds"]
         return ix
 
 
@@ -274,6 +359,10 @@ class _Builder(object):
         self.alias = {}  # modport port addr -> the interface signal's addr
         self.src = {}
         self.inits = []  # (variable, initializer row): drivers only when nothing else drives it
+        self.scope_of = {}  # id(scope node) -> its full name (pass 1), for pass 2
+        self.scope = ""     # the instance pass 2 is in
+        self.proc = None    # (kind, process file:line) of the statements being walked
+        self.conds = []     # enclosing condition texts of the statement being walked
 
     # -- source text and locations
     def _file(self, f):
@@ -342,6 +431,10 @@ class _Builder(object):
                 here = scope + "." + nm if scope else nm
         elif k == "ProceduralBlock":
             local = True
+        if here is not None and k in _SCOPES:
+            self.scope_of[id(n)] = here
+        if k == "Parameter" and nm and scope and not local and not sub and n.get("value") is not None:
+            self.ix._params[scope + "." + nm] = n["value"]
         if k == "ModportPort" and "addr" in n and n.get("internalSymbol"):
             self.alias[str(n["addr"])] = n["internalSymbol"].split(" ", 1)[0]
         if "addr" in n and nm and (k in _SIGNALS or k in _SCOPES):
@@ -349,6 +442,9 @@ class _Builder(object):
             self.path.setdefault(str(n["addr"]), full)
             if k in _SIGNALS and not local and not sub and scope:
                 self.ix.names.add(full)
+                dims = _unpacked(n.get("type"))
+                if dims:
+                    self.ix._dims[full] = dims
         nxt = here if here is not None else scope
         if k == "InstanceArray":
             low = _range_lower(n.get("range"))
@@ -470,6 +566,13 @@ class _Builder(object):
             ctrl = ctrl + [("ctrl", loc, text, ",".join(lsel), tuple(lsel))]
         if nb:
             self.ix._nb.add(loc)
+        if self.proc:
+            self.ix._proc[loc] = self.proc
+        self.ix._conds.setdefault(loc, list(self.conds))
+        if not rs and not lsel:
+            c = self.const_text(right)
+            for t in ts:
+                self.ix._const.setdefault(t, {})[loc] = c
         csv = ",".join(rs)
         for t in ts:
             self.ix._add(self.ix._drv, t, ("data", loc, text, csv))
@@ -483,6 +586,27 @@ class _Builder(object):
                 self.ix._add(self.ix._lds, base(x), ("ctrl", loc, text, tcsv))
         for x in ev:
             self.ix._add(self.ix._lds, base(x), ("ctrl", loc, text, tcsv))
+
+    def const_text(self, e):
+        """The constant an expression stands for: slang's value, the live arm
+        of a constant ?:, else the source text."""
+        if isinstance(e, dict):
+            if e.get("constant") is not None:
+                return e["constant"]
+            if e.get("kind") == "ConditionalOp":
+                cv = [c.get("expr", {}).get("constant") if isinstance(c, dict) else None
+                      for c in e.get("conditions") or []]
+                if len(cv) == 1 and cv[0] is not None and _CONST.match(cv[0]):
+                    return self.const_text(e.get("right") if _is_zero(cv[0]) else e.get("left"))
+        return self.text(e)
+
+    def nested(self, s, ctrl, ev, cond):
+        """stmt(s) with cond on the enclosing-conditions stack."""
+        self.conds.append(cond)
+        try:
+            self.stmt(s, ctrl, ev)
+        finally:
+            self.conds.pop()
 
     def cond_row(self, s, exprs, text):
         side = []
@@ -501,6 +625,7 @@ class _Builder(object):
         elif isinstance(s, dict):
             if s.get("kind") == "ExpressionStatement":
                 self.ix.pruned.add(self.loc(s))
+                self.ix._pruned_in.add((self.scope, self.loc(s)))
             for v in s.values():
                 if isinstance(v, (dict, list)):
                     self.dead(v)
@@ -539,24 +664,29 @@ class _Builder(object):
                 live, gone = (s.get("ifFalse"), s.get("ifTrue")) if _is_zero(cv[0]) else (s.get("ifTrue"), s.get("ifFalse"))
                 self.dead(gone)
                 self.ix.pruned.add(self.loc(s))  # the constant if controls nothing
+                self.ix._pruned_in.add((self.scope, self.loc(s)))
                 self.stmt(live, ctrl, ev)
                 return
-            row = self.cond_row(s, [c.get("expr") for c in conds],
-                                "if (%s) ..." % ", ".join(self.text(c.get("expr")) for c in conds))
-            self.stmt(s.get("ifTrue"), ctrl + [row], ev)
-            self.stmt(s.get("ifFalse"), ctrl + [row], ev)
+            ctext = ", ".join(self.text(c.get("expr")) for c in conds)
+            row = self.cond_row(s, [c.get("expr") for c in conds], "if (%s) ..." % ctext)
+            self.nested(s.get("ifTrue"), ctrl + [row], ev, ctext)
+            self.nested(s.get("ifFalse"), ctrl + [row], ev, "!(%s)" % ctext)
             return
         if k == "Case":
             items = s.get("items") or []
             row = self.cond_row(s, [s.get("expr")] + [it.get("expressions") for it in items],
                                 "case (%s) ..." % self.text(s.get("expr")))
+            sel = self.text(s.get("expr"))
             for it in items:
-                self.stmt(it.get("stmt"), ctrl + [row], ev)
-            self.stmt(s.get("defaultCase"), ctrl + [row], ev)
+                labels = [self.text(x) for x in it.get("expressions") or []]
+                cond = ("%s == %s" % (sel, labels[0]) if len(labels) == 1
+                        else "%s in {%s}" % (sel, ", ".join(labels)))
+                self.nested(it.get("stmt"), ctrl + [row], ev, cond)
+            self.nested(s.get("defaultCase"), ctrl + [row], ev, "%s: default" % sel)
             return
         if k in ("WhileLoop", "DoWhileLoop"):
             row = self.cond_row(s, s.get("cond"), "while (%s) ..." % self.text(s.get("cond")))
-            self.stmt(s.get("body"), ctrl + [row], ev)
+            self.nested(s.get("body"), ctrl + [row], ev, self.text(s.get("cond")))
             return
         if k == "ForLoop":
             for e in s.get("initializers") or []:
@@ -589,22 +719,29 @@ class _Builder(object):
             return
         if k in ("ClassType", "Package", "GenericClassDef", "CovergroupType"):
             return
+        scope = self.scope_of.get(id(n), scope)
+        self.scope = scope
         if k == "ContinuousAssign":
             a = n.get("assignment") or {}
+            self.proc = ("assign", self.loc(a))
             self.assign(a.get("left"), a.get("right"), [], [], "assign " + self.text(a), self.loc(a))
             return
         if k in _SIGNALS and isinstance(n.get("initializer"), dict) and self.path.get(str(n.get("addr"))):
             args = ({"kind": "NamedValue", "symbol": "%s %s" % (n["addr"], n["name"])}, n["initializer"],
                     [], [], "%s = %s" % (n["name"], self.text(n["initializer"])), self.loc(n))
             if k == "Net":  # wire w = e; is a continuous assignment
+                self.proc = ("assign", self.loc(n))
                 self.assign(*args)
             else:  # logic v = e;: the initial value, a driver only when nothing else drives v
-                self.inits.append((self.path[str(n["addr"])], args))
+                self.inits.append((self.path[str(n["addr"])], args, ("init", self.loc(n))))
         if k == "ProceduralBlock":
             if n.get("procedureKind") != "Final":
+                self.proc = (_PROC_KIND.get(n.get("procedureKind"), "always"), self.loc(n))
+                self.events(n)
                 self.stmt(n.get("body"), [], [])
             return
         if k == "Subroutine":
+            self.proc = ("subroutine", self.loc(n))
             self.stmt(n.get("body"), [], [])
             return
         if k == "Instance" and n.get("connections"):
@@ -612,6 +749,36 @@ class _Builder(object):
         for key, v in n.items():
             if isinstance(v, (dict, list)) and key != "connections":
                 self.walk(v, scope)
+
+    def events(self, pb):
+        """Clock and reset of a process: its event list; an event signal its
+        first if tests is the reset, the first other one the clock."""
+        body = pb.get("body") or {}
+        if body.get("kind") != "Timed":
+            return
+        tm = body.get("timing") or {}
+        evs = tm.get("events") if tm.get("kind") == "EventList" else [tm]
+        sigs = []
+        for e in evs or []:
+            if isinstance(e, dict) and e.get("kind") == "SignalEvent":
+                x = self.reads(e.get("expr"), [], [])
+                if x:
+                    sigs.append((_EDGE.get(e.get("edge"), "edge"), base(x[0])))
+        if not sigs:
+            return
+        first = body.get("stmt")
+        while isinstance(first, dict) and first.get("kind") in ("Block", "List"):
+            inner = first.get("body") if first.get("kind") == "Block" else (first.get("list") or [None])[0]
+            first = inner
+        tested = set()
+        if isinstance(first, dict) and first.get("kind") == "Conditional":
+            tested = set(base(x) for x in self.reads([c.get("expr") for c in first.get("conditions") or []], [], []))
+        pid = self.proc[1]
+        for edge, sig in sigs:
+            if sig in tested and len(sigs) > 1:
+                self.ix._rst.setdefault(pid, sig)
+            elif pid not in self.ix._clk:
+                self.ix._clk[pid] = (edge, sig)
 
     def connections(self, inst):
         pmap = None
@@ -625,6 +792,7 @@ class _Builder(object):
             if pmap is None:
                 pmap = self.ix._ports.setdefault(base(inner).rsplit(".", 1)[0], {})
             loc, name, d = self.loc(e), p.get("name", ""), p.get("direction")
+            self.ix._proc[loc] = ("port", loc)
             if e.get("kind") == "Assignment":
                 e = e.get("left") or {}
             if e.get("kind") in ("NamedValue", "HierarchicalValue") and self.sym(e):
@@ -641,9 +809,24 @@ class _Builder(object):
                     self.ix._add(self.ix._lds, base(x), ("port", loc, name, inner))
                 if not xs:  # tied to a constant: a port row with nothing behind it
                     self.ix._add(self.ix._drv, inner, ("port", loc, name, ""))
+                    self.ix._const.setdefault(inner, {})[loc] = self.const_text(e)
 
 
 _CONST = re.compile(r"^(\d*'[sS]?[bBdDhHoO])?[0-9a-fA-F_]+$")
+_PROC_KIND = {"AlwaysFF": "always_ff", "AlwaysComb": "always_comb", "AlwaysLatch": "always_latch",
+              "Always": "always", "Initial": "initial"}
+_EDGE = {"PosEdge": "posedge", "NegEdge": "negedge", "BothEdges": "edge", "None": "edge"}
+
+
+def _unpacked(t):
+    """'logic[3:0]$[0:1][2]' -> [(0, 1), (0, 1)]: the unpacked dimensions."""
+    if not isinstance(t, str) or "$" not in t:
+        return []
+    out = []
+    for m in re.finditer(r"\[(-?\d+)(?::(-?\d+))?\]", t.split("$", 1)[1]):
+        a, b = int(m.group(1)), m.group(2)
+        out.append((min(a, int(b)), max(a, int(b))) if b is not None else (0, a - 1))
+    return out
 _INT = re.compile(r"^(?:\d*'[sS]?([bBdDhHoO]))?([0-9a-fA-F_]+)$")
 
 
@@ -692,8 +875,9 @@ def index_from_ast(ast, cwd):
     b = _Builder(cwd)
     b.names(_roots(ast), "")
     b.walk(_roots(ast))
-    for t, args in b.inits:
+    for t, args, proc in b.inits:
         if not any(r[0] == "data" for r in b.ix._drv.get(t, ())):
+            b.proc, b.conds = proc, []
             b.assign(*args)
     # ctrl rows carried their read list as a 5th field while building
     for tab in (b.ix._drv, b.ix._lds):
