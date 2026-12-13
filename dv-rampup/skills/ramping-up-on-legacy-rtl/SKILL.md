@@ -31,7 +31,7 @@ Four-phase layered analysis that builds understanding from structural facts thro
 - `$RT` — this skill's directory (`ramping-up-on-legacy-rtl/`). `rampup.sh` lives here.
 - `$VT` — the `vplan-tools` skill directory (Python-based CLI).
 - Shell: `bash`. Scripts invoked via `bash $RT/rampup.sh [subcommand]`.
-- `rtlq` (optional but strongly recommended): `python3 $RT/rtlq/rtlq.py`, a slang-based RTL query tool bundled in this skill, makes structural and data-flow claims *mechanical* instead of grep-guessed — ports, resolved parameters, every signal with its width and writer, processes, state machines, clock domains and crossings, drivers/loads, and "does X depend on Y". **Needs:** the `slang` executable (`FSDBQ_SLANG`, `PATH` or `~/.local/bin`; installed locally and on THU). **Reference:** `reference/rtlq-usage.md` maps commands to phases; `rtlq/rtlq.md` documents every command. If slang is unavailable, the phases proceed with direct RTL reading; it is an accelerant, not a dependency.
+- `rtlq` (optional but strongly recommended): the dv-tools package's slang-based RTL query command (`rtlq` on PATH once dv-tools is installed, or its MCP tools `rtl_*`), makes structural and data-flow claims *mechanical* instead of grep-guessed — ports, resolved parameters, every signal with its width and writer, processes, state machines, clock domains and crossings, drivers/loads, and "does X depend on Y". **Needs:** the `slang` executable (`FSDBQ_SLANG`, `PATH` or `~/.local/bin`; installed locally and on THU). **Reference:** `reference/rtlq-usage.md` maps commands to phases; `$DV_TOOLS/fsdb-tool/rtlq.md` documents every command. If slang is unavailable, the phases proceed with direct RTL reading; it is an accelerant, not a dependency.
 
 ## Dispatch Protocol
 

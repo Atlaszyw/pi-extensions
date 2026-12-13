@@ -13,7 +13,7 @@ calls as commands (`$Q timeline $F …`): each is the tool `fsdb_<cmd>` with tho
 parameters (fsdb-tool, "Call it"). Tools print facts; you make every decision.
 
 Without the MCP tools, run each call as its command, one shell block per step opening with
-`cd DIR; Q=<fsdb-tool dir>/fsdbq; R=<fsdb-rc dir>/fsdbrc; F=novas.fsdb; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O`,
+`cd DIR; Q=fsdbq; R=fsdbrc; F=novas.fsdb; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O`,
 and keep what step 5 reads: `errors … | tee $O/err.tsv`, each `timeline … | tee $O/tl.tsv`
 (`tl2.tsv`, …), each `value … | tee -a $O/ev.tsv`; step 5 is then
 `$R --timeline $O/tl.tsv --errors $O/err.tsv --seen $O/ev.tsv -o $O/signal.rc` plus the options below.

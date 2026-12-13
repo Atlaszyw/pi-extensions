@@ -4,8 +4,9 @@
 [slang](https://github.com/MikePopoloski/slang), one command per question, no simulation. It
 needs only the `slang` executable (`FSDBQ_SLANG`, else `slang` on `PATH`, else
 `~/.local/bin/slang`) and Python 3.6+ — slang 12.2 is installed locally and on THU; no Python
-binding is needed. The tool ships in this skill as `$RT/rtlq/`; the full
-reference (every command, its columns, real example output) is `$RT/rtlq/rtlq.md`.
+binding is needed. The tool is the dv-tools package's: `rtlq` on PATH once dv-tools is installed
+(in pi, installing it is enough), or its MCP tools `rtl_*`; the full reference (every command, its
+columns, real example output) is `$DV_TOOLS/fsdb-tool/rtlq.md`.
 
 ## When to use rtlq vs. reading the RTL
 
@@ -28,7 +29,7 @@ reference (every command, its columns, real example output) is `$RT/rtlq/rtlq.md
 ## Setup
 
 ```bash
-RQ="python3 $RT/rtlq/rtlq.py"
+RQ=rtlq
 SRC="<rtl dir>"     # or: -f files.f +incdir+<inc>   or: --cmd '<the VCS compile line>'
 $RQ tree $SRC       # the tops and every instance under them
 ```

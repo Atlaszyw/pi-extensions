@@ -422,7 +422,7 @@ Applying these while you scan is not enough, and that is not a comment on your d
 
 > `$VT` is the `vplan-tools` skill directory (Python-based CLI). Load that skill; the directory it was loaded from **is** the path — Claude Code/OpenCode print it as `Base directory for this skill:`, pi lists it as the skill's `<location>` (take the parent of `SKILL.md`). No search needed.
 
-**Start from `scan-rtl` rather than retyping its seven classes** — that is what it is for, and it stays in sync with the CDC class the reference below does not cover. Once those seven are done, **querying the RTL further is expected work**: signal fan-out, instantiation trees, parameter value ranges, anything the seven classes miss. `$VT/rtlq/rtlq.py` answers most of these in one command (`tree`, `drivers`/`loads`, `depends`, `params`, `signals`; see `$VT/rtlq/rtlq.md`); write whatever script the rest takes. The one thing that is off-limits is **landing the results by hand-editing the vPlan** — findings go in through `add-feature --rtl-only`.
+**Start from `scan-rtl` rather than retyping its seven classes** — that is what it is for, and it stays in sync with the CDC class the reference below does not cover. Once those seven are done, **querying the RTL further is expected work**: signal fan-out, instantiation trees, parameter value ranges, anything the seven classes miss. `rtlq` (dv-tools; MCP `rtl_*`) answers most of these in one command (`tree`, `drivers`/`loads`, `depends`, `params`, `signals`; see `$DV_TOOLS/fsdb-tool/rtlq.md`); write whatever script the rest takes. The one thing that is off-limits is **landing the results by hand-editing the vPlan** — findings go in through `add-feature --rtl-only`.
 
 ### Pass 3: ambiguity marking
 

@@ -223,8 +223,9 @@ you still trace each back to a spec origin. Anything with no origin gets recorde
 `add-feature --rtl-only`. With slang installed, fsm, param, uninit-q and cdc come from slang's
 elaboration (state registers and their transitions, resolved parameters, registers with no
 reset value, real clock-domain crossings, marked `[slang]`); the rest stays grep. For any other
-structural question (ports, signal widths, drivers, "does X depend on Y") use `rtlq/rtlq.py`
-in this skill's directory (`rtlq/rtlq.md`). See `reference/scan-rtl.md`.
+structural question (ports, signal widths, drivers, "does X depend on Y") use `rtlq` (the
+dv-tools package's command, or its MCP tools `rtl_*`; reference `$DV_TOOLS/fsdb-tool/rtlq.md`).
+See `reference/scan-rtl.md`.
 
 `validate` runs every category listed in `reference/lint-categories.md`. Two behaviours:
 `--covergroups=<f>` and `--spec-hash=<h>` are optional, and four checks go silently quiet

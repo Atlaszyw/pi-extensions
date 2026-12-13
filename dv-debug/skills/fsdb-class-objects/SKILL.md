@@ -19,8 +19,8 @@ obj_list cwd=<dir> fsdb=novas.fsdb class='$unit.my_sb'       # substring filters
 
 `objq <cmd>` is the MCP tool `obj_<cmd>`, its words the parameters as in fsdb-tool's "Call it":
 the tables below write calls as objq commands (`objq fields F my_sb@1 @25000ps` is
-`obj_fields fsdb=F object=my_sb@1 at=25000ps`). Without the MCP tools, run them as written with
-`objq` = `<this skill's directory>/objq`.
+`obj_fields fsdb=F object=my_sb@1 at=25000ps`). Without the MCP tools, run them as written:
+`objq` is a command of the dv-tools package, on PATH once it is installed.
 
 `(none)` under the header = nothing was dumped: use section 2.
 

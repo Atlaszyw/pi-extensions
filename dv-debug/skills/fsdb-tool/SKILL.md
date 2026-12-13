@@ -24,7 +24,10 @@ fsdb_drivers cwd=<dir> fsdb=novas.fsdb signals=[tb_top.dut.a]
 The rest of this skill writes each call as its command: `$Q value $F tb_top.dut.a @1234ns` is
 `fsdb_value fsdb=novas.fsdb signals=[tb_top.dut.a] at=1234ns`. Without the MCP tools, run the
 commands themselves, one shell block per step opening with
-`cd <dir>; Q=<this skill's directory>/fsdbq; F=novas.fsdb`.
+`cd <dir>; Q=fsdbq; F=novas.fsdb`.
+
+The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
+server up and its commands on PATH; elsewhere add `dv-tools/bin` to PATH or use its MCP server).
 
 `fsdbq` loads its own Verdi environment (`VERDI_HOME`/`NOVAS_HOME`), so no other setup is needed.
 Output is TSV with a header. The first call starts a background server that keeps the Verdi
@@ -137,7 +140,7 @@ stays a usage error. A name that is not in the FSDB (exit 2) gets
 `# note: <name> is a parameter: <value>`. `sva`, `state` and the `cause` column need slang's
 index (with `FSDBQ_ENGINE=kdb`, `sva`/`state` exit 3 and `cause` is `-`).
 
-No FSDB yet, only RTL? `rtlq` (`python3 <this skill's directory>/rtlq.py`, see `rtlq.md`) asks
+No FSDB yet, only RTL? `rtlq` (MCP `rtl_*`; reference `$DV_TOOLS/fsdb-tool/rtlq.md`) asks
 slang the same driver/load questions, plus the instance tree, ports, parameters, signal widths,
 state machines, clock domains, crossings and registers without a reset, from RTL files, a
 directory, a filelist or a compile command.

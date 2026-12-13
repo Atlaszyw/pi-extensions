@@ -19,7 +19,7 @@ out, e.g. a timeline of another failure checked from the same directory.
 From a shell, tee them while you debug:
 
 ```bash
-cd <dir>; Q=<fsdb-tool dir>/fsdbq; R=<this skill's directory>/fsdbrc; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O
+cd <dir>; Q=fsdbq; R=fsdbrc; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O
 $Q errors run.log | tee $O/err.tsv                                  # the ERROR group
 $Q timeline novas.fsdb <sig> @<T>-1ps --clk tb_top.clk | tee $O/tl.tsv  # stages, clock, FSDB path
 $Q value novas.fsdb <signals> @<t> | tee -a $O/ev.tsv               # names you checked, with widths

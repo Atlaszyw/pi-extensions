@@ -272,6 +272,28 @@ class TestSkillDocs(unittest.TestCase):
 LOG_KEYS = {"n", "exp", "got", "sent", "received", "started", "offending"}  # run.log fields: log text, not fsdbq output
 
 
+# The tools are the dv-tools package's: skills call them by command name (on PATH; in pi the
+# dv-tools extension puts dv-tools/bin there) or as MCP tools, never by a path into a skill.
+OLD_TOOL_PATHS = re.compile(
+    r"<this skill's directory>/(fsdbq|covq|objq|fsdbrc|rtlq)|<fsdb-tool dir>|<fsdb-rc dir>|"
+    r"rtlq/rtlq\.(py|md)|python3 <rtlq>|\$RT/rtlq|\$VT/rtlq|dv-debug/skills/fsdb-tool/rtlq|dv-debug/mcp/")
+
+
+class TestToolPaths(unittest.TestCase):
+    def test_no_old_tool_paths(self):
+        repo = os.path.dirname(os.path.dirname(SKILLS))
+        bad = []
+        for pkg in ("dv-debug", "dv-vp", "dv-rampup"):
+            for d, _, files in os.walk(os.path.join(repo, pkg)):
+                for f in files:
+                    if f.endswith(".md"):
+                        path = os.path.join(d, f)
+                        for n, ln in enumerate(read(path).splitlines(), 1):
+                            if OLD_TOOL_PATHS.search(ln):
+                                bad.append("%s:%d: %s" % (os.path.relpath(path, repo), n, ln.strip()[:100]))
+        self.assertEqual(bad, [])
+
+
 class TestValueExamples(unittest.TestCase):
     def test_name_value_examples_are_r2(self):
         """A `name=value` example in inline code shows the value as fsdbq prints

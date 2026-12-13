@@ -21,7 +21,10 @@ cov_items cwd=<dir> vdb=simv.vdb holes=true scope=[tb_top.dut.u_core] metric=lin
 
 The tables below write each call as its command (`items V --holes` is `cov_items vdb=V holes=true`).
 Without the MCP tools, run the commands, one shell block per step opening with
-`cd <dir>; Q=<this skill's directory>/covq; V=simv.vdb`.
+`cd <dir>; Q=covq; V=simv.vdb`.
+
+The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
+server up and its commands on PATH; elsewhere add `dv-tools/bin` to PATH or use its MCP server).
 
 `covq` loads its own Verdi environment (`VERDI_HOME`/`NOVAS_HOME`, shared with fsdbq), so no
 other setup is needed. It runs in fsdbq's background server (fsdb-tool, "Call it"), which keeps

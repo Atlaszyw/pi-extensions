@@ -29,8 +29,9 @@ index the sources, `auto` says so on stderr and runs every class by grep (`--eng
 that; `--engine=slang` exits 3 instead). slang errors (a missing package, include or macro) are
 noted on stderr: statements that use the missing name are still scanned, but add the missing
 files before trusting what the slang classes leave out. For questions beyond the seven classes —
-ports, widths, drivers and loads, combinational dependencies — use `rtlq/rtlq.py` in this skill's
-directory (`rtlq/rtlq.md`).
+ports, widths, drivers and loads, combinational dependencies — use `rtlq` from the dv-tools
+package (MCP `rtl_*`; reference `$DV_TOOLS/fsdb-tool/rtlq.md`). The slang engine itself needs
+dv-tools too: without it, `auto` says `dv-tools not found` and uses grep.
 
 ## CDC class
 
