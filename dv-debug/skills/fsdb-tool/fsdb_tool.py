@@ -1867,6 +1867,89 @@ def _map_signals(f, clk, a, err, logdir):
     return rows
 
 
+def _slang_only(a, f, what):
+    """The slang design: sva and state read what only slang's index has."""
+    d = load_design(a, f)
+    if not isinstance(d, SlangDesign):
+        raise QError(EXIT_NO_DEP, "%s needs slang's index (the KDB has no %s)" % (a.cmd, what))
+    return d
+
+
+def cmd_sva(f, clk, a):
+    ix = _slang_only(a, f, "assertions").ix
+    asr = ix.assertion(a.name)
+    if asr is None:
+        names = [x["name"] for x in ix.assertions()]
+        near = [n for n in names if n.endswith("." + a.name)] or difflib.get_close_matches(
+            a.name, names + [n.rsplit(".", 1)[-1] for n in names], n=5, cutoff=0.5)
+        raise QError(EXIT_NOT_FOUND, "assertion not found: %s (labeled concurrent assertions only)" % a.name,
+                     near=near)
+    if asr["clock"]:
+        a.clk = _clock_source(ix, asr["clock"][1])
+    elif not getattr(a, "clk", None):
+        raise QError(EXIT_USAGE, "assertion %s has no clock of its own: give --clk" % asr["name"], usage=True)
+    want = list(asr["reads"]) + [x for x in asr["disable_reads"] if x not in asr["reads"]]
+    sigs = [x for x in want if resolve_sig(f, x) is not None]
+    gone = [x for x in want if x not in sigs]
+    if gone:
+        core.note("not in the FSDB: %s" % ", ".join(gone))
+    if not sigs:
+        raise QError(EXIT_NOT_FOUND, "none of the signals of %s is in the FSDB" % asr["name"])
+    core.comment("assertion %s %s %s" % (asr["name"], asr["kind"], rel_loc(asr["loc"], _cwd())))
+    core.comment("clock %s %s" % (asr["clock"][0] if asr["clock"] else "posedge", a.clk))
+    core.comment("disable iff %s" % (asr["disable"] or "-"))
+    core.comment("property %s" % asr["property"])
+    if a.at and a.b is None and a.e is None:
+        a.b, a.e = "-8cyc", "+1cyc"
+    a.sigs, a.post, a.when = sigs, False, None
+    cmd_sample(f, clk, a)
+
+
+def cmd_state(f, clk, a):
+    root = open_scope(f, a.scope)
+    ix = _slang_only(a, f, "state machines").ix
+    cs = _edges(f, a)
+    end = core.times(f, clk, a, cs).anchor if a.at else f.max_time()
+    core.anchor_comment(clk, end, a)
+    pre = a.scope + "."
+    found = []
+    for n in sorted(x for x in ix.names if x.startswith(pre)):
+        kind = _state_kind(ix, n)
+        s = resolve_sig(f, n) if kind else None
+        if s is None:
+            continue
+        vct = s.hdl.create_vct()
+        try:
+            if vct.goto_time(end):
+                found.append((n, kind, vct.time(), s.read(vct)))
+        finally:
+            vct.release()
+    order = {"fsm": 0, "pointer": 1, "counter": 2}
+    found.sort(key=lambda x: (order[x[1]], x[0]))
+    rel = core.Rel(clk, a, end, cs, min([x[2] for x in found] + [end]), end)
+    emit(
+        ["signal", "kind"] + rel.cols("last_change") + ["value"],
+        ([n, k] + rel.tcells(t) + [fmt_val(v, a.radix)] for n, k, t, v in found),
+        a.max,
+    )
+
+
+def _state_kind(ix, n):
+    """fsm (a case selects on it and assigns it), pointer (a counter used as
+    an index), counter (a register that adds to or subtracts from itself)."""
+    if ix.fsm(n):
+        return "fsm"
+    if not ix.clock(n):
+        return None
+    leaf = n.rsplit(".", 1)[-1]
+    counts = any(r[0] == "data" and n in r[3].split(",") and
+                 re.search(r"\b%s\b\s*(\+\+|--|[-+]=|<?=\s*%s\s*[-+])" % (re.escape(leaf), re.escape(leaf)), r[2])
+                 for r in ix.drivers(n))
+    if not counts:
+        return None
+    return "pointer" if ix.is_index(n) else "counter"
+
+
 def cmd_errors(f, clk, a):
     base = os.environ.get("FSDBQ_CWD", os.getcwd())
     log = os.path.join(base, a.log)
@@ -2052,6 +2135,8 @@ CMDS = {
     "path": cmd_path,
     "timeline": cmd_timeline,
     "errors": cmd_errors,
+    "sva": cmd_sva,
+    "state": cmd_state,
 }
 
 

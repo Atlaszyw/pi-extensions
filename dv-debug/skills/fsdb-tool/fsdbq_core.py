@@ -753,6 +753,8 @@ COLS = {
     "find": ["time", "rel", "value"],
     "xscan": ["signal", "x_since", "rel", "value"],
     "last-activity": ["signal", "last_change", "rel", "value"],
+    "sva": ["edge", "time", "rel"],
+    "state": ["signal", "kind", "last_change", "rel", "value"],
     "hs": [
         "transfers",
         "first_transfer",
@@ -844,6 +846,8 @@ USAGE = {
     "[--max-stages N] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "rc": "fsdbq rc ...  (removed: fsdbrc writes the signal.rc, see the fsdb-rc skill)",
     "errors": "fsdbq errors LOG [--fsdb FSDB] [--kdb DIR] [--tb TB] [--vif VIF] [--dut DUT] [--first N]",
+    "sva": "fsdbq sva FSDB ASSERTION [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
+    "state": "fsdbq state FSDB SCOPE [@T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
 }
 
 COMMON = ["--max", "--bin", "--clk", "--at", "-b", "-e", "--rel", "--kdb"]
@@ -865,6 +869,8 @@ USES = {  # the common options each FSDB command uses
     "path": ["--max", "--kdb"],
     "xtrace": ["--max", "--clk", "--at", "--rel", "--kdb"],
     "timeline": ["--max", "--bin", "--clk", "--at", "--rel", "--kdb"],
+    "sva": COMMON,
+    "state": ["--max", "--bin", "--clk", "--at", "--rel", "--kdb"],
 }
 
 EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
@@ -891,6 +897,8 @@ EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
     "path": ["fsdbq path F tb_top.dut.a --to tb_top.dut.b"],
     "timeline": ["fsdbq timeline F tb_top.dut.out_data @2095000ps-1ps --clk tb_top.clk"],
     "errors": ["fsdbq errors run.log"],
+    "sva": ["fsdbq sva F tb_top.a_out_hold @255000ps", "fsdbq sva F a_out_hold -b 1us -e 2us"],
+    "state": ["fsdbq state F tb_top.dut @2095000ps"],
 }
 
 
@@ -1053,7 +1061,7 @@ def build_parser(description=None):
     sp = add(
         "path",
         [fcommon],
-        help="static data upstream of SIG (stages, ctrl) from the KDB",
+        help="static data upstream of SIG (stages, ctrl) from the design",
     )
     sp.add_argument("sig")
     sp.add_argument("--to", help="report register stages to this upstream signal")
@@ -1067,6 +1075,19 @@ def build_parser(description=None):
     sp.add_argument("--follow", action="append", help="switch to this input where read")
     sp.add_argument("--stop", action="append", help="end the chain at this signal")
     sp.add_argument("--max-stages", dest="max_stages", type=int, default=8)
+    sp = add(
+        "sva",
+        [fcommon],
+        help="an assertion (full name or a unique suffix): its clock, disable iff and property, "
+        "and its signals sampled on its clock (@T: from -8cyc to +1cyc)",
+    )
+    sp.add_argument("name", metavar="ASSERTION")
+    sp = add(
+        "state",
+        [fcommon],
+        help="state machines, counters and pointers under SCOPE (every level): value at @T (default: the end)",
+    )
+    sp.add_argument("scope")
     sp = add(
         "rc",
         [common, kdb, tbn],

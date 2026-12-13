@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 5
+FORMAT = 6
 
 
 def find_slang():
@@ -207,6 +207,7 @@ class Index(object):
         self._asserts = []    # labeled concurrent assertions (dicts, see assertion())
         self._cps = {}        # "file:line|name" -> coverpoint dict
         self._fsm = {}        # state register -> {"reset", "states", "trans"}
+        self._idx = set()     # signals used inside a select: as an array index or a slice bound
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -334,6 +335,10 @@ class Index(object):
         return {"reset": f["reset"], "states": list(f["states"]),
                 "trans": [tuple(t) for t in f["trans"]]} if f else None
 
+    def is_index(self, name):
+        """name is used inside a select somewhere (mem[wp], arr[rd_ptr[1:0]])."""
+        return (self.known(name) or base(name)) in self._idx
+
     def conditions(self, loc):
         """What must hold for the statement at loc to run: the enclosing
         conditions, outermost first ('!(c)' in an else, 'sel == L' in a case
@@ -358,7 +363,7 @@ class Index(object):
                 "dims": self._dims, "params": self._params,
                 "pruned_in": sorted(list(x) for x in self._pruned_in),
                 "const": self._const, "conds": self._conds,
-                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm}
+                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx)}
 
     @classmethod
     def from_json(cls, d):
@@ -381,6 +386,7 @@ class Index(object):
         ix._asserts = [dict(a, clock=tuple(a["clock"]) if a["clock"] else None) for a in d["asserts"]]
         ix._cps = d["cps"]
         ix._fsm = d["fsm"]
+        ix._idx = set(d["idx"])
         return ix
 
 
@@ -525,7 +531,10 @@ class _Builder(object):
         if k in _SEL:
             b = e
             while isinstance(b, dict) and b.get("kind") in _SEL:
-                self.reads([b.get("selector"), b.get("left"), b.get("right")], side, side)
+                tmp = []
+                self.reads([b.get("selector"), b.get("left"), b.get("right")], tmp, tmp)
+                self.ix._idx.update(base(x) for x in tmp)
+                side.extend(x for x in tmp if x not in side)
                 b = b.get("value")
             if isinstance(b, dict) and b.get("kind") in ("NamedValue", "HierarchicalValue") and self.sym(b):
                 r = self.sym(b) + self.selects(e)
@@ -578,7 +587,10 @@ class _Builder(object):
             if s and s not in out:
                 out.append(s)
         elif k in _SEL:
-            self.reads([e.get("selector"), e.get("left"), e.get("right")], side, side)
+            tmp = []
+            self.reads([e.get("selector"), e.get("left"), e.get("right")], tmp, tmp)
+            self.ix._idx.update(base(x) for x in tmp)
+            side.extend(x for x in tmp if x not in side)
             self.targets(e.get("value"), out, side)
         elif k == "MemberAccess":
             self.targets(e.get("value"), out, side)

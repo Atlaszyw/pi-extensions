@@ -386,6 +386,11 @@ class TestIndex(unittest.TestCase):
         self.assertIsNone(self.ix.fsm("top.cnt"))
         self.assertIsNone(self.ix.fsm("top.lut"))
 
+    def test_is_index(self):
+        self.assertTrue(self.ix.is_index("top.wp"))   # mem[wp] <= din
+        self.assertTrue(self.ix.is_index("top.rp"))   # assign mo = mem[rp]
+        self.assertFalse(self.ix.is_index("top.din"))
+
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
         self.assertEqual(self.ix.drivers("top.nope"), [])

@@ -72,6 +72,8 @@ DESCRIBE = {
     "fsdb_path": "Static register path upstream of a signal (stage = register count), from the design.",
     "fsdb_timeline": "One upstream chain of a signal's value at `at`: per stage the value, when it was produced, the inputs then, and cycles from `at`.",
     "fsdb_errors": "UVM/SVA errors of a run.log, their counts, and the DUT signals they name.",
+    "fsdb_sva": "One assertion (the id of an fsdb_errors SVA row, or a unique suffix): its clock, disable iff and property, and every signal it reads sampled on its clock around `at` (-8cyc..+1cyc).",
+    "fsdb_state": "State machines, counters and pointers under a scope with their values at `at` (default: the end): what a hang is stuck in.",
     "fsdb_daemon": "The background server fsdb_* and cov_* calls share, which holds one Verdi license while it lives: status (time until it exits), or stop to free the license now.",
     "cov_tests": "The tests (-cm_name of each run) in a coverage database (simv.vdb).",
     "cov_summary": "Covered/coverable per metric.",

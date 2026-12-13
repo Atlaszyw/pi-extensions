@@ -172,6 +172,29 @@ X=$($Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | grep -v '^#')
 [ "$(printf '%s\n' "$X" | tail -1 | awk -F'\t' '{print $NF}')" = "no-reset" ] && pass || { fail "xtrace cause no-reset"; printf '%s\n' "$X" | sed 's/^/  got:  /'; }
 [ "$($Q xtrace $F --kdb $K fixture.arr_out @50ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "tb-driven" ] && pass || fail "xtrace cause tb-driven"
 [ "$(FSDBQ_ENGINE=kdb $Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "-" ] && pass || fail "kdb: xtrace cause is -"
+# sva: an assertion's clock, disable iff and signals, sampled on its clock
+if [ -n "$CASES" ]; then
+  C6=$CASES/case_f06/novas.fsdb
+  SV=$($Q sva $C6 tb_top.a_out_hold @255000ps 2>/dev/null)
+  printf '%s\n' "$SV" | grep -qP "^# assertion tb_top.a_out_hold assert \S*tb/tb_top.sv:28$" && pass || { fail "sva assertion line"; printf '%s\n' "$SV" | head -8 | sed 's/^/  got:  /'; }
+  printf '%s\n' "$SV" | grep -qx "# clock posedge tb_top.clk" && pass || fail "sva clock"
+  printf '%s\n' "$SV" | grep -qx "# disable iff !vif.rst_n" && pass || fail "sva disable"
+  printf '%s\n' "$SV" | grep -q "^# property vif.out_valid && !vif.out_ready |=> " && pass || fail "sva property"
+  H=$(printf '%s\n' "$SV" | grep -v '^#' | head -1)
+  for c in edge time rel tb_top.vif.out_valid tb_top.vif.out_ready tb_top.vif.out_data tb_top.vif.rst_n; do
+    printf '%s\n' "$H" | tr '\t' '\n' | grep -qx "$c" && pass || fail "sva column $c"; done
+  [ "$(printf '%s\n' "$SV" | grep -v '^#' | tail -n +2 | wc -l)" -ge 9 ] && pass || fail "sva window -8cyc..+1cyc"
+  expect_row "sva by suffix" "# clock posedge tb_top.clk" $Q sva $C6 a_out_hold @255000ps
+  expect_exit "sva unknown" 2 $Q sva $C6 a_nope @255000ps
+  expect_exit "sva needs slang" 3 env FSDBQ_ENGINE=kdb $Q sva $C6 a_out_hold @255000ps
+  ST=$($Q state $C6 tb_top.dut @255000ps 2>/dev/null)
+  printf '%s\n' "$ST" | grep -qP "^tb_top.dut.wr_ptr\tpointer\t" && pass || { fail "state pointer"; printf '%s\n' "$ST" | sed 's/^/  got:  /'; }
+fi
+# state: state machines, counters and pointers under a scope at a time
+ST=$($Q state $F fixture 2>/dev/null)
+printf '%s\n' "$ST" | grep -v '^#' | head -1 | grep -qx $'signal\tkind\tlast_change\trel\tvalue' && pass || { fail "state header"; printf '%s\n' "$ST" | sed 's/^/  got:  /'; }
+printf '%s\n' "$ST" | grep -qP "^fixture.cnt\tcounter\t" && pass || fail "state counter"
+expect_exit "state needs slang" 3 env FSDBQ_ENGINE=kdb $Q state $F fixture
 E=$($Q drivers $F --kdb /nonexistent fixture.u_sub.y 2>&1 >/dev/null)
 printf '%s\n' "$E" | grep -q "slang: no vcs_rebuild" && printf '%s\n' "$E" | grep -q "KDB: " && pass || { fail "exit 3 names both reasons"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 

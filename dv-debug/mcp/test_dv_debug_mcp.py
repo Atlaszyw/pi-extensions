@@ -153,7 +153,7 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 34)
+        self.assertEqual(len(tools), 36)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
         # fsdbq's exit meanings are fsdbq_core's (2-4; 1 says "call" for a tool call)
         core = load("fsdbq_core", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
