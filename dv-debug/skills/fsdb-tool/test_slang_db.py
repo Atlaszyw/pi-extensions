@@ -367,6 +367,10 @@ class TestIndex(unittest.TestCase):
         self.assertIsNone(self.ix.assertion("nope"))
         self.assertIn("top.a_req", [x["name"] for x in self.ix.assertions()])
 
+    def test_assertion_action_blocks_are_walked(self):
+        self.assertIn(mark("a_act"), [r[1] for r in self.rows("loads", "top.x")])
+        self.assertIsNotNone(self.ix.assertion("a_act"))
+
     def test_coverpoint(self):
         c = self.ix.coverpoint(mark("cp_mode"), "cp_mode")
         self.assertEqual(c["expr"], "sel")

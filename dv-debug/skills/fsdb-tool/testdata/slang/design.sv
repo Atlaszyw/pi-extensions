@@ -142,6 +142,7 @@ module top;
       DONE: st <= IDLE;                                // L:fsm_done
     endcase
   a_req: assert property (@(posedge clk) disable iff (!rst_n) req |-> ##[1:2] st == BUSY);  // L:a_req
+  a_act: assert property (@(posedge clk) req |-> en) else chk(x);  // L:a_act
   covergroup cg @(posedge clk);
     cp_mode: coverpoint sel iff (en) { bins lo = {0, 1}; bins hi = {[2:3]}; }  // L:cp_mode
   endgroup

@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 7
+FORMAT = 8
 
 
 def find_slang():
@@ -829,7 +829,7 @@ class _Builder(object):
             return
         if k == "Block" and (s.get("body") or {}).get("kind") == "ConcurrentAssertion" and s.get("block"):
             self.assertion(s["body"], s["block"].split(" ", 1)[-1])
-            return
+            # and on: the action blocks (else `uvm_error(...)) read signals too
         if k == "ProceduralAssign":  # force x = e; / assign x = e; in a process
             a = s.get("assignment") or {}
             if a.get("kind") == "Assignment":
