@@ -43,7 +43,7 @@
   - `applyEdits(original: string, edits: readonly { oldText: string; newText: string }[]): string | undefined`：先把原文和各段换行统一成 LF；每段 oldText 在原文里恰好出现一次且互不重叠，才按原文位置替换；否则返回 undefined
   - `addedComments(before: string | undefined, after: string, syntax: CommentSyntax): CommentLine[]`：`after` 的注释行数不超过 `before`（undefined 算 0 行）时返回 `[]`；否则返回 `after` 的注释行按 `comment` 文字对 `before` 做多重集合相减后的剩余部分，保持行号顺序
   - `type Change = { kind: "edit"; edits: readonly { oldText: string; newText: string }[] } | { kind: "write"; content: string }`
-  - `judgeChange(path: string, original: string | undefined, change: Change): CommentLine[]`：不是代码文件时返回 `[]`。write：`addedComments(original, content)`。edit：`applyEdits` 成功时比较整篇；失败或没有原文时，退回到把各段 oldText、newText 分别用 `"\n"` 连接后比较
+  - `judgeChange(path: string, original: string | undefined, change: Change): CommentLine[]`：不是代码文件时返回 `[]`。write：`addedComments(original, content)`。edit：没有原文时返回 `[]`（pi 自己会报错）；`applyEdits` 成功时比较整篇；失败时退回到把各段 oldText、newText 分别用 `"\n"` 连接后比较
 
 语言表（扩展名都是小写，文件名精确匹配）：
 
