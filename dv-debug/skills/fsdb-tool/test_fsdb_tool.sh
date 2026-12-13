@@ -147,6 +147,31 @@ if [ "${FSDBQ_DAEMON:-1}" != 0 ]; then
   [ "$(wc -l < $FK/runs)" -eq 1 ] && pass || fail "failed slang is not rerun per command ($(wc -l < $FK/runs) runs)"
 fi
 rm -rf $FK
+# exit 2 says why a name is missing: in the design but not dumped, or a parameter
+NK=$(mktemp -d); mkdir -p $NK/simv.daidir
+sed 's/^module fixture;/module fixture;\n  logic extra;/' $FIX/fixture.sv > $NK/fx.sv
+printf "vcs 'fx.sv' '-o' 'simv'\n" > $NK/simv.daidir/vcs_rebuild; printf 'cd %s\n' $NK > $NK/simv.daidir/.elabcomCmd
+E=$($Q value $F fixture.extra @10ns --kdb $NK/simv.daidir 2>&1 >/dev/null)
+printf '%s\n' "$E" | grep -q "^# note: fixture.extra is in the design but not in the FSDB" && pass || { fail "not dumped is noted"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
+rm -rf $NK
+$Q value $F fixture.nope @10ns 2>&1 >/dev/null | grep -q "in the design" && fail "a typo is not 'in the design'" || pass
+expect_exit "a name not in the FSDB is still exit 2" 2 $Q value $F fixture.nope @10ns
+if [ -n "$CASES" ]; then
+  E=$($Q value $CASES/case_5c7/novas.fsdb 'tb_top.dut.g_lane[0].u_lane.LAT' @10ns 2>&1 >/dev/null)
+  printf '%s\n' "$E" | grep -qx "# note: tb_top.dut.g_lane\[0\].u_lane.LAT is a parameter: 1" && pass || { fail "parameter noted"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
+fi
+# --clk inferred from the register when omitted
+A=$($Q timeline $F fixture.p3 @100ns 2>/dev/null | grep -v '^# note: --clk '); B=$($Q timeline $F fixture.p3 @100ns --clk fixture.clk 2>/dev/null)
+[ -n "$A" ] && [ "$A" = "$B" ] && pass || fail "timeline without --clk = with the register's clock"
+$Q timeline $F fixture.p3 @100ns 2>/dev/null | grep -qx "# note: --clk fixture.clk (the clock of fixture.p2)" && pass || fail "inferred clock noted"
+$Q sample $F fixture.cnt -e 30ns 2>/dev/null | grep -qx "# note: --clk fixture.clk (the clock of fixture.cnt)" && pass || fail "sample infers --clk"
+expect_exit "hs: nothing to infer from (valid set by the testbench)" 1 $Q hs $F --valid fixture.valid --ready fixture.ready
+# xtrace says why a source holds X
+X=$($Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | grep -v '^#')
+[ "$(printf '%s\n' "$X" | head -1 | awk -F'\t' '{print $NF}')" = "cause" ] && pass || fail "xtrace header ends with cause"
+[ "$(printf '%s\n' "$X" | tail -1 | awk -F'\t' '{print $NF}')" = "no-reset" ] && pass || { fail "xtrace cause no-reset"; printf '%s\n' "$X" | sed 's/^/  got:  /'; }
+[ "$($Q xtrace $F --kdb $K fixture.arr_out @50ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "tb-driven" ] && pass || fail "xtrace cause tb-driven"
+[ "$(FSDBQ_ENGINE=kdb $Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "-" ] && pass || fail "kdb: xtrace cause is -"
 E=$($Q drivers $F --kdb /nonexistent fixture.u_sub.y 2>&1 >/dev/null)
 printf '%s\n' "$E" | grep -q "slang: no vcs_rebuild" && printf '%s\n' "$E" | grep -q "KDB: " && pass || { fail "exit 3 names both reasons"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 
@@ -262,8 +287,8 @@ $Q drivers $F fixture.p2 --frobnicate 2>&1 | grep -q '^usage: fsdbq drivers ' &&
 $Q drivers $F fixture.p2 --frobnicate 2>&1 | grep -qE '\{info,|usage: fsdbq \[-h\]' && fail "top-level usage printed" || pass
 expect_exit "near option" 1 $Q timeline $F fixture.p3 @100ns --clk fixture.clk --folow fixture.en2
 $Q timeline $F fixture.p3 @100ns --clk fixture.clk --folow fixture.en2 2>&1 | grep -qE '^did you mean: --follow( |$)' && pass || fail "near option lists --follow first"
-expect_exit "missing --clk is usage" 1 $Q timeline $F fixture.p3 @100ns
-$Q timeline $F fixture.p3 @100ns 2>&1 | grep -q '^usage: fsdbq timeline ' && pass || fail "missing --clk prints timeline usage"
+expect_exit "missing --clk is usage (kdb: nothing to infer it from)" 1 env FSDBQ_ENGINE=kdb $Q timeline $F fixture.p3 @100ns
+FSDBQ_ENGINE=kdb $Q timeline $F fixture.p3 @100ns 2>&1 | grep -q '^usage: fsdbq timeline ' && pass || fail "missing --clk prints timeline usage"
 expect_err "not found" 2 "fsdbq value: error: signal not found: fixture.cnnt" $Q value $F fixture.cnnt @10ns
 $Q value $F fixture.cnnt @10ns 2>&1 | grep -qE '^did you mean: fixture.cnt( |$)' && pass || fail "not found: near names on one line"
 expect_err "no such FSDB" 1 "fsdbq info: error: no such FSDB: /nonexistent.fsdb" $Q info /nonexistent.fsdb
@@ -337,7 +362,7 @@ expect_row "hs plain key"     $'transfers\t5'                        $Q hs $F $H
 expect_row "last-activity default anchor" '# at 160000ps'           $Q last-activity $F fixture
 expect_row "last-activity cyc" $'fixture.rst_n\t12000ps\t-15cyc\t1' $Q last-activity $F fixture --clk fixture.clk
 expect_row "last-activity @T"  $'fixture.cnt\t95000ps\t0cyc\t8\'h09' $Q last-activity $F fixture @100ns --clk fixture.clk
-expect_row "xtrace rel header" $'depth\tsignal\tchanged\trel\tfile:line' $Q xtrace $F fixture.xreg @80ns
+expect_row "xtrace rel header" $'depth\tsignal\tchanged\trel\tfile:line\tcause' $Q xtrace $F fixture.xreg @80ns
 expect_row "sample rel"       $'2\t25000ps\t-7cyc\t8\'h01' $Q sample $F --clk fixture.clk -e 30ns fixture.cnt @100ns
 expect_row "fanin rel"        $'25000ps\t-7cyc\tfixture.p1\t8\'h22\tdata\t'"$(cd /tmp; echo $FIX)/fixture.sv:$L2" bash -c "cd /tmp && $Q fanin $F --kdb $K fixture.p2 @100ns -b 0 -e 100ns --clk fixture.clk"
 expect_row "find rel"         $'40000ps\t-60000ps\t8\'h5a' $Q find $F fixture.xreg --eq 5a @100ns
@@ -387,7 +412,7 @@ expect_row "ignores --max" '# note: info ignores --max'     $Q info $F --max 5
 expect_row "value ignores -b" '# note: value ignores -b'   $Q value $F fixture.cnt @100ns -b 10ns
 expect_row "ignored still answers" $'fixture.cnt\t8\'h09'  $Q value $F fixture.cnt @100ns -b 10ns
 expect_row "drivers ignores @T" '# note: drivers ignores --at' $Q drivers $F fixture.p2 @10ns
-expect_err "sample needs --clk" 1 "fsdbq sample: error: sample needs --clk" $Q sample $F fixture.cnt
+expect_err "sample needs --clk (kdb: nothing to infer it from)" 1 "fsdbq sample: error: sample needs --clk" env FSDBQ_ENGINE=kdb $Q sample $F fixture.cnt
 expect_err "hs needs --clk" 1 "fsdbq hs: error: hs needs --clk" $Q hs $F --valid fixture.valid --ready fixture.ready
 $Q drivers -h 2>/dev/null | grep -q '^  fsdbq drivers F ' && pass || fail "-h examples"
 expect_err "unknown option still an error" 1 "fsdbq drivers: error: --follow belongs to timeline" $Q drivers $F fixture.p2 --follow fixture.p1

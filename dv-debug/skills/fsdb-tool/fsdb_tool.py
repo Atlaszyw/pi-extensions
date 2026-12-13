@@ -174,9 +174,28 @@ def die_not_found(f, name, what="signal"):
     tops = [s.full_name() for s in f.top_scope_list() or []]
     if "$object_root" in tops and name.split(".", 1)[0] not in [t for t in tops if not t.startswith("$")]:
         core.note("not an RTL name; class object fields (UVM paths included) are read by objq")
+    if what == "signal":
+        _design_note(f, name)
     pool = all_sig_names(f) if what == "signal" else [s.full_name() for s in iter_scopes(f, None, None)]
     near = difflib.get_close_matches(name, pool, n=5, cutoff=0.5)
     raise QError(EXIT_NOT_FOUND, "%s not found: %s" % (what, name), near=near)
+
+
+def _design_note(f, name):
+    """A name the FSDB lacks but slang's index has: not dumped, or a
+    parameter (with its value). Quiet when there is no slang index."""
+    a = _DESIGN.get("args")
+    if a is None or os.environ.get("FSDBQ_ENGINE", "auto") == "kdb":
+        return
+    try:
+        ix = _slang_design(_daidir(a), [s.full_name() for s in (f.top_scope_list() or [])]).ix
+    except slang_db.SlangUnavailable:
+        return
+    n = _vec_base(name)
+    if ix.param(n) is not None:
+        core.note("%s is a parameter: %s" % (n, ix.param(n)))
+    elif n in ix.names:
+        core.note("%s is in the design but not in the FSDB (not dumped: preparing-dumps.md)" % n)
 
 
 _SEL = re.compile(r"^(.*)\[(\d+)(?::(\d+))?\]$")
@@ -385,6 +404,63 @@ class NpiEdges(object):
         return out
 
 
+def _need_clk(f, a, names):
+    """--clk, else the clock of the first name's register (or of the nearest
+    register up to 3 levels upstream) from slang's index, noted; without one
+    the usage error as before."""
+    if getattr(a, "clk", None):
+        return
+    c = _infer_clk(f, a, names)
+    if c is None:
+        core.need_clk(a)
+    a.clk = c
+
+
+def _infer_clk(f, a, names):
+    if os.environ.get("FSDBQ_ENGINE", "auto") == "kdb":
+        return None
+    try:
+        d = load_design(a, f)
+    except QError:
+        return None
+    if not isinstance(d, SlangDesign):
+        return None
+    ix, seen, frontier = d.ix, set(), [slang_db.base(n) for n in names]
+    for _ in range(4):
+        nxt = []
+        for n in frontier:
+            if n in seen:
+                continue
+            seen.add(n)
+            c = ix.clock(n)
+            if c:
+                clk = _clock_source(ix, c[1])
+                if resolve_sig(f, clk) is not None:
+                    core.note("--clk %s (the clock of %s)" % (clk, n))
+                    return clk
+            for r in ix.drivers(n):
+                if r[0] in ("data", "port"):
+                    nxt += [slang_db.base(x) for x in r[3].split(",") if x]
+        frontier = nxt
+    return None
+
+
+def _clock_source(ix, clk):
+    """A clock port followed up to the net that feeds it (u_arb.clk ->
+    tb_top.clk), so the note names the clock the testbench drives."""
+    seen = set([clk])
+    while True:
+        rows = ix.drivers(clk)
+        ports = [r for r in rows if r[0] == "port" and r[3]]
+        if len(ports) != 1 or any(r[0] == "data" for r in rows):
+            return clk
+        nxt = slang_db.base(ports[0][3])
+        if nxt in seen:
+            return clk
+        seen.add(nxt)
+        clk = nxt
+
+
 def _edges(f, a):
     """NpiEdges of the --clk signal when given (cyc terms), else None."""
     return NpiEdges(open_sig(f, a.clk)) if getattr(a, "clk", None) else None
@@ -452,7 +528,7 @@ class Prober(object):
 
 
 def cmd_sample(f, clk, a):
-    core.need_clk(a)
+    _need_clk(f, a, a.sigs)
     clock = _edges(f, a)
     sigs = [open_sig(f, n) for n in a.sigs]
     when = When(a.when) if a.when else None
@@ -584,7 +660,7 @@ def cmd_last_activity(f, clk, a):
 
 
 def cmd_hs(f, clk, a):
-    core.need_clk(a)
+    _need_clk(f, a, [a.valid])
     clock = _edges(f, a)
     valid, ready = (open_sig(f, n) for n in (a.valid, a.ready))
     anchor, b, e = core.times(f, clk, a, clock)
@@ -1039,11 +1115,11 @@ def cmd_xtrace(f, clk, a):
                         nxt.append((rn, hit, loc))
         row = [name, tc]
         if not nxt:
-            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
+            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [rel_loc(best_loc, _cwd()), _x_cause(d, name)])
         elif depth >= a.depth:
-            sources.append(["SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
+            sources.append(["SOURCE?"] + row + [rel_loc(best_loc, _cwd()), "-"])
         else:
-            chain.append([depth] + row + [rel_loc(nxt[0][2], _cwd())])
+            chain.append([depth] + row + [rel_loc(nxt[0][2], _cwd()), "-"])
             for rn, hit, _ in nxt:
                 if rn not in seen:
                     visit(rn, hit, depth + 1)
@@ -1053,10 +1129,35 @@ def cmd_xtrace(f, clk, a):
     rows = chain + sources
     rel = core.Rel(clk, a, t, cs, min([r[2] for r in rows] + [t]), t)
     emit(
-        ["depth", "signal"] + rel.cols("changed") + ["file:line"],
-        ([r[0], r[1]] + rel.tcells(r[2]) + [r[3]] for r in rows),
+        ["depth", "signal"] + rel.cols("changed") + ["file:line", "cause"],
+        ([r[0], r[1]] + rel.tcells(r[2]) + [r[3], r[4]] for r in rows),
         a.max,
     )
+
+
+def _x_cause(d, name):
+    """Why a source holds X, from slang's index: no-driver, tied <c>,
+    tb-driven (written only in initial blocks), multi-driver (two or more
+    processes), no-reset (a register without a reset and no constant
+    assignment); '-' when none applies or the KDB answers."""
+    if not isinstance(d, SlangDesign) or not d.known(name):
+        return "-"
+    ix, n = d.ix, _vec_base(name)
+    t = ix.tied(n)
+    if t:
+        return "tied %s" % t
+    data = [r for r in ix.drivers(n) if r[0] == "data"]
+    if not data:
+        return "no-driver"
+    procs = [ix.proc(r[1]) or ("?", r[1]) for r in data]
+    kinds = set(p[0] for p in procs)
+    if kinds <= set(["initial", "init"]):
+        return "tb-driven"
+    if len(set(p[1] for p in procs if p[0] not in ("initial", "init"))) > 1:
+        return "multi-driver"
+    if ix.clock(n) and not ix.reset(n) and all(r[3] for r in data):
+        return "no-reset"
+    return "-"
 
 
 def _split_reads(reads):
@@ -1395,7 +1496,7 @@ def cmd_path(f, clk, a):
 def cmd_timeline(f, clk, a):
     open_sig(f, a.sig)
     core.need_at(a)
-    core.need_clk(a)
+    _need_clk(f, a, [a.sig])
     edges = _edges(f, a)
     for n in (a.follow or []) + (a.stop or []):
         open_sig(f, n)
@@ -2003,6 +2104,7 @@ def _run(argv, sess):
     if moved is not None:
         raise moved
     fn = CMDS[a.cmd]
+    _DESIGN["args"] = a
     for opt in core.ignored(a):
         core.note("%s ignores %s" % (a.cmd, opt))
     base = os.environ.get("FSDBQ_CWD", os.getcwd())

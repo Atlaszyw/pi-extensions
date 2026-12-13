@@ -765,7 +765,7 @@ COLS = {
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "fanin": ["time", "rel", "signal", "value", "role", "file:line"],
-    "xtrace": ["depth", "signal", "changed", "rel", "file:line"],
+    "xtrace": ["depth", "signal", "changed", "rel", "file:line", "cause"],
     "path": ["stage", "kind", "signal", "file:line", "statement", "ctrl"],
     "timeline": [
         "stage",
@@ -829,18 +829,18 @@ USAGE = {
     "sigs": "fsdbq sigs FSDB SCOPE [--grep TEXT | --re REGEX] [--depth N] [--max N]",
     "value": "fsdbq value FSDB SIG... @T [--clk C] [--bin] [--max N]",
     "changes": "fsdbq changes FSDB SIG... [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
-    "sample": "fsdbq sample FSDB --clk C SIG... [@T] [--post] [--when EXPR] [-b T] [-e T] [--rel cyc|time|none] [--bin] [--max N]",
+    "sample": "fsdbq sample FSDB [--clk C] SIG... [@T] [--post] [--when EXPR] [-b T] [-e T] [--rel cyc|time|none] [--bin] [--max N]",
     "find": "fsdbq find FSDB SIG (--eq V | --x) [@T] [--all] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
     "xscan": "fsdbq xscan FSDB SCOPE @T [--clk C] [--rel cyc|time|none] [--depth N] [--bin] [--max N]",
     "last-activity": "fsdbq last-activity FSDB SCOPE [@T] [--depth N | --recursive] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
-    "hs": "fsdbq hs FSDB --clk C --valid V --ready R [@T] [-b T] [-e T] [--rel cyc|time|none]",
+    "hs": "fsdbq hs FSDB [--clk C] --valid V --ready R [@T] [-b T] [-e T] [--rel cyc|time|none]",
     "objs": "fsdbq objs ...  (removed: objq reads class objects, see the fsdb-class-objects skill)",
     "drivers": "fsdbq drivers FSDB SIG... [--kdb DIR] [--max N]",
     "loads": "fsdbq loads FSDB SIG... [--kdb DIR] [--max N]",
     "fanin": "fsdbq fanin FSDB SIG [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "xtrace": "fsdbq xtrace FSDB SIG @T [--clk C] [--rel cyc|time|none] [--depth N] [--kdb DIR] [--max N]",
     "path": "fsdbq path FSDB SIG [--to SIG] [--max-stages N] [--kdb DIR] [--max N]",
-    "timeline": "fsdbq timeline FSDB SIG @T --clk C [--follow SIG]... [--stop SIG]... "
+    "timeline": "fsdbq timeline FSDB SIG @T [--clk C] [--follow SIG]... [--stop SIG]... "
     "[--max-stages N] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "rc": "fsdbq rc ...  (removed: fsdbrc writes the signal.rc, see the fsdb-rc skill)",
     "errors": "fsdbq errors LOG [--fsdb FSDB] [--kdb DIR] [--tb TB] [--vif VIF] [--dut DUT] [--first N]",
@@ -954,7 +954,8 @@ def build_parser(description=None):
     fcommon.add_argument("fsdb", help="FSDB file")
     fcommon.add_argument("--max", type=int, default=200, help="max data rows (0 = unlimited, default 200)")
     fcommon.add_argument("--bin", dest="radix", action="store_const", const="bin", default="hex", help="binary values")
-    fcommon.add_argument("--clk", help="clock: sample/hs/timeline edges, cyc terms, the rel column")
+    fcommon.add_argument("--clk", help="clock: sample/hs/timeline edges, cyc terms, the rel column "
+                         "(sample/hs/timeline: default the clock of the signal's register, from the design)")
     fcommon.add_argument("--at", metavar="T", help="the time (same as @T)")
     fcommon.add_argument("-b", help="window begin (e.g. 100ns; with @T, +/- is relative to it)")
     fcommon.add_argument("-e", help="window end")
