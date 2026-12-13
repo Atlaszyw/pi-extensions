@@ -27,7 +27,7 @@ and keep what step 5 reads: `errors … | tee $O/err.tsv`, each `timeline … | 
    fsdb_sigs scope=tb_top.dut depth=0
    ```
    and `wc -l rtl/* tb/*` in DIR. Anchor = error row 1 (`time` = T). Pass `at=<T> clk=tb_top.clk`
-   to every window tool (`fsdb_changes`, `fsdb_find`, `fsdb_sample`, `fsdb_fanin`, `fsdb_hs`): its `rel`
+   to every window tool (`timeline`, `sample` and `hs` find the clock themselves when it is left out) (`fsdb_changes`, `fsdb_find`, `fsdb_sample`, `fsdb_fanin`, `fsdb_hs`): its `rel`
    column says how many cycles before the error each row is. Symptom = the block-3 `dut_signal`
    its message names. The message picks the playbook (Read from this skill's directory — the folder
    holding this `SKILL.md`): MISMATCH `mismatch.md`, TIMEOUT/hang `hang.md`, X/Z `xprop.md`,

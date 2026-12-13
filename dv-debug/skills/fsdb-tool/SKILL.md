@@ -82,10 +82,12 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 | Which RTL line drives sig (file:line) | `drivers F sig` (several: `drivers F sigA sigB`) |
 | Which RTL lines read sig | `loads F sig` |
 | Which signals drive sig, and how each changed in a window | `fanin F sig -b 1us -e 2us` |
-| Follow an X back to its source | `xtrace F sig @T` (`--depth N`, default 20) |
+| Follow an X back to its source, and why it holds X | `xtrace F sig @T` (`--depth N`, default 20); the `cause` column of the SOURCE row: `no-driver`, `tied <const>`, `tb-driven`, `multi-driver`, `no-reset` |
 | Errors in run.log, their counts, and the DUT signals they name | `errors run.log` (`--vif`/`--dut` if not `tb_top.vif`/`tb_top.dut`; `\| tee $O/err.tsv` for fsdbrc) |
 | Static register path upstream of sig (stage = register count) | `path F sig` (`--to SIG` for the count) |
 | One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @T --clk C` (`--follow X`, `--stop X`) |
+| An assertion that failed: its clock, disable iff, property and every signal it reads, sampled | `sva F tb_top.a_out_hold @T` (the `id` of an `errors` SVA row, or a unique suffix; window `-8cyc`..`+1cyc`) |
+| What a hang is stuck in: state machines, counters, pointers under a scope | `state F tb_top.dut @T` (columns `signal kind last_change rel value`; `kind` `fsm`/`pointer`/`counter`) |
 | Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
 | Value of a class variable (UVM component member, transaction field) | the fsdb-class-objects skill (`obj_*` tools / `objq`, no license) |
 
@@ -126,6 +128,14 @@ itself (`target`), every change merged in time order, drivers before sig at the 
 row per signal is its value at `-b`. An array read lists its index and every element. To go one
 level further, run `fanin` on a driver. For a register, the value written at edge t comes from
 the driver rows *before* t, not from driver rows stamped t (those feed the next edge).
+
+`--clk` may be left out of `timeline`, `sample` and `hs`: fsdbq takes the clock of the signal's register
+(of the nearest register upstream for logic) from the design and says so,
+`# note: --clk <clk> (the clock of <register>)`; without a design (or with the KDB) it
+stays a usage error. A name that is not in the FSDB (exit 2) gets
+`# note: <name> is in the design but not in the FSDB …` (not dumped) or
+`# note: <name> is a parameter: <value>`. `sva`, `state` and the `cause` column need slang's
+index (with `FSDBQ_ENGINE=kdb`, `sva`/`state` exit 3 and `cause` is `-`).
 
 `timeline`: `produced` = when that stage's current value was written (its last change at or
 before the probe time); `produced_rel` = cycles from @T to that write; `inputs@produce` = the

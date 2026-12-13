@@ -83,3 +83,16 @@ vdb 条目实测格式（covfix）：每个洞有 `instance file line group item
 - THU `test_covq.sh`：covfix 上 `why` 的期望（`tied` 的 tgl、g[0] 里 `en` 接 0 的 line/branch/tgl 为 static；`mode == 3'd7` 为 needs；断言、covergroup 的 needs 文本）。
 - objq：用临时 daidir（`vcs_rebuild` 指向 testdata 的源码）测 `writers`。
 - `test_skill_docs.py`、MCP 测试（38 个工具）、THU 一致性测试保持通过。
+
+## 实现中的调整（2026-12-13）
+
+- slang 的多 scope 输出是用逗号分隔的多个 JSON 值（没有方括号）；按这个格式读。
+- 不再用 `--ast-json-detailed-types`：类型保持字符串，`dims()` 从中解析解包维度（AST 也小了约 50%）。
+- `conditions()` 给的是"要满足什么"：`c`、`!(c)`、`sel == L`、`sel in {…}`、`sel: default`，而不是 `if (...) ...`。
+- 索引另加 `is_index`（state 判断指针）、`condition_at`/`cond_value`/`unreachable`/`own_drivers`（covq why 的可达性判断，放在 slang_db 里本机测试）。
+- 状态机的状态名取自 case 标签和赋的常量；只索引带标签的并发断言；coverpoint 表达式取自它所在的那一行源码。
+- xtrace 的原因名是 `no-driver`（不是 `undriven`）；推断出的时钟沿时钟端口一直追到驱动它的网线。
+- `state` 的列是 `signal kind last_change rel value`（与 last-activity 一致）。
+- covq why 的 `static` 只来自四种证明：常量条件、条件里单个被接死的信号、被接死的 toggle、只在不可达条件下被写的信号，以及从复位到不了的状态机状态；值域类的（`cnt == 3` 永远不成立）仍是 needs。
+- objq writers 接受 FSDB 里没有、但类里声明了的字段（队列）。
+- MCP 工具数在各任务里逐步更新（36、37、38）。

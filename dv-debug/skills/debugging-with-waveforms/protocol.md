@@ -1,10 +1,11 @@
 # Playbook: assertion / protocol violation
 
-1. From `errors` row 1 take the assertion name, `started=`, `time` (= failed at) and the
-   `offending` expression; block 3 maps its signals to DUT signals. Read the property: the
-   ±15-line window of the checker line `errors` printed.
-2. Tabulate the interface across the window:
-   `$Q sample $F --clk tb_top.clk <valid> <ready> <data> @<failed> -b <started>-2cyc -e <failed>+1cyc`
+1. From `errors` row 1 take the assertion name (`id`), `started=`, `time` (= failed at) and the
+   `offending` expression; block 3 maps its signals to DUT signals.
+2. Expand the assertion and tabulate its signals in one call:
+   `$Q sva $F <id> @<failed> -b <started>-2cyc -e <failed>+1cyc`
+   — the `#` lines give its clock, `disable iff` and property (no need to read the source); the
+   table samples every signal it reads on its own clock.
    Check the rule edge by edge (valid must stay high until ready; payload stable while
    valid && !ready; no valid during reset; one request in flight at a time). Name the edge
    where it breaks, the signal that broke it, and which side drives it (DUT or TB).

@@ -63,6 +63,7 @@ terms, the `rel` column.
 | Field per clock | `objq sample F --clk tb_top.clk my_sb@1.match_cnt -e 40ns` (value just before the edge) |
 | Clock table filtered by a field | `objq sample F --clk tb_top.clk --when 'my_sb@1.match_cnt == 3' my_sb@1.match_cnt` |
 | Follow a handle field | `objq value F my_sb@1.last.addr @25000ps` → `my_sb@1.last.addr (=my_item@2.addr)<TAB>8'h10` |
+| Where a field changes in the code | `objq writers F my_sb@1.match_cnt` → `class method file:line statement`: every assignment, `++`/`+=` and queue method on it in the class's methods (and its base classes'), from the design's sources (`simv.daidir` beside the FSDB, `--kdb DIR`; slang, no license). Works for queues too, which the FSDB does not hold. UVM base classes need `FSDBQ_UVM` |
 
 Handle fields hold the target object name (`my_item@2`) or `null`. Only `value` dereferences
 `a.handle.field`; `changes`/`find`/`sample` exit 1 (the command does not apply to a handle chain) with a hint — read the handle with

@@ -16,7 +16,9 @@
    place, a flag never set — and `--follow` that input (tee to `$O/tl2.tsv`). A row with
    `held N` that never ends is the stage that stopped.
 4. Read the stuck state right after the stall begins:
-   `$Q value $F <full/empty/count/credits/pointers/state regs> @<stall_begin>+3cyc --clk tb_top.clk`
+   `$Q state $F tb_top.dut @<stall_begin>+3cyc --clk tb_top.clk` lists the state machines, counters
+   and pointers with their values (and when each last changed); add `value` for full/empty/credits
+   flags it does not list.
    Look for an impossible combination (full and empty both 1, a pointer frozen, a counter that
    disagrees with the pointers, a credit count stuck at 0 with nothing in flight).
 5. Divergence = the row whose inputs are consistent but whose output keeps the interface blocked.

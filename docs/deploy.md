@@ -42,7 +42,7 @@ cd ~/pi-extensions
 然后：
 
 - 配好服务器上能用的模型 provider（仓库里不带任何 key），再用 `/compaction-model` 选一个压缩用的模型（personalize 包提供）。
-- dv-debug 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-debug: connected, 34 tools (deferred)`。
+- dv-debug 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-debug: connected, 38 tools (deferred)`。
 - 在服务器上跑行为检查器流程时，执行 `dv-debug/scripts/install-tools.sh`，把工具装到它默认用的 `~/Tools/fsdb_tool`。
 
 **以后更新**：用新文件夹替换旧的，保持路径不变，再运行一次 `./install.sh`，然后重启 pi，或在会话里执行 `/reload`。`pi list` 里已经有的包会跳过，只装新增的（`--uninstall` 也只卸掉确实装着的）；已装的包也会检查 MCP 用到的文件有没有可执行权限，缺了就补上。拷贝文件夹（zip、不带 `-p` 的 scp、有的共享盘）可能丢掉可执行位，这时 MCP server 起不来，或者调用工具时报 Permission denied。
