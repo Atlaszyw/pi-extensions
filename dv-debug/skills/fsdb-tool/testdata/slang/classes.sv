@@ -15,6 +15,13 @@ package tpkg;
       match_cnt += 0;                                    // L:c_inc
     endfunction
   endclass
+  class ext_sb;
+    int miss;
+    extern function void g();
+  endclass
+  function void ext_sb::g();
+    miss = 7;                                            // L:ext_g
+  endfunction
   class item;
     rand bit [7:0] addr;
   endclass

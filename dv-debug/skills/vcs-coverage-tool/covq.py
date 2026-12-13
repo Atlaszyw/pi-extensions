@@ -605,12 +605,16 @@ def _why(ix, lf):
         conds = ix.conditions(loc) or (at[0] + [at[1]] if at else [])
         return ("needs", " && ".join(conds)) if conds else ("-", "")
     if m in ("branch", "cond"):
-        r = ix.unreachable(inst, loc)
+        # which arm the item is cannot be told, so the branch's own condition proves nothing;
+        # only an unreachable statement around it does
+        r = ix.unreachable(inst, loc, enclosing_only=True)
         if r:
             return "static", r
         at = ix.condition_at(loc)
         if at:
-            return "needs", "on %s%s" % (at[1], " when " + " && ".join(at[0]) if at[0] else "")
+            own = ix.cond_value(inst, at[1])
+            note = "" if own is None else " (%s is always %s here: only one arm runs)" % (at[1], "true" if own else "false")
+            return "needs", "on %s%s%s" % (at[1], " when " + " && ".join(at[0]) if at[0] else "", note)
         conds = ix.conditions(loc)
         return ("needs", " && ".join(conds)) if conds else ("-", "")
     if m == "tgl":
@@ -641,7 +645,7 @@ def _why(ix, lf):
     if m == "group":
         cp = ix.coverpoint(loc, lf.group)
         if not cp:
-            return "-", ""
+            return "-", "not indexed: a cross, or a covergroup in a class or package"
         vals = cp["bins"].get(lf.item)
         if vals is None:  # automatic bins: auto[1], auto_S_ERR
             mm = re.match(r"^auto(?:\[(.+)\]|_(.+))$", lf.item)
@@ -656,7 +660,7 @@ def _why_fsm(ix, reg, item):
     if not f:
         return "-", ""
     kind, _, what = item.partition("/")
-    trans, states = f["trans"], set(f["states"])
+    trans = f["trans"]
     reach, todo = set([f["reset"]]), [f["reset"]]
     while todo:
         x = todo.pop()
@@ -664,7 +668,7 @@ def _why_fsm(ix, reg, item):
             if t[0] in (x, "default") and t[1] not in reach:
                 reach.add(t[1])
                 todo.append(t[1])
-    closed = f["reset"] is not None and all(t[1] in states for t in trans)
+    closed = ix.fsm_closed(reg)
     if kind == "states":
         if closed and what not in reach:
             return "static", "state %s is not reachable from the reset state %s" % (what, f["reset"])

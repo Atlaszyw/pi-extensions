@@ -208,8 +208,11 @@ reason() { printf '%s\n' "$WY" | awk -F'\t' -v id="$1" '$1==id{print $4}'; }
 [ -n "$(idv tgl covfix.u_dut 18 tied)" ] || fail "why: fixture lost the tied toggle holes"
 for id in $(idv tgl covfix.u_dut 18 tied); do
   [ "$(verdict $id)" = static ] && reason $id | grep -qF "1'b0" && pass || fail "why: tied toggle static ($id: $(verdict $id) $(reason $id))"; done
-for m in line branch; do for id in $(idv $m 'covfix.u_dut.g[0].u_leaf' 4); do
-  [ "$(verdict $id)" = static ] && pass || fail "why: g[0] $m 4 static ($(verdict $id) $(reason $id))"; done; done
+for id in $(idv line 'covfix.u_dut.g[0].u_leaf' 4); do
+  [ "$(verdict $id)" = static ] && pass || fail "why: g[0] line 4 static ($(verdict $id) $(reason $id))"; done
+# a branch item does not say which arm it is: needs, with the tie noted
+for id in $(idv branch 'covfix.u_dut.g[0].u_leaf' 4); do
+  [ "$(verdict $id)" = needs ] && reason $id | grep -q "always false here" && pass || fail "why: g[0] branch 4 needs, tie noted ($(verdict $id) $(reason $id))"; done
 for id in $(idv tgl 'covfix.u_dut.g[0].u_leaf' 2 en); do
   [ "$(verdict $id)" = static ] && pass || fail "why: g[0] en tied ($(verdict $id) $(reason $id))"; done
 G1=$(printf '%s\n' "$HOLES" | awk -F'\t' '$3=="covfix.u_dut.g[1].u_leaf"{print $1}')

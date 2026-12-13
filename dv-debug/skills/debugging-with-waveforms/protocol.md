@@ -4,8 +4,8 @@
    `offending` expression; block 3 maps its signals to DUT signals.
 2. Expand the assertion and tabulate its signals in one call:
    `$Q sva $F <id> @<failed> -b <started>-2cyc -e <failed>+1cyc`
-   — the `#` lines give its clock, `disable iff` and property (no need to read the source); the
-   table samples every signal it reads on its own clock.
+   — the `#` lines give its clock, `disable iff` and property (named properties, default clocking
+   and default disable included); the table samples every signal it reads on its own clock.
    Check the rule edge by edge (valid must stay high until ready; payload stable while
    valid && !ready; no valid during reset; one request in flight at a time). Name the edge
    where it breaks, the signal that broke it, and which side drives it (DUT or TB).

@@ -1935,20 +1935,7 @@ def cmd_state(f, clk, a):
 
 
 def _state_kind(ix, n):
-    """fsm (a case selects on it and assigns it), pointer (a counter used as
-    an index), counter (a register that adds to or subtracts from itself)."""
-    if ix.fsm(n):
-        return "fsm"
-    if not ix.clock(n):
-        return None
-    leaf = n.rsplit(".", 1)[-1]
-    counts = any(r[0] == "data" and n in r[3].split(",") and
-                 re.search(r"\b%s\b\s*(\+\+|--|[-+]=|<?=\s*%s\s*[-+])" % (re.escape(leaf), re.escape(leaf)), r[2])
-                 for r in ix.drivers(n))
-    if not counts:
-        return None
-    return "pointer" if ix.is_index(n) else "counter"
-
+    return ix.state_kind(n)
 
 def cmd_errors(f, clk, a):
     base = os.environ.get("FSDBQ_CWD", os.getcwd())

@@ -363,6 +363,7 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(sorted(a["reads"]), ["top.req", "top.st"])
         self.assertEqual(a["loc"], mark("a_req"))
         self.assertIn("##[1:2]", a["property"])
+        self.assertTrue(a["property"].startswith("req |->"), a["property"])  # the property alone
         self.assertEqual(self.ix.assertion("top.a_req"), a)
         self.assertIsNone(self.ix.assertion("nope"))
         self.assertIn("top.a_req", [x["name"] for x in self.ix.assertions()])
@@ -414,6 +415,8 @@ class TestIndex(unittest.TestCase):
         self.assertIn("1'b0", r)
         self.assertIsNone(self.ix.unreachable("top.gc[1].u", mark("sub_r")))
         self.assertIsNone(self.ix.unreachable("top", mark("cnt_inc")))
+        # for a branch item only what encloses the if counts, never its own condition
+        self.assertIsNone(self.ix.unreachable("top.gc[0].u", mark("sub_r"), enclosing_only=True))
 
     def test_own_drivers(self):
         own = self.ix.own_drivers("top.w0")
@@ -571,6 +574,155 @@ class TestLoad(TempDir):
 
 
 
+REVIEW_SV = r"""
+module sub (input logic clk, input logic en, input logic [1:0] m, output logic [3:0] q);
+  always_ff @(posedge clk) if (en) q <= q + 4'd1;
+endmodule
+module top;
+  logic clk, rst_n, done, req, gnt, err, flush, tz, mode, d, dis, one, a, b;
+  logic [7:0] bus;
+  assign tz = 1'b0;                                                   // L:r_tz
+  assign dis = 1'b0;
+  assign one = 1'b1;
+  assign bus = 8'h08;
+  // FSM whose target is not a constant, one written outside the case, one reset with a literal
+  typedef enum logic [1:0] {IDLE, BUSY, DONE, FL} st_e;
+  st_e s1, s2, s3;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) s1 <= IDLE;
+    else case (s1) IDLE: s1 <= BUSY; BUSY: s1 <= done ? DONE : BUSY; DONE: s1 <= IDLE; endcase
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) s2 <= IDLE;
+    else if (flush) s2 <= FL;
+    else case (s2) IDLE: s2 <= BUSY; BUSY: s2 <= IDLE; FL: s2 <= IDLE; endcase
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) s3 <= 2'b00;
+    else case (s3) IDLE: s3 <= BUSY; BUSY: s3 <= IDLE; endcase
+  // two-process FSM
+  st_e st_q, st_d;
+  always_comb begin st_d = st_q; case (st_q) IDLE: if (req) st_d = BUSY; BUSY: st_d = IDLE; endcase end
+  always_ff @(posedge clk) st_q <= st_d;
+  // ports through expressions
+  logic [3:0] q1, q2, q3, q4;
+  sub u_not (.clk(clk), .en(~dis), .m(2'd0), .q(q1));
+  sub u_cat (.clk(clk), .en(1'b1), .m({one, one}), .q(q2));
+  sub u_bit (.clk(clk), .en(bus[0]), .m(2'd0), .q(q3));
+  sub u_plain (.clk(clk), .en(dis), .m(2'd0), .q(q4));
+  // initial/init-only and non-constant drivers
+  logic vi = 1'b0;
+  logic pa;
+  initial void'($value$plusargs("PA=%d", pa));
+  logic fe;
+  function automatic logic get_en(); return a; endfunction
+  assign fe = get_en();
+  // two statements on one line under different arms
+  logic r2;
+  always_ff @(posedge clk) if (mode) if (tz) r2 <= d; else r2 <= 1'b0;   // L:r_twoarm
+  // a function argument named like a tied module signal
+  function automatic logic fn(input logic tz);
+    logic r;
+    if (tz) r = 1'b1;                                                 // L:r_fnarg
+    else r = 1'b0;
+    return r;
+  endfunction
+  // level-sensitive and ambiguous event lists
+  logic y, k1;
+  always @(a or b) y = a & b;
+  always @(negedge rst_n or posedge clk) begin : blk
+    logic t;
+    t = d;
+    if (!rst_n) k1 <= 1'b0; else k1 <= t;
+  end
+  // named property, default clocking and default disable
+  property p_hs(x, z); @(posedge clk) disable iff (!rst_n) x |-> ##1 z; endproperty
+  a_named: assert property (p_hs(req, gnt));
+  default clocking cb @(posedge clk); endclocking
+  default disable iff (err);
+  a_dflt: assert property (req |-> gnt);
+  // pointer that wraps, counter on a slice
+  logic [3:0] mem [8];
+  logic [7:0] ptr;
+  logic [7:0] c8;
+  logic [3:0] mo;
+  always_ff @(posedge clk) ptr <= (ptr == 8'd7) ? 8'd0 : ptr + 8'd1;
+  assign mo = mem[ptr[2:0]];
+  always_ff @(posedge clk) c8[3:0] <= c8[3:0] + 4'd1;
+endmodule
+"""
+
+
+@unittest.skipIf(S.find_slang() is None, "slang not found (FSDBQ_SLANG, PATH, ~/.local/bin)")
+class TestReviewFixes(unittest.TestCase):
+    """Wrong 'static' verdicts and missing facts the wave-1 review found."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="slang_db_rev.")
+        cls.src = os.path.join(cls.tmp, "review.sv")
+        write(cls.src, REVIEW_SV)
+        cls.ix = index_of(cls.tmp, cls.src)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def m(self, name):
+        return mark(name, self.src)
+
+    def test_fsm_closed_only_when_every_write_is_a_labelled_transition(self):
+        self.assertFalse(self.ix.fsm_closed("top.s1"))  # done ? DONE : BUSY
+        self.assertFalse(self.ix.fsm_closed("top.s2"))  # else if (flush) s2 <= FL
+        self.assertFalse(self.ix.fsm_closed("top.s3"))  # reset written 2'b00
+
+    def test_tied_follows_only_plain_port_connections(self):
+        for inst in ("u_not", "u_bit"):
+            self.assertIsNone(self.ix.tied("top.%s.en" % inst), inst)
+        self.assertEqual(self.ix.tied("top.u_cat.en"), "1'b1")  # a literal is a tie
+        self.assertIsNone(self.ix.tied("top.u_cat.m"))
+        self.assertEqual(self.ix.tied("top.u_plain.en"), "1'b0")
+
+    def test_tied_ignores_initial_values_and_non_constants(self):
+        self.assertIsNone(self.ix.tied("top.vi"))
+        self.assertIsNone(self.ix.tied("top.pa"))
+        self.assertIsNone(self.ix.tied("top.fe"))
+        self.assertEqual(self.ix.tied("top.tz"), "1'b0")
+
+    def test_two_arms_on_one_line_are_not_judged(self):
+        self.assertIsNone(self.ix.unreachable("top", self.m("r_twoarm")))
+
+    def test_function_argument_is_not_the_module_signal(self):
+        self.assertIsNone(self.ix.unreachable("top", self.m("r_fnarg")))
+
+    def test_clock_only_from_edges_and_never_guessed(self):
+        self.assertIsNone(self.ix.clock("top.y"))
+        self.assertIsNone(self.ix.clock("top.k1"))
+
+    def test_named_property_and_defaults(self):
+        a = self.ix.assertion("a_named")
+        self.assertEqual(tuple(a["clock"]), ("posedge", "top.clk"))
+        self.assertEqual(a["disable"], "!rst_n")
+        self.assertIn("top.req", a["reads"])
+        self.assertIn("top.gnt", a["reads"])
+        d = self.ix.assertion("a_dflt")
+        self.assertEqual(tuple(d["clock"]), ("posedge", "top.clk"))
+        self.assertEqual(d["disable"], "err")
+
+    def test_state_kinds(self):
+        self.assertEqual(self.ix.state_kind("top.st_q"), "fsm")
+        self.assertEqual(self.ix.state_kind("top.ptr"), "pointer")
+        self.assertEqual(self.ix.state_kind("top.c8"), "counter")
+        self.assertIsNone(self.ix.state_kind("top.r2"))
+
+    def test_dollar_tops_are_dropped(self):
+        tmp = tempfile.mkdtemp(prefix="slang_db_rev2.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.environ["FSDBQ_CACHE"] = os.path.join(tmp, "cache")
+        self.addCleanup(os.environ.pop, "FSDBQ_CACHE")
+        d = os.path.join(tmp, "simv.daidir")
+        write(os.path.join(d, "vcs_rebuild"), "vcs '%s' -o simv\n" % self.src)
+        self.assertIn("top.tz", S.load(d, ["$object_root", "top"]).names)
+
+
 @unittest.skipIf(S.find_slang() is None, "slang not found (FSDBQ_SLANG, PATH, ~/.local/bin)")
 class TestClasses(unittest.TestCase):
     @classmethod
@@ -601,6 +753,7 @@ class TestClasses(unittest.TestCase):
         self.assertIn(("tpkg.seq", "body", m("s_addr"), "t.addr = 8'h10;"), self.ci.writers("tpkg.item", "addr"))
         self.assertEqual(self.ci.writers("tpkg.my_sb", "nope"), [])
         self.assertTrue(self.ci.has_field("tpkg.my_sb", "match_cnt"))
+        self.assertEqual(self.ci.writers("tpkg.ext_sb", "miss"), [("tpkg.ext_sb", "g", m("ext_g"), "miss = 7;")])
         self.assertFalse(self.ci.has_field("tpkg.my_sb", "nope"))
 
 

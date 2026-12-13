@@ -17,8 +17,10 @@
    `held N` that never ends is the stage that stopped.
 4. Read the stuck state right after the stall begins:
    `$Q state $F tb_top.dut @<stall_begin>+3cyc --clk tb_top.clk` lists the state machines, counters
-   and pointers with their values (and when each last changed); add `value` for full/empty/credits
-   flags it does not list.
+   and pointers with their values (and when each last changed). It knows a state machine by a case
+   on the register (or on its next-state signal), a counter by `x <= x ± …`, a pointer by a counter
+   used as an index: a counter written as `cnt_q <= cnt_d`, full/empty/credit flags and FIFO levels
+   kept elsewhere are not listed, so add `value` for those.
    Look for an impossible combination (full and empty both 1, a pointer frozen, a counter that
    disagrees with the pointers, a credit count stuck at 0 with nothing in flight).
 5. Divergence = the row whose inputs are consistent but whose output keeps the interface blocked.

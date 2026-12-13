@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 8
+FORMAT = 9
 
 
 def find_slang():
@@ -208,7 +208,12 @@ class Index(object):
         self._cps = {}        # "file:line|name" -> coverpoint dict
         self._fsm = {}        # state register -> {"reset", "states", "trans"}
         self._idx = set()     # signals used inside a select: as an array index or a slice bound
-        self._cond_at = {}    # if/case/while file:line -> [enclosing conditions, its own condition]
+        self._cond_at = {}    # if/case/while file:line -> [enclosing conditions, its own condition, oks]
+        self._conds_ok = {}   # statement file:line -> per enclosing condition: it reads only signals
+                              # of the instance (no function argument, no block local)
+        self._amb = set()     # file:line holding statements under different conditions
+        self._opaque = set()  # "inner|file:line": input port connected through an expression
+        self._callargs = set()  # signals passed to a task/function call (it may write them)
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -296,11 +301,17 @@ class Index(object):
         rows = self._drv.get(n, ())
         if not rows:
             return None
+        if n in self._callargs:
+            return None  # a task may write it through an output argument
         seen = _seen or set([n])
         vals = set()
         for r in rows:
             if r[0] == "ctrl":
                 return None  # a condition or a delay decides when: not a tie
+            if (self.proc(r[1]) or ("",))[0] in ("initial", "init"):
+                return None  # an initial value: the testbench may change it unseen (vif, plusargs)
+            if r[0] == "port" and "%s|%s" % (n, r[1]) in self._opaque:
+                return None  # connected through an expression (~x, {a,b}, x[0])
             if r[0] == "data" or (r[0] == "port" and not r[3]):
                 c = self._const.get(n, {}).get(r[1])
             else:
@@ -346,6 +357,9 @@ class Index(object):
         v = self._cond_at.get(loc)
         return (list(v[0]), v[1]) if v else None
 
+    def _oks(self, loc):
+        return [] if loc in self._amb else list(self._conds_ok.get(loc, []))
+
     def cond_value(self, instance, cond):
         """True/False when cond (one of the texts conditions() gives) only
         tests signals tied to constants in instance: 'x', '!x', '!(x)',
@@ -369,20 +383,58 @@ class Index(object):
             return ((a == b) == (m.group(2) == "==")) != neg
         return None
 
-    def unreachable(self, instance, loc):
+    def unreachable(self, instance, loc, enclosing_only=False):
         """Why the statement at loc can never run in instance: a constant
         condition (slang folded it), or an enclosing condition that only tests
-        tied signals and is false; None when it may run."""
+        tied signals and is false; None when it may run. enclosing_only: for
+        the if/case starting at loc, only the conditions around it (a branch
+        item, whose arm is unknown)."""
         if self.pruned_at(instance, loc):
             return "under a condition that is constant in this instance"
-        conds = self.conditions(loc)
-        at = self.condition_at(loc)
-        if not conds and at:
-            conds = at[0] + [at[1]]
-        for c in conds:
-            if self.cond_value(instance, c) is False:
+        conds, oks = self.conditions(loc), self._oks(loc)
+        at = self._cond_at.get(loc)
+        if at and (enclosing_only or not conds):  # an if/case line: what encloses it, not its own condition
+            conds, oks = list(at[0]), list(at[2])
+        for c, ok in zip(conds, oks):
+            if ok and self.cond_value(instance, c) is False:
                 sig = re.findall(r"[A-Za-z_]\w*", c)[0]
                 return "%s is false here: %s.%s is tied to %s" % (c, instance, sig, self.tied("%s.%s" % (instance, sig)))
+        return None
+
+    def fsm_closed(self, name):
+        """The state machine of name can be judged for reachability: every
+        write of it outside initial blocks is a case transition or the reset,
+        and every target and the reset value is one of the case labels."""
+        f = self._fsm.get(self.known(name) or base(name))
+        if not f or f.get("via"):
+            return False
+        labels = set(t[0] for t in f["trans"] if t[0] != "default")
+        if f["reset"] not in labels or any(t[1] not in labels for t in f["trans"]):
+            return False
+        locs = set(t[3] for t in f["trans"]) | set([f.get("reset_loc")])
+        for r in self._drv.get(self.known(name) or base(name), ()):
+            if r[0] == "data" and (self.proc(r[1]) or ("",))[0] not in ("initial", "init") and r[1] not in locs:
+                return False
+        return True
+
+    def state_kind(self, name):
+        """fsm (a case selects on it and sets it, or its next state), pointer
+        (a counter used as an index), counter (a clocked register that adds to
+        or subtracts from itself), or None."""
+        n = self.known(name) or base(name)
+        if n in self._fsm:
+            return "fsm"
+        if not self.clock(n):
+            return None
+        leaf = re.escape(n.rsplit(".", 1)[-1])
+        for r in self._drv.get(n, ()):
+            if r[0] != "data" or n not in [base(x) for x in r[3].split(",") if x]:
+                continue
+            text = r[2]
+            rhs = re.split(r"<=|(?<![=!<>])=(?!=)", text, 1)[-1]
+            if (re.search(r"\b%s\b(\s*\[[^\]]*\])*\s*[-+](?![-+=])" % leaf, rhs)
+                    or re.search(r"\b%s\b\s*(\+\+|--|[-+]=)" % leaf, text)):
+                return "pointer" if self.is_index(n) else "counter"
         return None
 
     def is_index(self, name):
@@ -393,7 +445,7 @@ class Index(object):
         """What must hold for the statement at loc to run: the enclosing
         conditions, outermost first ('!(c)' in an else, 'sel == L' in a case
         item, 'sel: default')."""
-        return list(self._conds.get(loc, []))
+        return [] if loc in self._amb else list(self._conds.get(loc, []))
 
     # -- building
     def _add(self, tab, name, row):
@@ -414,7 +466,8 @@ class Index(object):
                 "pruned_in": sorted(list(x) for x in self._pruned_in),
                 "const": self._const, "conds": self._conds,
                 "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx),
-                "cond_at": self._cond_at}
+                "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
+                "opaque": sorted(self._opaque), "callargs": sorted(self._callargs)}
 
     @classmethod
     def from_json(cls, d):
@@ -439,6 +492,10 @@ class Index(object):
         ix._fsm = d["fsm"]
         ix._idx = set(d["idx"])
         ix._cond_at = d["cond_at"]
+        ix._conds_ok = d["conds_ok"]
+        ix._amb = set(d["amb"])
+        ix._opaque = set(d["opaque"])
+        ix._callargs = set(d["callargs"])
         return ix
 
 
@@ -455,6 +512,10 @@ class _Builder(object):
         self.proc = None    # (kind, process file:line) of the statements being walked
         self.conds = []     # enclosing condition texts of the statement being walked
         self.fsm_ctx = []   # (selector register, item labels, conds depth) of enclosing case items
+        self.fsm_cand = {}  # (selector, other target) -> transitions: a two-process next state
+        self.conds_ok = []  # parallel to conds: the condition reads only signals of this instance
+        self.defaults = {}  # instance -> {"clock": event, "disable": expr} (default clocking / disable iff)
+        self.lit = {}       # signal -> {file:line: text} of writes that read nothing (FSM reset values)
 
     # -- source text and locations
     def _file(self, f):
@@ -525,6 +586,10 @@ class _Builder(object):
             local = True
         if here is not None and k in _SCOPES:
             self.scope_of[id(n)] = here
+        if k == "ClockingBlock" and n.get("isDefault") and isinstance(n.get("event"), dict):
+            self.defaults.setdefault(scope, {})["clock"] = n["event"]
+        if k == "defaultDisable" and isinstance(n.get("expr"), dict):
+            self.defaults.setdefault(scope, {})["disable"] = n["expr"]
         if k == "Parameter" and nm and scope and not local and not sub and n.get("value") is not None:
             self.ix._params[scope + "." + nm] = n["value"]
         if k == "ModportPort" and "addr" in n and n.get("internalSymbol"):
@@ -666,18 +731,30 @@ class _Builder(object):
             self.ix._nb.add(loc)
         if self.proc:
             self.ix._proc[loc] = self.proc
-        self.ix._conds.setdefault(loc, list(self.conds))
+        old = self.ix._conds.get(loc)
+        if old is None and loc not in self.ix._amb:
+            self.ix._conds[loc] = list(self.conds)
+            self.ix._conds_ok[loc] = list(self.conds_ok)
+        elif old is not None and old != self.conds:
+            self.ix._amb.add(loc)
         if not rs and not lsel:
-            c = self.const_text(right)
+            for t in ts:
+                self.lit.setdefault(t, {})[loc] = self.const_text(right)
+        c = self.const_value(right) if not rs and not lsel else None
+        if c is not None:
             for t in ts:
                 self.ix._const.setdefault(t, {})[loc] = c
         for reg, labels, depth in self.fsm_ctx:
-            if reg in ts:
-                to = self.const_text(right) if not rs else self.text(right)
-                cond = " && ".join(self.conds[depth:])
-                f = self.ix._fsm.setdefault(reg, {"reset": None, "states": [], "trans": []})
+            to = self.const_text(right) if not rs else self.text(right)
+            cond = " && ".join(self.conds[depth:])
+            for t in ts:
+                if t == reg:
+                    f = self.ix._fsm.setdefault(reg, {"reset": None, "states": [], "trans": []})
+                    trans = f["trans"]
+                else:
+                    trans = self.fsm_cand.setdefault((reg, t), [])
                 for lab in labels:
-                    f["trans"].append([lab, to, cond, loc])
+                    trans.append([lab, to, cond, loc])
         csv = ",".join(rs)
         for t in ts:
             self.ix._add(self.ix._drv, t, ("data", loc, text, csv))
@@ -692,6 +769,38 @@ class _Builder(object):
         for x in ev:
             self.ix._add(self.ix._lds, base(x), ("ctrl", loc, text, tcsv))
 
+    def const_value(self, e):
+        """The constant slang folded e to (or the live arm of a constant ?:),
+        None when e is not a constant ($urandom, f(), a plain read)."""
+        if isinstance(e, dict):
+            if e.get("constant") is not None:
+                return e["constant"]
+            if e.get("kind") == "ConditionalOp":
+                cv = [c.get("expr", {}).get("constant") if isinstance(c, dict) else None
+                      for c in e.get("conditions") or []]
+                if len(cv) == 1 and cv[0] is not None and _CONST.match(cv[0]):
+                    return self.const_value(e.get("right") if _is_zero(cv[0]) else e.get("left"))
+        return None
+
+    def plain_ref(self, e):
+        """e is a bare reference to one whole signal (through a constant ?:
+        or an implicit conversion)."""
+        while isinstance(e, dict):
+            k = e.get("kind")
+            if k in ("NamedValue", "HierarchicalValue"):
+                return bool(self.sym(e))
+            if k == "Conversion" and e.get("operand"):
+                e = e["operand"]
+                continue
+            if k == "ConditionalOp":
+                cv = [c.get("expr", {}).get("constant") if isinstance(c, dict) else None
+                      for c in e.get("conditions") or []]
+                if len(cv) == 1 and cv[0] is not None and _CONST.match(cv[0]):
+                    e = e.get("right") if _is_zero(cv[0]) else e.get("left")
+                    continue
+            return False
+        return False
+
     def const_text(self, e):
         """The constant an expression stands for: slang's value, the live arm
         of a constant ?:, else the source text."""
@@ -705,46 +814,78 @@ class _Builder(object):
                     return self.const_text(e.get("right") if _is_zero(cv[0]) else e.get("left"))
         return self.text(e)
 
-    def nested(self, s, ctrl, ev, cond):
-        """stmt(s) with cond on the enclosing-conditions stack."""
+    def nested(self, s, ctrl, ev, cond, ok=False):
+        """stmt(s) with cond on the enclosing-conditions stack; ok: cond reads
+        only signals of the instance being walked."""
         self.conds.append(cond)
+        self.conds_ok.append(ok)
         try:
             self.stmt(s, ctrl, ev)
         finally:
             self.conds.pop()
+            self.conds_ok.pop()
+
+    def plain_cond(self, exprs):
+        """The condition reads only signals of this instance (not a function
+        argument, a block local or another scope's signal)."""
+        cs = self.reads(exprs, [], [])
+        return bool(cs) and self.proc is not None and self.proc[0] != "subroutine" and all(
+            base(x).rsplit(".", 1)[0] == self.scope for x in cs)
 
     def cond_row(self, s, exprs, text, plain=None):
         side = []
         cs = self.reads(exprs, [], side)
         loc = self.loc(s)
         if plain is not None:
-            self.ix._cond_at.setdefault(loc, [list(self.conds), plain])
+            self.ix._cond_at.setdefault(loc, [list(self.conds), plain, list(self.conds_ok)])
         for x in cs + [y for y in side if y not in cs]:
             self.ix._add(self.ix._lds, base(x), ("data", loc, text, ""))
         # rows carry their reads twice: as the csv field and as a list (for loads)
         return ("ctrl", loc, text, ",".join(cs), tuple(cs + [y for y in side if y not in cs]))
 
     def assertion(self, a, label):
-        ps = a.get("propertySpec") or {}
-        clock = None
-        if ps.get("kind") == "Clocking":
-            ev = ps.get("clocking") or {}
+        site = a.get("propertySpec") or {}
+        ps, clock, disable, dreads, named = site, None, "", [], False
+        while isinstance(ps, dict):
+            k = ps.get("kind")
+            if k == "Simple" and isinstance(ps.get("expr"), dict):
+                ps = ps["expr"]
+            elif k == "AssertionInstance" and isinstance(ps.get("body"), dict):
+                ps, named = ps["body"], True  # a named property: its clock and disable are in its body
+            elif k == "Clocking" and clock is None:
+                ev = ps.get("clocking") or {}
+                x = self.reads(ev.get("expr"), [], []) if ev.get("kind") == "SignalEvent" else []
+                if x:
+                    clock = (_EDGE.get(ev.get("edge"), "edge"), base(x[0]))
+                ps = ps.get("expr") or {}
+            elif k == "DisableIff" and not disable:
+                disable = self.text(ps.get("condition"))
+                dreads = [base(x) for x in self.reads(ps.get("condition"), [], [])]
+                ps = ps.get("expr") or {}
+            else:
+                break
+        dflt = self.defaults.get(self.scope, {})
+        if clock is None and isinstance(dflt.get("clock"), dict):
+            ev = dflt["clock"]
             x = self.reads(ev.get("expr"), [], []) if ev.get("kind") == "SignalEvent" else []
             if x:
                 clock = (_EDGE.get(ev.get("edge"), "edge"), base(x[0]))
-            ps = ps.get("expr") or {}
-        disable, dreads = "", []
-        if ps.get("kind") == "DisableIff":
-            disable = self.text(ps.get("condition"))
-            dreads = [base(x) for x in self.reads(ps.get("condition"), [], [])]
-            ps = ps.get("expr") or {}
+        if not disable and isinstance(dflt.get("disable"), dict):
+            disable = self.text(dflt["disable"])
+            dreads = [base(x) for x in self.reads(dflt["disable"], [], [])]
         side = []
-        reads = self.reads(ps, [], side)
+        reads = [base(x) for x in self.reads(ps, [], side) + side]
+        if named:  # the body refers to the property's formals: the actuals are on the assertion's line
+            for ident in re.findall(r"[A-Za-z_]\w*", self.text(site)):
+                full = "%s.%s" % (self.scope, ident)
+                if full in self.ix.names:
+                    reads.append(full)
+        prop = "%s = %s" % (self.text(site), self.text(ps)) if named else self.text(ps)
         self.ix._asserts.append({
             "name": "%s.%s" % (self.scope, label) if self.scope else label,
             "kind": str(a.get("assertionKind", "assert")).lower(), "loc": self.loc(a),
             "clock": clock, "disable": disable, "disable_reads": sorted(set(dreads)),
-            "property": self.text(ps), "reads": sorted(set(base(x) for x in reads + side))})
+            "property": prop, "reads": sorted(set(reads))})
 
     def covergroup(self, cg):
         """The coverpoints of a covergroup type: expression (from the source
@@ -824,6 +965,7 @@ class _Builder(object):
             elif ek == "Call":
                 side = []
                 rs = self.reads(e.get("arguments"), [], side)
+                self.ix._callargs.update(base(x) for x in rs)  # an output argument writes it
                 for x in rs + side:
                     self.ix._add(self.ix._lds, base(x), ("data", self.loc(s), self.text(s), ""))
             return
@@ -847,8 +989,9 @@ class _Builder(object):
                 return
             ctext = ", ".join(self.text(c.get("expr")) for c in conds)
             row = self.cond_row(s, [c.get("expr") for c in conds], "if (%s) ..." % ctext, ctext)
-            self.nested(s.get("ifTrue"), ctrl + [row], ev, ctext)
-            self.nested(s.get("ifFalse"), ctrl + [row], ev, "!(%s)" % ctext)
+            ok = self.plain_cond([c.get("expr") for c in conds])
+            self.nested(s.get("ifTrue"), ctrl + [row], ev, ctext, ok)
+            self.nested(s.get("ifFalse"), ctrl + [row], ev, "!(%s)" % ctext, ok)
             return
         if k == "Case":
             items = s.get("items") or []
@@ -856,24 +999,25 @@ class _Builder(object):
                                 "case (%s) ..." % self.text(s.get("expr")), "case (%s)" % self.text(s.get("expr")))
             sel = self.text(s.get("expr"))
             reg = self.sym(s.get("expr")) if (s.get("expr") or {}).get("kind") == "NamedValue" else None
+            ok = self.plain_cond(s.get("expr"))
             for it in items:
                 labels = [self.text(x) for x in it.get("expressions") or []]
                 cond = ("%s == %s" % (sel, labels[0]) if len(labels) == 1
                         else "%s in {%s}" % (sel, ", ".join(labels)))
                 if reg:
                     self.fsm_ctx.append((reg, labels, len(self.conds) + 1))
-                self.nested(it.get("stmt"), ctrl + [row], ev, cond)
+                self.nested(it.get("stmt"), ctrl + [row], ev, cond, ok)
                 if reg:
                     self.fsm_ctx.pop()
             if reg:
                 self.fsm_ctx.append((reg, ["default"], len(self.conds) + 1))
-            self.nested(s.get("defaultCase"), ctrl + [row], ev, "%s: default" % sel)
+            self.nested(s.get("defaultCase"), ctrl + [row], ev, "%s: default" % sel, ok)
             if reg:
                 self.fsm_ctx.pop()
             return
         if k in ("WhileLoop", "DoWhileLoop"):
             row = self.cond_row(s, s.get("cond"), "while (%s) ..." % self.text(s.get("cond")), self.text(s.get("cond")))
-            self.nested(s.get("body"), ctrl + [row], ev, self.text(s.get("cond")))
+            self.nested(s.get("body"), ctrl + [row], ev, self.text(s.get("cond")), self.plain_cond(s.get("cond")))
             return
         if k == "ForLoop":
             for e in s.get("initializers") or []:
@@ -950,10 +1094,13 @@ class _Builder(object):
         evs = tm.get("events") if tm.get("kind") == "EventList" else [tm]
         sigs = []
         for e in evs or []:
-            if isinstance(e, dict) and e.get("kind") == "SignalEvent":
-                x = self.reads(e.get("expr"), [], [])
-                if x:
-                    sigs.append((_EDGE.get(e.get("edge"), "edge"), base(x[0])))
+            if not (isinstance(e, dict) and e.get("kind") == "SignalEvent"):
+                return
+            if e.get("edge") not in ("PosEdge", "NegEdge"):
+                return  # level-sensitive (always @(a or b)): logic, no clock
+            x = self.reads(e.get("expr"), [], [])
+            if x:
+                sigs.append((_EDGE[e["edge"]], base(x[0])))
         if not sigs:
             return
         first = body.get("stmt")
@@ -964,6 +1111,8 @@ class _Builder(object):
         if isinstance(first, dict) and first.get("kind") == "Conditional":
             tested = set(base(x) for x in self.reads([c.get("expr") for c in first.get("conditions") or []], [], []))
         pid = self.proc[1]
+        if len(sigs) > 1 and not tested & set(x[1] for x in sigs):
+            return  # several edges and none tested first: which one is the clock is a guess
         for edge, sig in sigs:
             if sig in tested and len(sigs) > 1:
                 self.ix._rst.setdefault(pid, sig)
@@ -994,12 +1143,16 @@ class _Builder(object):
             elif d == "In":
                 side = []
                 xs = self.reads(e, [], side) + side
+                if xs and not self.plain_ref(e):
+                    self.ix._opaque.add("%s|%s" % (inner, loc))
                 for x in xs:
                     self.ix._add(self.ix._drv, inner, ("port", loc, name, x))
                     self.ix._add(self.ix._lds, base(x), ("port", loc, name, inner))
                 if not xs:  # tied to a constant: a port row with nothing behind it
                     self.ix._add(self.ix._drv, inner, ("port", loc, name, ""))
-                    self.ix._const.setdefault(inner, {})[loc] = self.const_text(e)
+                    c = self.const_value(e)
+                    if c is not None:
+                        self.ix._const.setdefault(inner, {})[loc] = c
 
 
 _CONST = re.compile(r"^(\d*'[sS]?[bBdDhHoO])?[0-9a-fA-F_]+$")
@@ -1069,15 +1222,19 @@ def index_from_ast(ast, cwd):
         if not any(r[0] == "data" for r in b.ix._drv.get(t, ())):
             b.proc, b.conds = proc, []
             b.assign(*args)
+    for (reg, nxt), trans in b.fsm_cand.items():
+        own = [r for r in b.ix._drv.get(reg, ()) if r[0] == "data"]
+        if reg not in b.ix._fsm and own and all(r[3] == nxt for r in own):
+            b.ix._fsm[reg] = {"reset": None, "states": [], "trans": trans, "via": nxt}
     for reg, f in b.ix._fsm.items():
         rst = b.ix.reset(reg)
         inside = set(t[3] for t in f["trans"])
-        for loc, c in b.ix._const.get(reg, {}).items():
+        for loc, c in b.lit.get(reg, {}).items():
             if loc in inside:
                 continue
             conds = b.ix._conds.get(loc, [])
             if f["reset"] is None and (not rst or any(rst.rsplit(".", 1)[-1] in x for x in conds)):
-                f["reset"] = c
+                f["reset"], f["reset_loc"] = c, loc
         states = []
         for x in [f["reset"]] + [t[0] for t in f["trans"]] + [t[1] for t in f["trans"]]:
             if x and x != "default" and x not in states:
@@ -1183,6 +1340,8 @@ def classes_from_ast(ast, cwd):
                     ci._fields[full].append(m["name"])
                 elif isinstance(m, dict) and m.get("kind") == "Subroutine":
                     subs.append((full, m))
+                elif isinstance(m, dict) and m.get("kind") == "MethodPrototype" and isinstance(m.get("subroutine"), dict):
+                    subs.append((full, m["subroutine"]))  # extern: the body defined outside the class
             return
         for v in n.values():
             if isinstance(v, (dict, list)):
@@ -1281,6 +1440,9 @@ def load_classes(daidir):
 
 def _load(daidir, tops, kind, cls, build):
     import hashlib
+
+    # $object_root, $unit, $root: no design scope, and slang stops on the first one it cannot parse
+    tops = [t for t in tops if not t.startswith("$")]
     import json
     import subprocess
     import tempfile
