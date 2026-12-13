@@ -67,7 +67,7 @@
 
 1. 从环境的编译脚本里拿出那条编译命令，把变量展开成真实内容（`$FILES` 换成文件列表，Makefile 变量换成值），文件顺序不变。环境用 filelist（`-f sim/files.f`）的就保留 `-f`。逐个确认命令里的源文件和 filelist 在环境目录下真实存在。
 2. **保留**：`-full64 -sverilog`、UVM 选项（`-ntb_opts uvm-1.2`）、`-timescale=...`、`+define+...`、`+incdir+...`。环境靠源文件里的 `` `timescale `` 而命令里没有 `-timescale` 时，加上与源文件相同的 `-timescale=<单位>/<精度>`：checker 文件不带 `` `timescale ``，没有默认值就得不到时间单位。
-3. **加上**（没有时）：`-debug_access+all -kdb`。FSDB dump 需要前者；复核模式用 fsdbq 的 `drivers` 追溯驱动语句，需要 `-kdb` 生成的 KDB。
+3. **加上**（没有时）：`-debug_access+all`。FSDB dump 需要它。复核模式用 fsdbq 的 `drivers` 追溯驱动语句，读的是 VCS 写出的 `<simv>.daidir/vcs_rebuild`（再用 slang 展开设计），不需要 `-kdb`。
 4. **放 `{CHK_F}`**：放在环境全部源文件之后（checker 的 package 要 import 环境的 package，bind 要在 DUT 之后）。
 5. **去掉 `-top <模块>`**。工具的 `chk_report`、`chk_dump` 是独立的顶层模块；带 `-top` 时 VCS 只展开指定的顶层，它们会被丢掉，smoke 日志里就没有统计行。不带 `-top` 时 VCS 把所有没被实例化的模块都当顶层，tb 顶层也在其中。
 6. **不要加** `+define+CHK_FSDB`（工具写在 checkers.f 第一行），也不要自己写 `-f checkers/gen/checkers.f`（那是 `{CHK_F}` 的事）。
@@ -111,7 +111,7 @@ monitors = ["env.rd_mon.item_ap", "env.wr_mon.item_ap"]
 contract_sections = ["§9"]
 
 [build]
-compile = "mkdir -p build && vcs -full64 -sverilog -ntb_opts uvm-1.2 -timescale=1ns/100ps -debug_access+all -kdb +incdir+tb -f sim/files.f {CHK_F} -Mdir=build/chk.csrc -o build/chk.simv -l build/chk.comp.log"
+compile = "mkdir -p build && vcs -full64 -sverilog -ntb_opts uvm-1.2 -timescale=1ns/100ps -debug_access+all +incdir+tb -f sim/files.f {CHK_F} -Mdir=build/chk.csrc -o build/chk.simv -l build/chk.comp.log"
 smoke = "timeout 600 build/chk.simv +ntb_random_seed={SEED} +UVM_TESTNAME=ring_smoke_test +UVM_NO_RELNOTES +UVM_MAX_QUIT_COUNT=0,NO {PLUSARGS} -l {LOG}"
 seeds = [1, 2, 3, 4]
 
@@ -120,7 +120,7 @@ host = "THU"
 dir = "~/Projects/chkgen_ring_dma"
 ```
 
-每个值的来源：`dut_path` 来自 `ring_dma i_ring (...)`；`clk` 是接到 `.aclk` 的 tb 信号 `sys_clk`；周期 2×2 ns = 4 ns，精度 100 ps → 40；`reset.signal` 是 DUT 的端口名 `aresetn`（不是 tb 里的 `rst_n_w`），`negedge aresetn` → low；编译命令去掉了 `-top top_tb`，加了 `-timescale=1ns/100ps`（源文件靠 `` `timescale ``）和 `-debug_access+all -kdb`，`{CHK_F}` 放在 filelist 之后；smoke 的 `UVM_MAX_QUIT_COUNT` 由 `5,NO` 换成 `0,NO`，timeout 300 放大到 600；Makefile 默认 6 个 seed，按建议取前 4 个（报告中写明）。
+每个值的来源：`dut_path` 来自 `ring_dma i_ring (...)`；`clk` 是接到 `.aclk` 的 tb 信号 `sys_clk`；周期 2×2 ns = 4 ns，精度 100 ps → 40；`reset.signal` 是 DUT 的端口名 `aresetn`（不是 tb 里的 `rst_n_w`），`negedge aresetn` → low；编译命令去掉了 `-top top_tb`，加了 `-timescale=1ns/100ps`（源文件靠 `` `timescale ``）和 `-debug_access+all`，`{CHK_F}` 放在 filelist 之后；smoke 的 `UVM_MAX_QUIT_COUNT` 由 `5,NO` 换成 `0,NO`，timeout 300 放大到 600；Makefile 默认 6 个 seed，按建议取前 4 个（报告中写明）。
 
 ## 7. 写完后自查
 

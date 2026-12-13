@@ -90,3 +90,14 @@ fsdbq 的 `drivers`、`loads`、`fanin`、`xtrace`、`path`、`timeline` 和 `er
 - 结构体成员位段的计算细节。
 - 缓存文件的格式。
 - 每个 `# note:` 的确切措辞。
+
+## 实现中的调整（2026-12-13）
+
+- **左边的下标**：写数组元素时的下标（`mem[wr_ptr] <= d` 的 `wr_ptr`）算作这次写的 **ctrl** 读，不算数据读。作为数据读时它会出现在 timeline 的 `inputs@produce` 里，path 也会把指针逻辑当成数据级；作为 ctrl 读，xtrace 仍然顺着它追 X。
+- **初值**：`wire w = e;` 是驱动；变量声明的初值（`logic p0 = 8'h11;`）不是（KDB 也不算，算了会让 timeline 的 src 行多出一个行号）。
+- **条件运算符的读顺序**：先两个数据分支，再条件，和 KDB 一致（timeline 在同时产生的输入里取第一个）。
+- **结构体成员**：加了 `--ast-json-scope` 后包里的类型只剩引用，算不出位段，读写成整个信号。
+- **常量条件**：被剪掉的除了分支里的语句，还有这条 if 本身的行。
+- **errors 的 `dut_via`**：写出给出端口映射的引擎（`slang` 或 `kdb`）。
+- **UVM**：没有 `FSDBQ_UVM` 时，TB 里用 UVM 宏写的语句（检查器里的 `` `uvm_error ``）不在索引里，loads 会少这些行；DUT 不受影响。一致性测试设了 `FSDBQ_UVM`，8 个设计 1783 个信号没有解释不了的差异。
+- **objq**：在 THU 上验证，`UVM_VERDI_COMPWAVE` 和 `$fsdbDumpClassObjectByFile` 两种 dump 都不需要 `-kdb`（VCS 在 `-lca -debug_access+all` 下本来就写 `simv.kdb`），文档两处都去掉了。

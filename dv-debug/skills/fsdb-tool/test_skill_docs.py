@@ -61,6 +61,12 @@ STALE = [
     r"\bfsdb_objs\b",
     r"FSDBQ_BUILDDIR",
     r"FSDBQ_DEBUG=1 adds the compiler",
+    r"-kdb -lca",                         # tracing needs no -kdb compile (slang reads vcs_rebuild)
+    r"-debug_access\+all -kdb",          # objq dumps need no -kdb either (checked on THU)
+    r"KDB is unavailable",
+    r"missing signal or KDB",
+    r"TB or interface signal",            # slang follows interface port connections
+    r"FSDB and KDB loaded",
 ]
 # (doc, column word, command): the word must be in fsdbq_core.COLS[command]
 # ('objq <cmd>': objq.COLS[cmd]).

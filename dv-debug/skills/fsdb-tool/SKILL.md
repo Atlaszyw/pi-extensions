@@ -28,7 +28,7 @@ commands themselves, one shell block per step opening with
 
 `fsdbq` loads its own Verdi environment (`VERDI_HOME`/`NOVAS_HOME`), so no other setup is needed.
 Output is TSV with a header. The first call starts a background server that keeps the Verdi
-license, FSDB and KDB loaded, so later calls are fast (covq calls, vcs-coverage-tool, run in the
+license, the FSDB and the design database loaded, so later calls are fast (covq calls, vcs-coverage-tool, run in the
 same server and share that license); it exits after 10 idle minutes
 (`FSDBQ_IDLE=<s>` to change). `fsdb_daemon action=stop` (`$Q daemon stop`) releases the license
 at once; `action=status` shows how long until it exits.
@@ -89,7 +89,32 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 | Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
 | Value of a class variable (UVM component member, transaction field) | the fsdb-class-objects skill (`obj_*` tools / `objq`, no license) |
 
-`drivers`/`loads`/`fanin`/`xtrace`/`path`/`timeline` read `simv.daidir/` next to the FSDB. Array elements: `tb_top.dut.u_core.regs[16]`. Bit slices: `tb_top.dut.cnt[3:0]`.
+`drivers`/`loads`/`fanin`/`xtrace`/`path`/`timeline` read the design from `simv.daidir/` next to the FSDB
+(`--kdb DIR` names another): see "Design database". Array elements: `tb_top.dut.u_core.regs[16]`. Bit slices: `tb_top.dut.cnt[3:0]`.
+
+## Design database
+
+The tracing commands get the RTL statements from slang, not from a Verdi KDB: slang elaborates the
+design the `vcs` command in `simv.daidir/vcs_rebuild` compiled (same files, `-f` lists, `+define+`,
+`+incdir+`, run in the compile directory). Any VCS compile will do: no `-kdb`. The index is cached
+(`FSDBQ_CACHE`, default `~/.cache/fsdbq`) and rebuilt when the compile or a source changes.
+
+- A source edited after the compile: `# note: <file> changed after the compile; file:line may not
+  match the simulation`.
+- slang is `FSDBQ_SLANG`, else `slang` on PATH, else `~/.local/bin/slang`. Without slang (or a
+  `vcs_rebuild`) fsdbq uses the KDB, if the compile made one, with
+  `# note: slang unavailable (<why>); using the KDB`; with neither it exits 3.
+  `FSDBQ_ENGINE=kdb` always uses the KDB, `FSDBQ_ENGINE=slang` never does.
+- `FSDBQ_UVM=<dir with uvm_pkg.sv>`, an unencrypted UVM: without it slang cannot expand UVM macros,
+  so testbench statements written with them (`` `uvm_error `` in a checker) are missing from `loads`.
+  The DUT is not affected.
+- Where slang and the KDB differ, on purpose:
+  - a branch under a condition that is constant in that instance (`if (LAT == 3)` where `LAT` is 2)
+    is left out;
+  - the index of a written element (`mem[wr_ptr] <= d`) is a `ctrl` read of that write;
+  - no `(null)` rows (case labels, assertion properties);
+  - slang also follows interface signals wired to ports (`tb_top.vif.x` into `tb_top.dut.x`) and
+    whole memories, where the KDB lists nothing.
 
 `fanin`: one level only — the reads of sig's driver statements (`role` `data`/`ctrl`), then sig
 itself (`target`), every change merged in time order, drivers before sig at the same time; first
@@ -120,7 +145,7 @@ A UVM error stamped `@ 1234000` was sampled just before that edge, so query
 | `cat -n` every RTL file to find a driver | `drivers F sig` → open only that file:line |
 | 50 signals over the whole run | `-b/-e` window around the failure; `--max` caps rows (200) |
 | Guessing hierarchical names | `sigs F <scope> --grep <name>` first |
-| `SOURCE?` / "no driver statements" | that is a TB/interface signal — rerun on the DUT-side port |
+| `SOURCE?` / "no driver statements" | the signal is driven only from the testbench (a class through a virtual interface) — rerun on the DUT-side signal |
 
 ## Exit codes
 

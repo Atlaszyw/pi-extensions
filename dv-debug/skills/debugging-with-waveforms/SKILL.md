@@ -31,7 +31,7 @@ and keep what step 5 reads: `errors … | tee $O/err.tsv`, each `timeline … | 
    column says how many cycles before the error each row is. Symptom = the block-3 `dut_signal`
    its message names. The message picks the playbook (Read from this skill's directory — the folder
    holding this `SKILL.md`): MISMATCH `mismatch.md`, TIMEOUT/hang `hang.md`, X/Z `xprop.md`,
-   SVA `protocol.md`, missing signal or KDB `preparing-dumps.md`.
+   SVA `protocol.md`, missing signal or no design database `preparing-dumps.md`.
 2. **Timeline:** `fsdb_path signal=<symptom>`; `fsdb_timeline signal=<symptom> at=<T>-1ps clk=tb_top.clk`
 3. **Decide at every row**; the row's `note` starts with the decision: `continue`,
    `--follow <sig>` (`fsdb_timeline … follow=[<sig>]`) or `stop`, each

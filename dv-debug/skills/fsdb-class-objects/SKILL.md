@@ -26,9 +26,9 @@ the tables below write calls as objq commands (`objq fields F my_sb@1 @25000ps` 
 
 ## 2. Enable the dump (rerun the simulation)
 
-UVM components — compile with `-lca -debug_access+all -kdb +define+UVM_VERDI_COMPWAVE`, run with `+UVM_VERDI_TRACE=COMPWAVE`.
+UVM components — compile with `-lca -debug_access+all +define+UVM_VERDI_COMPWAVE`, run with `+UVM_VERDI_TRACE=COMPWAVE`.
 
-Any class — compile with `-lca -debug_access+all -kdb`, and in the testbench:
+Any class — compile with `-lca -debug_access+all`, and in the testbench:
 
 ```systemverilog
 initial $fsdbDumpClassObjectByFile("obj.config", "+object_level=2");   // next to $fsdbDumpvars
