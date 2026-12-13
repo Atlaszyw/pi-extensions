@@ -6,8 +6,8 @@ stdio.
 Every tool runs the command-line tool it is named after, and its parameters
 are generated from that command's own argparse definition: a tool call does
 exactly what the command does (same output, same exit codes), and fsdbq keeps
-its background server (one Verdi license for fsdbq and covq, FSDB/KDB kept
-loaded).
+its background server (one Verdi license for fsdbq and covq, the FSDB and the
+design database kept loaded).
 
 The outputs fsdbrc reads (timeline, errors, value, sample, changes) and covq
 items tables are saved under DV_DEBUG_OUT: fsdb_rc uses them when its inputs
@@ -65,11 +65,11 @@ DESCRIBE = {
     "fsdb_xscan": "Signals under a scope holding X/Z at `at`, oldest first.",
     "fsdb_last_activity": "Last change time per signal under a scope, oldest first: which signals stopped first (hang).",
     "fsdb_hs": "valid/ready handshake statistics on clk: throughput, longest stall, stuck at the end.",
-    "fsdb_drivers": "RTL statements (file:line) that drive a signal; reads the KDB (simv.daidir next to the FSDB).",
+    "fsdb_drivers": "RTL statements (file:line) that drive a signal; reads the design from simv.daidir next to the FSDB (any VCS compile, no -kdb needed).",
     "fsdb_loads": "RTL statements (file:line) that read a signal.",
     "fsdb_fanin": "One level of fan-in: the signals the driver statements read (role data/ctrl) and the signal itself, every change in begin/end merged in time order.",
     "fsdb_xtrace": "Follow an X on a signal at `at` back through its drivers to the source.",
-    "fsdb_path": "Static register path upstream of a signal (stage = register count), from the KDB.",
+    "fsdb_path": "Static register path upstream of a signal (stage = register count), from the design.",
     "fsdb_timeline": "One upstream chain of a signal's value at `at`: per stage the value, when it was produced, the inputs then, and cycles from `at`.",
     "fsdb_errors": "UVM/SVA errors of a run.log, their counts, and the DUT signals they name.",
     "fsdb_daemon": "The background server fsdb_* and cov_* calls share, which holds one Verdi license while it lives: status (time until it exits), or stop to free the license now.",
@@ -97,7 +97,8 @@ OPT_NAMES = {"-b": "begin", "-e": "end", "-o": "out", "--re": "regex"}
 # Outputs fsdbrc reads, saved for fsdb_rc: command -> fsdbrc option.
 SAVED = {"timeline": "timeline", "errors": "errors", "value": "seen", "sample": "seen", "changes": "seen"}
 EXIT_MEANING = {
-    "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "KDB unavailable",
+    "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB",
+              3: "no design database (slang and the KDB both unavailable)",
               4: "license, FSDB file or tool failure"},
     "objq": {1: "the call is written wrong", 2: "a name is not in the FSDB", 3: "class-object helper unavailable",
              4: "FSDB file or tool failure"},

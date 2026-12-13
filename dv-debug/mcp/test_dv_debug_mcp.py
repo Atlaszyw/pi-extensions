@@ -155,7 +155,14 @@ class ServerTest(unittest.TestCase):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
         self.assertEqual(len(tools), 34)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
-        self.assertEqual(mcp.EXIT_MEANING["fsdbq"][3], "KDB unavailable")
+        # fsdbq's exit meanings are fsdbq_core's (2-4; 1 says "call" for a tool call)
+        core = load("fsdbq_core", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
+        for code, what, _ in core.EXIT_DOC:
+            if code in (2, 3, 4):
+                self.assertEqual(mcp.EXIT_MEANING["fsdbq"][code], what)
+        self.assertNotIn("KDB", mcp.__doc__.replace("FSDBQ_ENGINE=kdb", ""))
+        for name, t in tools.items():  # tracing reads slang's index; the KDB is only a fallback
+            self.assertNotIn("KDB", t.get("description", ""), name)
         v = tools["fsdb_value"]["inputSchema"]
         self.assertEqual(v["required"], ["fsdb", "signals"])
         self.assertNotIn("begin", v["properties"])  # value uses no window
