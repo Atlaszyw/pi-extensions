@@ -120,12 +120,15 @@ class TestCommand(TempDir):
 DESIGN = os.path.join(HERE, "testdata", "slang", "design.sv")
 
 
-def mark(name):
-    """'<abs design.sv>:<line>' of the line ending with '// L:<name>'."""
-    with open(DESIGN) as fh:
+CLASSES = os.path.join(HERE, "testdata", "slang", "classes.sv")
+
+
+def mark(name, path=DESIGN):
+    """'<abs file>:<line>' of the line ending with '// L:<name>'."""
+    with open(path, encoding="utf-8") as fh:
         for i, ln in enumerate(fh, 1):
             if ln.rstrip().endswith("// L:" + name):
-                return "%s:%d" % (os.path.realpath(DESIGN), i)
+                return "%s:%d" % (os.path.realpath(path), i)
     raise KeyError(name)
 
 
@@ -513,6 +516,14 @@ class TestLoad(TempDir):
         self.assertIn("top2.c", ix.names)
         self.assertEqual(ix.drivers("top2.c")[0][3], "top2.d")
 
+    def test_class_index_cached_separately(self):
+        S.load(self.daidir, ["top"])
+        S.load_classes(self.daidir)
+        self.assertEqual(self.runs(), 2)
+        S.load(self.daidir, ["top"])
+        S.load_classes(self.daidir)
+        self.assertEqual(self.runs(), 2)
+
     def test_errors_kept(self):
         with open(self.src, "a") as fh:
             fh.write("\nmodule extra; import nopkg::*; endmodule\n")
@@ -522,6 +533,40 @@ class TestLoad(TempDir):
         self.assertIn("top.cnt", ix.names)
         self.assertTrue(ix.errors)
         self.assertIn("nopkg", ix.errors[0])
+
+
+
+@unittest.skipIf(S.find_slang() is None, "slang not found (FSDBQ_SLANG, PATH, ~/.local/bin)")
+class TestClasses(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="slang_db_cls.")
+        os.environ["FSDBQ_CACHE"] = os.path.join(cls.tmp, "cache")
+        d = os.path.join(cls.tmp, "simv.daidir")
+        write(os.path.join(d, "vcs_rebuild"), "vcs '%s' -o simv\n" % CLASSES)
+        cls.ci = S.load_classes(d)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.pop("FSDBQ_CACHE", None)
+        shutil.rmtree(cls.tmp, True)
+
+    def test_class_base(self):
+        self.assertEqual(self.ci.base("tpkg.my_sb"), "tpkg.base_sb")
+        self.assertIsNone(self.ci.base("tpkg.base_sb"))
+        self.assertIn("tpkg.item", self.ci.classes)
+
+    def test_class_writers(self):
+        m = lambda n: mark(n, CLASSES)
+        w = self.ci.writers("tpkg.my_sb", "match_cnt")
+        self.assertIn(("tpkg.base_sb", "write", m("w_inc"), "match_cnt++;"), w)
+        self.assertIn(("tpkg.my_sb", "check", m("c_inc"), "match_cnt += 0;"), w)
+        self.assertEqual([x[2] for x in self.ci.writers("tpkg.my_sb", "q")], [m("w_push")])
+        self.assertEqual(self.ci.writers("tpkg.my_sb", "miss"), [("tpkg.my_sb", "check", m("c_miss"), "miss = miss + 1;")])
+        self.assertIn(("tpkg.seq", "body", m("s_addr"), "t.addr = 8'h10;"), self.ci.writers("tpkg.item", "addr"))
+        self.assertEqual(self.ci.writers("tpkg.my_sb", "nope"), [])
+        self.assertTrue(self.ci.has_field("tpkg.my_sb", "match_cnt"))
+        self.assertFalse(self.ci.has_field("tpkg.my_sb", "nope"))
 
 
 if __name__ == "__main__":

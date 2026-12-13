@@ -1031,6 +1031,143 @@ def index_from_ast(ast, cwd):
     return b.ix
 
 
+# ---------------------------------------------------------------- classes
+
+_QUEUE_METHODS = ("push_back", "push_front", "pop_back", "pop_front", "insert", "delete",
+                  "shuffle", "sort", "rsort", "reverse")
+
+
+class ClassIndex(object):
+    """Classes of a compile: base classes, fields, and the class-method
+    statements that write each field (objq writers). Class names are
+    'pkg.cls' ('$unit.cls' outside packages), as objq prints them."""
+
+    def __init__(self):
+        self.classes = set()
+        self.files = set()
+        self.notes = []
+        self.errors = []
+        self._base = {}    # class -> base class
+        self._fields = {}  # class -> fields it declares
+        self._writes = {}  # "declaring class.field" -> [[class, method, file:line, statement]]
+
+    def base(self, cls):
+        return self._base.get(cls)
+
+    def _chain(self, cls):
+        seen = set()
+        while cls and cls not in seen:
+            seen.add(cls)
+            yield cls
+            cls = self._base.get(cls)
+
+    def has_field(self, cls, field):
+        return any(field in self._fields.get(c, ()) for c in self._chain(cls))
+
+    def writers(self, cls, field):
+        """[(class, method, file:line, statement)] writing cls's field, from
+        the nearest class up the base chain that declares it."""
+        for c in self._chain(cls):
+            if field in self._fields.get(c, ()):
+                return [tuple(w) for w in self._writes.get(c + "." + field, [])]
+        return []
+
+    def to_json(self):
+        return {"classes": sorted(self.classes), "files": sorted(self.files), "base": self._base,
+                "fields": self._fields, "writes": self._writes}
+
+    @classmethod
+    def from_json(cls, d):
+        ci = cls()
+        ci.classes, ci.files = set(d["classes"]), set(d["files"])
+        ci._base, ci._fields, ci._writes = d["base"], d["fields"], d["writes"]
+        return ci
+
+
+def classes_from_ast(ast, cwd):
+    """ClassIndex of an unscoped slang --ast-json output."""
+    b = _Builder(cwd)
+    ci = ClassIndex()
+    name_of, prop, subs = {}, {}, []
+
+    def scan(n, ctx):
+        if isinstance(n, list):
+            for v in n:
+                scan(v, ctx)
+            return
+        if not isinstance(n, dict):
+            return
+        k = n.get("kind")
+        if k == "Package" and n.get("name"):
+            ctx = n["name"]
+        elif k == "CompilationUnit":
+            ctx = "$unit"
+        elif k in ("Instance", "Definition") and n.get("name") and ctx == "$unit":
+            ctx = n["name"]
+        if k == "ClassType" and n.get("name"):
+            full = "%s.%s" % (ctx or "$unit", n["name"])
+            name_of[str(n.get("addr"))] = full
+            ci.classes.add(full)
+            ci._fields.setdefault(full, [])
+            if n.get("baseClass"):
+                ci._base[full] = n["baseClass"]  # resolved below
+            for m in n.get("members") or []:
+                if isinstance(m, dict) and m.get("kind") == "ClassProperty" and m.get("name"):
+                    prop[str(m.get("addr"))] = (full, m["name"])
+                    ci._fields[full].append(m["name"])
+                elif isinstance(m, dict) and m.get("kind") == "Subroutine":
+                    subs.append((full, m))
+            return
+        for v in n.values():
+            if isinstance(v, (dict, list)):
+                scan(v, ctx)
+
+    scan(ast, None)
+    for c, bref in list(ci._base.items()):
+        a, _, nm = str(bref).partition(" ")
+        ci._base[c] = name_of.get(a) or nm or None
+
+    def owner(e):
+        while isinstance(e, dict) and e.get("kind") in _SEL:
+            e = e.get("value")
+        if not isinstance(e, dict):
+            return None
+        ref = e.get("member") if e.get("kind") == "MemberAccess" else e.get("symbol")
+        return prop.get(str(ref or "").split(" ", 1)[0])
+
+    def walk(s, cls, meth):
+        if isinstance(s, list):
+            for v in s:
+                walk(v, cls, meth)
+            return
+        if not isinstance(s, dict):
+            return
+        k = s.get("kind")
+        hit = None
+        if k == "ExpressionStatement":
+            e = s.get("expr") or {}
+            ek = e.get("kind")
+            if ek == "Assignment":
+                hit = owner(e.get("left"))
+            elif ek == "UnaryOp" and e.get("op") in _INC:
+                hit = owner(e.get("operand"))
+            elif ek == "Call" and e.get("subroutine") in _QUEUE_METHODS and e.get("arguments"):
+                hit = owner(e["arguments"][0])
+        elif k == "ProceduralAssign":
+            hit = owner((s.get("assignment") or {}).get("left"))
+        if hit:
+            ci._writes.setdefault("%s.%s" % hit, []).append([cls, meth, b.loc(s), b.text(s)])
+            return
+        for v in s.values():
+            if isinstance(v, (dict, list)):
+                walk(v, cls, meth)
+
+    for cls, sub in subs:
+        walk(sub.get("body"), cls, sub.get("name") or "")
+    ci.files = b.ix.files
+    return ci
+
+
 # ---------------------------------------------------------------- run + cache
 
 def _cache_dir():
@@ -1066,6 +1203,17 @@ def load(daidir, tops):
     """The Index of the design compiled into daidir (scoped to tops), from
     the cache when vcs_rebuild, the sources and slang are unchanged, else
     from a new slang run. Raises SlangUnavailable with the reason."""
+    return _load(daidir, tops, "design", Index, index_from_ast)
+
+
+def load_classes(daidir):
+    """The ClassIndex of the classes compiled into daidir: one slang run
+    without --ast-json-scope (classes live in packages, which cannot be
+    scoped), cached apart from the design index."""
+    return _load(daidir, [], "classes", ClassIndex, classes_from_ast)
+
+
+def _load(daidir, tops, kind, cls, build):
     import hashlib
     import json
     import subprocess
@@ -1080,7 +1228,7 @@ def load(daidir, tops):
     if sid is None or not os.access(sid[0], os.X_OK):
         raise SlangUnavailable("slang not found%s" % (": %s" % slang if slang else
                                                        " (set FSDBQ_SLANG, or put slang on PATH)"))
-    key = hashlib.sha1("\0".join([os.path.realpath(daidir)] + list(tops) + [sid[0]]).encode()).hexdigest()
+    key = hashlib.sha1("\0".join([kind, os.path.realpath(daidir)] + list(tops) + [sid[0]]).encode()).hexdigest()
     cdir = _cache_dir()
     cfile = os.path.join(cdir, key + ".json")
     stamp = {"format": FORMAT, "rebuild": built, "slang": sid, "tops": list(tops),
@@ -1089,7 +1237,7 @@ def load(daidir, tops):
         with open(cfile, encoding="utf-8") as fh:
             rec = json.load(fh)
         if rec.get("stamp") == stamp and all(_mtime(f) == t for f, t in rec["files"].items()):
-            ix = Index.from_json(rec["index"])
+            ix = cls.from_json(rec["index"])
             ix.errors = rec.get("errors", [])
             ix.notes = _changed_notes(ix, built)
             return ix
@@ -1115,7 +1263,7 @@ def load(daidir, tops):
         if os.path.getsize(jpath) == 0:
             last = [ln for ln in out.splitlines() if ln.strip()][-1:] or [""]
             raise SlangUnavailable("slang produced no AST (exit %d): %s" % (p.returncode, last[0].strip()))
-        ix = index_from_ast(_load_json_stream(jpath), cwd)
+        ix = build(_load_json_stream(jpath), cwd)
         try:  # every file slang read, include files too: the stamp and the notes watch them
             with open(dpath, encoding="utf-8", errors="replace") as fh:
                 ix.files.update(os.path.realpath(os.path.join(cwd, ln.strip())) for ln in fh if ln.strip())
