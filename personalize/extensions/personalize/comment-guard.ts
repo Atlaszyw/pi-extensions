@@ -43,7 +43,8 @@ export function rejection(tool: string, path: string, added: readonly CommentLin
 		`personalize: ${tool} of ${path} rejected: it adds ${added.length} comment line(s):`,
 		...listed,
 		"The user does not want comments added to code (this includes docstrings and trailing comments). " +
-			"Resubmit the change without them. Rewording or removing existing comments is fine.",
+			"Resubmit the change without them. Rewording or removing existing comments is fine. " +
+			"If a listed line is code rather than a comment, do not change it to satisfy this check; tell the user, who can run /comments allow.",
 	].join("\n");
 }
 

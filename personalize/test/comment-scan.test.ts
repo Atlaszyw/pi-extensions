@@ -109,3 +109,55 @@ test("judgeChange: non-code files pass; edits and writes of code are judged", ()
 	assert.deepEqual(judgeChange("a.ts", undefined, { kind: "edit", edits: [{ oldText: "a", newText: "// c" }] }), []);
 	assert.equal(judgeChange("new.ts", undefined, { kind: "write", content: "// c\nexport const a = 1;\n" }).length, 1);
 });
+
+test("JS/TS: an escaped slash in a regex literal is not a comment", () => {
+	assert.deepEqual(lines("a.ts", 'const r = p.replace(/^\\//, "");'), []);
+	assert.deepEqual(lines("a.ts", "const parts = s.split(/\\//);"), []);
+	assert.deepEqual(lines("a.js", "const url = /^https?:\\/\\//;"), []);
+});
+
+test("Python: a triple-quoted string inside brackets is a value, not a docstring", () => {
+	const dedent = 'def test_parse():\n    src = textwrap.dedent(\n        """\\\n        a = 1\n        """\n    )';
+	assert.deepEqual(lines("a.py", dedent), []);
+	assert.deepEqual(lines("a.py", 'cur.execute(\n    """SELECT 1"""\n)'), []);
+	assert.deepEqual(lines("a.py", 'def f():\n    """Doc."""\n    return 1'), [2]);
+});
+
+test("HDL, magic and lint directives are not comments", () => {
+	for (const [name, text] of [
+		["a.sv", "// synthesis translate_off"],
+		["a.sv", "// coverage off"],
+		["a.sv", "//VCS coverage off"],
+		["a.sv", "// spyglass disable_block W123"],
+		["a.sv", "// verilog_lint: waive line-length"],
+		["a.vhd", "-- synthesis translate_off"],
+		["a.ts", '/// <reference types="node" />'],
+		["a.rb", "# frozen_string_literal: true"],
+		["a.hs", "{-# LANGUAGE GADTs #-}"],
+		["a.go", "// +build linux"],
+		["a.go", "//export Foo"],
+		["a.c", "case 1: /* fallthrough */"],
+		["a.py", "# ruff: noqa"],
+		["a.py", "x = 1  # NOQA"],
+		["a.py", "x = run(cmd)  # nosec"],
+		["a.sol", "// SPDX-License-Identifier: MIT"],
+		["a.js", "const a = /*#__PURE__*/ f();"],
+		["a.js", 'import(/* webpackChunkName: "x" */ "./x");'],
+	]) {
+		assert.deepEqual(lines(name, text), [], `${name}: ${text}`);
+	}
+});
+
+test("directive words must stand alone", () => {
+	assert.deepEqual(lines("a.ts", "// regional settings"), [1]);
+	assert.deepEqual(lines("a.py", "# pragmatic choice"), [1]);
+	assert.deepEqual(lines("a.go", "// export the value"), [1]);
+});
+
+test("shell: a heredoc body is data, not code", () => {
+	const text = "cat > run.sh <<'EOF'\n#!/bin/bash\nvcs -f files.f # flags\nEOF\necho done # c";
+	assert.deepEqual(lines("a.sh", text), [5]);
+	assert.deepEqual(lines("a.sh", "cat <<-EOF\n\t# not a comment\n\tEOF\n# real"), [4]);
+	assert.deepEqual(lines("a.sh", 'cat <<"END" > x.c\n#include <stdio.h>\nEND'), []);
+	assert.deepEqual(lines("a.sh", 'cat <<< "x" # c'), [1]);
+});

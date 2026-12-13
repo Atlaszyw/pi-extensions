@@ -4,9 +4,11 @@
  *
  * The language comes from the file's extension (or name, for Makefile and the like). A file is
  * scanned once from its start, skipping string literals, so a `//` in a URL or a `#` in `$#` is
- * not taken for a comment. This is a line scanner, not a parser: rare constructs can fool it.
- * Lint, type-checker, formatter and synthesis directives (`# noqa`, `// eslint-disable`,
- * `// synopsys translate_off`, …) and a first-line shebang do not count as comments.
+ * not taken for a comment; a backslash escapes the next character also outside strings (so the
+ * `\//` of a regex literal is not a comment); shell heredoc bodies are data. This is a line
+ * scanner, not a parser: rare constructs can fool it. Lint, type-checker, formatter, synthesis
+ * and coverage directives and functional "magic comments" (`# noqa`, `// eslint-disable`,
+ * `// synthesis translate_off`, `/// <reference …/>`, …) and a first-line shebang are not comments.
  */
 import { basename, extname } from "node:path";
 
@@ -17,8 +19,10 @@ export interface CommentSyntax {
 	quotes: string[];
 	/** `#` starts a comment only at the line start or after a blank (shell's `$#`, `${#a}`). */
 	hashNeedsSpace?: boolean;
-	/** A triple-quoted string with only blanks before it on its line is a docstring, a comment. */
+	/** A triple-quoted string with only blanks before it on its line, outside brackets, is a docstring, a comment. */
 	docstrings?: boolean;
+	/** `<<EOF` … `EOF` bodies are data (shells). */
+	heredocs?: boolean;
 }
 
 export interface CommentLine {
@@ -38,6 +42,7 @@ const DOUBLE_ONLY: CommentSyntax = { line: ["//"], block: [SLASH_BLOCK], quotes:
 const CSS: CommentSyntax = { line: [], block: [SLASH_BLOCK], quotes: ['"', "'"] };
 const PYTHON: CommentSyntax = { line: ["#"], block: [], quotes: ['"""', "'''", '"', "'"], docstrings: true };
 const HASH: CommentSyntax = { line: ["#"], block: [], quotes: ['"', "'"], hashNeedsSpace: true };
+const SHELL: CommentSyntax = { ...HASH, heredocs: true };
 const LUA: CommentSyntax = { line: ["--"], block: [["--[[", "]]"]], quotes: ['"', "'"] };
 const SQL: CommentSyntax = { line: ["--"], block: [SLASH_BLOCK], quotes: ["'", '"'] };
 const HASKELL: CommentSyntax = { line: ["--"], block: [["{-", "-}"]], quotes: ['"'] };
@@ -55,7 +60,8 @@ add(JS, "js jsx mjs cjs ts tsx mts cts go");
 add(DOUBLE_ONLY, "rs swift sv svh v vh");
 add(CSS, "css");
 add(PYTHON, "py pyi");
-add(HASH, "sh bash zsh fish ksh rb pl pm r tcl mk cmake yaml yml toml nix ex exs jl ps1 conf cfg awk dockerfile");
+add(SHELL, "sh bash zsh ksh");
+add(HASH, "fish rb pl pm r tcl mk cmake yaml yml toml nix ex exs jl ps1 conf cfg awk dockerfile");
 add(LUA, "lua");
 add(SQL, "sql");
 add(HASKELL, "hs elm");
@@ -79,23 +85,78 @@ export function syntaxFor(path: string): CommentSyntax | undefined {
 
 /** Comment markers stripped before a comment is checked for being a directive. */
 const MARKER = /^(?:\/\/[/!]?|\/\*+|#+|--(?:\[\[)?|;+|<!--|\{-|"""|''')\s*/;
-const DIRECTIVE =
-	/^(-\*-|noqa\b|type:\s*ignore|pylint:|pyright:|mypy:|fmt:\s*(off|on|skip)|isort:|eslint|prettier-ignore|@ts-|istanbul ignore|c8 ignore|biome-ignore|go:|nolint|NOLINT|clang-format|synopsys|pragma|verilator|cadence|shellcheck|rubocop:|#?region|#?endregion)/;
+/** Directives recognized by the comment's text after its marker. */
+const DIRECTIVE = new RegExp(
+	`^(?:${[
+		"-\\*-",
+		"(?:noqa|NOQA)\\b",
+		"ruff:",
+		"nosec\\b",
+		"type:\\s*ignore\\b",
+		"pylint:",
+		"pyright:",
+		"mypy:",
+		"fmt:\\s*(?:off|on|skip)\\b",
+		"isort:",
+		"eslint(?:-disable|-enable|-env)?(?:-next-line|-line)?\\b",
+		"prettier-ignore\\b",
+		"@ts-",
+		"(?:istanbul|c8) ignore\\b",
+		"biome-ignore\\b",
+		"<reference\\b",
+		"[#@]__PURE__",
+		"webpack[A-Z]\\w*:",
+		"fallthrough\\b",
+		"\\+build\\b",
+		"nolint\\b",
+		"NOLINT",
+		"clang-format\\s+(?:off|on)\\b",
+		"frozen_string_literal:",
+		"rubocop:",
+		"shellcheck\\s",
+		"synopsys\\b",
+		"synthesis\\b",
+		"pragma\\b",
+		"verilator\\b",
+		"cadence\\b",
+		"coverage\\s+(?:off|on)\\b",
+		"VCS\\b",
+		"spyglass\\b",
+		"verilog_(?:lint|format):",
+		"lint_(?:off|on|checking)\\b",
+		"SPDX-License-Identifier:",
+		"#?(?:end)?region\\b",
+	].join("|")})`,
+);
+/** Directives that depend on their exact spelling, recognized on the raw comment: Go's //go: and //export, Haskell pragmas. */
+const RAW_DIRECTIVE = /^(?:\/\/(?:go:\w|export\s|line\s)|\{-#)/;
 
 function isDirective(comment: string, row: number, source: string): boolean {
 	if (row === 0 && source.startsWith("#!")) return true;
-	return DIRECTIVE.test(comment.replace(MARKER, ""));
+	return RAW_DIRECTIVE.test(comment) || DIRECTIVE.test(comment.replace(MARKER, ""));
 }
 
-type Carry = { kind: "block"; close: string } | { kind: "string"; close: string; multiline: boolean };
+const HEREDOC = /^<<-?\s*\\?(["']?)([A-Za-z_][\w.-]*)\1/;
+
+type Carry =
+	| { kind: "block"; close: string }
+	| { kind: "string"; close: string; multiline: boolean }
+	| { kind: "heredoc"; end: string };
 
 export function commentLines(text: string, syntax: CommentSyntax): CommentLine[] {
 	const blocks = [...syntax.block].sort((a, b) => b[0].length - a[0].length);
 	const out: CommentLine[] = [];
 	let carry: Carry | undefined;
+	/** Open brackets in code, for telling a docstring from a triple-quoted value. */
+	let depth = 0;
 	const rows = text.replace(/\r\n?/g, "\n").split("\n");
 	rows.forEach((line, row) => {
+		if (carry?.kind === "heredoc") {
+			if (line.trim() === carry.end) carry = undefined;
+			return;
+		}
 		const parts: string[] = [];
+		let heredocEnd: string | undefined;
 		let i = 0;
 		/** Collect a block comment's text from `from` (its opening or the line start) to its close. */
 		const inBlock = (from: number, searchFrom: number, close: string) => {
@@ -138,6 +199,23 @@ export function commentLines(text: string, syntax: CommentSyntax): CommentLine[]
 				continue;
 			}
 			if (i >= line.length) break;
+			const ch = line[i];
+			if (ch === "\\") {
+				i += 2;
+				continue;
+			}
+			if (syntax.heredocs && line.startsWith("<<", i)) {
+				if (line[i + 2] === "<") {
+					i += 3;
+					continue;
+				}
+				const m = HEREDOC.exec(line.slice(i));
+				if (m) {
+					heredocEnd ??= m[2];
+					i += m[0].length;
+					continue;
+				}
+			}
 			const block = blocks.find(([open]) => line.startsWith(open, i));
 			if (block) {
 				inBlock(i, i + block[0].length, block[1]);
@@ -152,7 +230,7 @@ export function commentLines(text: string, syntax: CommentSyntax): CommentLine[]
 			}
 			const quote = syntax.quotes.find((q) => line.startsWith(q, i));
 			if (quote) {
-				if (syntax.docstrings && quote.length === 3 && line.slice(0, i).trim() === "") {
+				if (syntax.docstrings && quote.length === 3 && depth === 0 && line.slice(0, i).trim() === "") {
 					inBlock(i, i + 3, quote);
 					continue;
 				}
@@ -160,9 +238,12 @@ export function commentLines(text: string, syntax: CommentSyntax): CommentLine[]
 				i += quote.length;
 				continue;
 			}
+			if (ch === "(" || ch === "[" || ch === "{") depth++;
+			else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
 			i++;
 		}
 		if (carry?.kind === "string" && !carry.multiline) carry = undefined;
+		if (heredocEnd !== undefined && carry === undefined) carry = { kind: "heredoc", end: heredocEnd };
 		if (parts.length === 0) return;
 		const comment = parts.join(" ").trim();
 		const source = line.trim();

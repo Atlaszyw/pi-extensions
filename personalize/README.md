@@ -88,9 +88,16 @@ tab scope · re:<pattern> regex · "phrase" exact
 
 - 比较修改前后整个文件的注释行数，变多就拒绝。edit 的各段替换先套到文件原文上，得到修改后的全文再比较，所以字符串、块注释从哪里开始都按整篇算，不会因为替换片段从中间截断而误判。
 - 改写已有注释（行数不变）、删除注释都放行。新建文件没有"修改前"，里面的注释都算新增。
-- 块注释跨几行就算几行；行尾注释所在的行也算注释行；Python 的 docstring（行首就是三引号字符串）算注释。
-- 不算注释的：第 1 行的 shebang（`#!`），以及 lint、类型检查、格式化、综合和仿真工具的指令，例如 `# noqa`、`# type: ignore`、`# -*- coding -*-`、`// eslint-disable-next-line`、`// @ts-expect-error`、`// prettier-ignore`、`//go:build`、`// NOLINT`、`// clang-format off`、`// synopsys translate_off`、`// pragma`、`// verilator lint_off`、`# shellcheck disable`、`// #region`。
-- 字符串里的内容跳过：URL 里的 `//`、shell 的 `$#` 和 `${#a[@]}`、SV 的 `8'hFF`、Rust 的生命周期 `'a` 都不会被当成注释。
+- 块注释跨几行就算几行；行尾注释所在的行也算注释行；Python 的 docstring（三引号字符串前面只有空白，而且不在括号里）算注释，括号里换行写的三引号字符串（如 `textwrap.dedent("""…""")`、`cur.execute("""SQL""")`）是值，不算。
+- 不算注释的：第 1 行的 shebang（`#!`），以及各种工具指令和会影响行为的"魔法注释"：
+  - Python：`# noqa`/`# NOQA`、`# ruff: noqa`、`# nosec`、`# type: ignore`、`# pylint:`、`# fmt: off`、`# -*- coding -*-`
+  - JS/TS：`// eslint-disable…`、`// @ts-expect-error`、`// prettier-ignore`、`/// <reference …/>`、`/*#__PURE__*/`、`/* webpackChunkName: … */`
+  - Go、C、Haskell、Ruby、shell：`//go:build`、`// +build`、`//export`、`// NOLINT`、`// clang-format off`、`/* fallthrough */`、`{-# LANGUAGE … #-}`、`# frozen_string_literal:`、`# shellcheck disable`
+  - HDL：`// synopsys …`、`// synthesis translate_off`（VHDL 的 `-- synthesis` 也算）、`// pragma`、`// verilator lint_off`、`// coverage off`、`//VCS coverage off`、`// spyglass disable_block`、`// verilog_lint: waive`
+  - 其他：`// SPDX-License-Identifier:`、`// #region`
+
+  这些词要单独成词：`// regional`、`# pragmatic` 照样是注释。
+- 字符串里的内容跳过：URL 里的 `//`、shell 的 `$#` 和 `${#a[@]}`、SV 的 `8'hFF`、Rust 的生命周期 `'a` 都不会被当成注释。字符串外的反斜杠也会转义下一个字符，所以正则字面量里的 `\//`（如 `p.replace(/^\//, "")`）不算注释。sh/bash/zsh/ksh 的 heredoc（`<<EOF` … `EOF`）内容是数据，里面的 `#!/bin/bash`、`#include` 不算注释。
 
 检查的文件（按扩展名，`Makefile`、`Dockerfile`、`CMakeLists.txt` 按文件名）：
 
@@ -112,8 +119,10 @@ Markdown、纯文本、JSON、CSV 和认不出的扩展名都不检查。
 ```
 personalize: edit of code.py rejected: it adds 1 comment line(s):
   L1: # set x
-The user does not want comments added to code (this includes docstrings and trailing comments). Resubmit the change without them. Rewording or removing existing comments is fine.
+The user does not want comments added to code (this includes docstrings and trailing comments). Resubmit the change without them. Rewording or removing existing comments is fine. If a listed line is code rather than a comment, do not change it to satisfy this check; tell the user, who can run /comments allow.
 ```
+
+  最后一句是给误判留的出路：列出的行其实是代码时，模型不该为了过检查去改代码，而是告诉你，由你决定要不要 `/comments allow`。
 
   最多列 5 行，多出的写成 `… and N more`。codemode 等工具里发起的 edit / write 同样检查。
 
@@ -122,7 +131,7 @@ The user does not want comments added to code (this includes docstrings and trai
 - 用 bash 写的文件（heredoc、`sed -i`、python 脚本）pi 看不到写入，不检查。
 - pi 的 edit 允许替换文本和原文有细微出入（模糊匹配）。扩展精确匹配不上时，只比较替换前后的文本片段，报出的注释行不带行号。
 - 读不到的已有文件被 write 整个覆盖时，当作新文件处理，里面原有的注释也会算成新增。
-- 这是按行扫描，不是语法解析：少见的写法（比如 heredoc 里的 `#`、正则字面量里的 `//`）可能被误判。误判时可以先 `/comments allow`。
+- 这是按行扫描，不是语法解析，以下写法可能被误判成注释：正则字面量 `/[/*]/`；JSX 文本里的 URL；没建模的多行字符串（Rust 的跨行 `"…"` 和 `r#"…"#`、C++ 的 `R"(…)"`、Java/Kotlin/Swift/Dart/TOML 的 `"""`、Lua 的 `[[…]]`、YAML 的块标量）；fish、Ruby、Perl 的 heredoc；SCSS 不带引号的 `url(http://…)`；SV 转义标识符里的 `/*`。误判时可以先 `/comments allow`。
 
 ## 压缩模型
 
@@ -198,7 +207,7 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 ## 测试
 
 ```bash
-npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断、注释识别（64 个）
+npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断、注释识别（70 个）
 npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），16 个场景
 npm run test:resume       # /resume 窗口标记接 pi 真实的 SessionSelectorComponent：圆点、说明行、回车被拦下、只包一层、关掉后不标、/reload 后由新代码接管（5 个）
 npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash，压缩 deepseek-anthropic/deepseek-v4-flash
@@ -252,6 +261,7 @@ test/settings.test.ts                        单元测试：设置文件
 test/open-registry.test.ts                   单元测试：会话登记
 test/resume-marks.mjs                        /resume 窗口标记接真实 SessionSelectorComponent
 test/comment-scan.test.ts                    单元测试：注释识别
+test/comment-guard.test.ts                   单元测试：拒绝理由的文字
 test/harness.mjs                             以 RPC 模式驱动 pi 的测试工具
 test/integration.mjs                         mock 端到端测试
 test/real-deepseek.mjs                       真实 API 冒烟测试
