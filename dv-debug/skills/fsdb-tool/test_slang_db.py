@@ -104,5 +104,150 @@ class TestCommand(TempDir):
         self.assertEqual(S.find_slang(), fake)
 
 
+DESIGN = os.path.join(HERE, "testdata", "slang", "design.sv")
+
+
+def mark(name):
+    """'<abs design.sv>:<line>' of the line ending with '// L:<name>'."""
+    with open(DESIGN) as fh:
+        for i, ln in enumerate(fh, 1):
+            if ln.rstrip().endswith("// L:" + name):
+                return "%s:%d" % (os.path.realpath(DESIGN), i)
+    raise KeyError(name)
+
+
+def index_of(tmp, design=DESIGN):
+    """Run the real slang on design (through a daidir whose vcs_rebuild
+    compiles it) and index the AST."""
+    import json
+    import subprocess
+    d = os.path.join(tmp, "simv.daidir")
+    write(os.path.join(d, "vcs_rebuild"), "vcs '-sverilog' '%s' '-o' 'simv' 2>&1\n" % design)
+    out = os.path.join(tmp, "ast.json")
+    argv, cwd = S.build_command(d, ["top"], out, S.find_slang(), S.COMPAT)
+    subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with open(out) as fh:
+        return S.index_from_ast(json.load(fh), cwd)
+
+
+@unittest.skipIf(S.find_slang() is None, "slang not found (FSDBQ_SLANG, PATH, ~/.local/bin)")
+class TestIndex(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="slang_db_idx.")
+        cls.ix = index_of(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, True)
+
+    def rows(self, which, name, kind=None):
+        rs = getattr(self.ix, which)(name)
+        return [r for r in rs if kind is None or r[0] == kind]
+
+    def test_names(self):
+        for n in ("top.cnt", "top.g_off[1].w", "top.g_off[2].w", "top.genblk2.t", "top.u_a.q",
+                  "top.u_a.r", "top.ifc.v", "top.u_a.u_mon.seen", "top.n"):
+            self.assertIn(n, self.ix.names)
+        self.assertIn("top.u_arr[1].r", self.ix.names)
+        self.assertIn("top.u_arr[2].r", self.ix.names)
+        for n in ("top.i", "top.chk.v", "top.g_off[0].w", "top.u_arr[0].r"):
+            self.assertNotIn(n, self.ix.names)
+
+    def test_drivers_nonblocking_with_ctrl(self):
+        data = self.rows("drivers", "top.cnt", "data")
+        self.assertEqual([r[1] for r in data], [mark("cnt_rst"), mark("cnt_inc")])
+        self.assertEqual(data[1][2], "cnt <= cnt + x;")
+        self.assertEqual(data[1][3].split(","), ["top.cnt", "top.x"])
+        ctrl = self.rows("drivers", "top.cnt", "ctrl")
+        self.assertEqual(sorted(set(r[1] for r in ctrl)), sorted([mark("cnt_if"), mark("cnt_en")]))
+        self.assertIn(["ctrl", mark("cnt_en"), "if (en) ...", "top.en"], ctrl)
+        self.assertTrue(self.ix.nonblocking(mark("cnt_inc")))
+        self.assertFalse(self.ix.nonblocking(mark("sub_q")))
+
+    def test_dead_branch_pruned(self):
+        self.assertEqual(self.rows("drivers", "top.dead"), [])
+        self.assertIn(mark("dead"), self.ix.pruned)
+        self.assertNotIn(mark("dead"), [r[1] for r in self.rows("loads", "top.x")])
+
+    def test_port_through(self):
+        d = self.rows("drivers", "top.w0")
+        self.assertEqual(d[0][0], "port")
+        self.assertEqual(d[0][3], "top.u_a.q")
+        self.assertIn(["data", mark("sub_q"), "assign q = r + 4'd1", "top.u_a.r"], d)
+        v = self.rows("drivers", "top.ifc.v")
+        self.assertEqual((v[0][0], v[0][3]), ("port", "top.u_b.q"))
+        self.assertIn(mark("sub_q"), [r[1] for r in v])
+
+    def test_two_instances_separate(self):
+        a = self.rows("drivers", "top.u_a.r")
+        b = self.rows("drivers", "top.u_b.r")
+        self.assertIn(["data", mark("sub_r"), "r <= d;", "top.u_a.d"], a)
+        self.assertIn(["data", mark("sub_r"), "r <= d;", "top.u_b.d"], b)
+        self.assertIn(["ctrl", mark("sub_r"), "if (ld) ...", "top.u_b.ld"], b)
+
+    def test_memory(self):
+        wr = self.rows("drivers", "top.mem", "data")
+        self.assertEqual([r[1] for r in wr], [mark("mem_wr")])
+        self.assertEqual(set(wr[0][3].split(",")), set(["top.din", "top.wp"]))  # left index is a read
+        rd = self.rows("drivers", "top.mo", "data")
+        self.assertEqual(rd[0][3], "top.mem[rp]")
+        self.assertIn(mark("mem_rd"), [r[1] for r in self.rows("loads", "top.mem")])
+
+    def test_select_reads(self):
+        self.assertEqual(self.rows("drivers", "top.y2", "data")[0][3], "top.x[5:2]")
+        self.assertEqual(self.rows("drivers", "top.hi_out", "data")[0][3], "top.pr")
+
+    def test_increment_and_loop(self):
+        d = self.rows("drivers", "top.n", "data")
+        self.assertEqual([r[1] for r in d], [mark("n0"), mark("n_inc")])
+        self.assertEqual(d[1][3], "top.n")
+        self.assertIn(["ctrl", mark("n_inc"), "if (bits[i]) ...", "top.bits[i]"], self.rows("drivers", "top.n"))
+
+    def test_loads(self):
+        en = self.rows("loads", "top.en")
+        self.assertIn(["data", mark("cnt_en"), "if (en) ...", ""], en)
+        self.assertIn(["ctrl", mark("cnt_inc"), "cnt <= cnt + x;", "top.cnt"], en)
+        self.assertIn(["port", mark("u_b"), "ld", "top.u_b.ld"], en)
+        self.assertIn(["ctrl", mark("sub_r"), "r <= d;", "top.u_b.r"], en)  # through the port
+        clk = [r[1] for r in self.rows("loads", "top.clk", "ctrl")]
+        for m in ("cnt_rst", "cnt_inc", "mem_wr", "sub_r", "mon_seen"):
+            self.assertIn(mark(m), clk)
+        x = self.rows("loads", "top.x")
+        self.assertIn(["data", mark("chk"), "chk(x);", ""], x)
+        self.assertIn(mark("sel_rd"), [r[1] for r in x])
+        self.assertIn(mark("while"), [r[1] for r in self.rows("loads", "top.wcnt", "data")])
+
+    def test_ports_map(self):
+        self.assertEqual(self.ix.ports("top.u_a"), {
+            "top.clk": "top.u_a.clk", "top.ld": "top.u_a.ld", "top.din": "top.u_a.d", "top.w0": "top.u_a.q"})
+        pb = self.ix.ports("top.u_b")
+        self.assertEqual(pb.get("top.ifc.v"), "top.u_b.q")
+        self.assertNotIn("top.x", pb)  # x[3:0] is not a single signal
+
+    def test_initial_delay(self):
+        d = self.rows("drivers", "top.a")
+        self.assertIn(["data", mark("init_a"), "a = 1;", ""], d)
+        self.assertTrue([r for r in d if r[0] == "ctrl" and r[2].startswith("#5") and r[3] == ""])
+
+    def test_files(self):
+        self.assertIn(os.path.realpath(DESIGN), self.ix.files)
+
+    def test_json_roundtrip(self):
+        import json
+        j = S.Index.from_json(json.loads(json.dumps(self.ix.to_json())))
+        for n in ("top.cnt", "top.w0", "top.en", "top.clk", "top.mem"):
+            self.assertEqual(j.drivers(n), self.ix.drivers(n))
+            self.assertEqual(j.loads(n), self.ix.loads(n))
+        self.assertEqual(j.ports("top.u_a"), self.ix.ports("top.u_a"))
+        self.assertEqual(j.names, self.ix.names)
+        self.assertEqual(j.pruned, self.ix.pruned)
+        self.assertTrue(j.nonblocking(mark("cnt_inc")))
+
+    def test_query_with_select(self):
+        self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
+        self.assertEqual(self.ix.drivers("top.nope"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
