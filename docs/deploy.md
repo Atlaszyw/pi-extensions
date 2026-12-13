@@ -47,7 +47,7 @@ cd ~/pi-extensions
 
 **以后更新**：用新文件夹替换旧的，保持路径不变，再运行一次 `./install.sh`，然后重启 pi，或在会话里执行 `/reload`。`pi list` 里已经有的包会跳过，只装新增的（`--uninstall` 也只卸掉确实装着的）；已装的包也会检查 MCP 用到的文件有没有可执行权限，缺了就补上。拷贝文件夹（zip、不带 `-p` 的 scp、有的共享盘）可能丢掉可执行位，这时 MCP server 起不来，或者调用工具时报 Permission denied。
 
-**compaction-model 改名为 personalize（2026-12-11）**：之前装过 `compaction-model` 的服务器，更新文件夹后先执行 `pi remove <文件夹>/compaction-model`（写 `pi list` 里显示的那个路径），再运行 `./install.sh` 装上 `personalize`。否则 pi 的设置里会留下一个指向已不存在目录的包。原来 `~/.pi/agent/compaction-model.json` 里的压缩模型会照常生效，第一次用 `/compaction-model` 或 `/capsule` 保存时会并入 `personalize.json`。
+**compaction-model 改名为 personalize（2026-12-11）**：之前装过 `compaction-model` 的服务器，更新文件夹后先执行 `pi remove <文件夹>/compaction-model`（写 `pi list` 里显示的那个路径），再运行 `./install.sh` 装上 `personalize`。否则 pi 的设置里会留下一个指向已不存在目录的包。原来 `~/.pi/agent/compaction-model.json` 里的压缩模型会照常生效，第一次用 `/compaction-model` 保存时会并入 `personalize.json`。
 
 install.sh 的选项：`--list`（同时显示哪些已经装了）、`--only a,b`、`--skip a,b`、`--dry-run`、`--uninstall`、`--pi /path/to/pi`。pi 的配置目录取 `PI_CODING_AGENT_DIR`，默认是 `~/.pi/agent`。
 

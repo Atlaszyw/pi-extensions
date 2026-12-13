@@ -337,30 +337,9 @@ test("a compaction model saved by older versions in compaction-model.json is use
 	try {
 		const data = await twoTurnsThenCompact(pi);
 		assert.equal(data.details.compactionModel, "mock-compact/compact-model");
-		await pi.prompt("/capsule block");
+		await pi.prompt("/compaction-model mock-compact/compact-model");
 		assert.equal(existsSync(legacy), false, "legacy file folded in and removed");
-		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
-			compactionModel: "mock-compact/compact-model",
-			capsule: { enabled: true, style: "block" },
-		});
-	} finally {
-		await pi.stop();
-	}
-});
-
-test("/capsule saves the style, turns it off, reports status and rejects unknown words", async () => {
-	const file = join(agentDir, "personalize.json");
-	const pi = startPi();
-	try {
-		await pi.prompt("/capsule half");
-		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: true, style: "half" } });
-		await pi.prompt("/capsule off");
-		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: false, style: "half" } });
-		await pi.prompt("/capsule status");
-		assert.ok(pi.notifications().some((m) => m.includes("胶囊标签：关") && m.includes("personalize.json")));
-		await pi.prompt("/capsule square");
-		assert.ok(pi.notifications().some((m) => m.includes("不认识 square")));
-		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { enabled: false, style: "half" } });
+		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { compactionModel: "mock-compact/compact-model" });
 	} finally {
 		await pi.stop();
 	}

@@ -3,9 +3,11 @@
  * imports, so it can be unit-tested with plain `node --test`.
  *
  *   {
- *     "compactionModel": "provider/model[:thinking]",
- *     "capsule": { "enabled": true, "style": "round" }
+ *     "compactionModel": "provider/model[:thinking]"
  *   }
+ *
+ * Keys this version does not know are kept as they are, such as "capsule" from versions that drew
+ * bracket labels as capsules.
  *
  * Older versions kept the compaction model in `<agentDir>/compaction-model.json` as
  * `{ "model": ... }`. That file is still read when personalize.json does not name a model, and
@@ -15,22 +17,9 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-export const CAPSULE_STYLES = ["round", "half", "block"] as const;
-export type CapsuleStyle = (typeof CAPSULE_STYLES)[number];
-
-export interface CapsuleSettings {
-	enabled?: boolean;
-	style?: CapsuleStyle;
-}
-
 export interface Settings {
 	/** `provider/model[:thinking]`; absent means "use the conversation model" (pi default). */
 	compactionModel?: string;
-	capsule?: CapsuleSettings;
-}
-
-export function isCapsuleStyle(value: unknown): value is CapsuleStyle {
-	return typeof value === "string" && (CAPSULE_STYLES as readonly string[]).includes(value);
 }
 
 function readJsonObject(file: string): Record<string, unknown> | undefined {
@@ -59,20 +48,6 @@ function checkSettings(file: string, data: Record<string, unknown>): Settings {
 	if (model !== undefined) {
 		if (typeof model !== "string") throw new Error(`Invalid ${file}: "compactionModel" must be a string`);
 		if (model.trim()) out.compactionModel = model;
-	}
-	const capsule = data.capsule;
-	if (capsule !== undefined) {
-		if (typeof capsule !== "object" || capsule === null || Array.isArray(capsule)) {
-			throw new Error(`Invalid ${file}: "capsule" must be an object`);
-		}
-		const { enabled, style } = capsule as Record<string, unknown>;
-		if (enabled !== undefined && typeof enabled !== "boolean") {
-			throw new Error(`Invalid ${file}: "capsule.enabled" must be true or false`);
-		}
-		if (style !== undefined && !isCapsuleStyle(style)) {
-			throw new Error(`Invalid ${file}: "capsule.style" must be one of ${CAPSULE_STYLES.join(", ")}`);
-		}
-		out.capsule = { ...(enabled === undefined ? {} : { enabled }), ...(style === undefined ? {} : { style }) };
 	}
 	return out;
 }
@@ -115,14 +90,6 @@ export function updateSettings(file: string, patch: Settings, legacyFile?: strin
 	if ("compactionModel" in patch) {
 		if (patch.compactionModel?.trim()) next.compactionModel = patch.compactionModel.trim();
 		else delete next.compactionModel;
-	}
-	if ("capsule" in patch) {
-		if (patch.capsule === undefined) delete next.capsule;
-		else {
-			const merged: Record<string, unknown> = { ...((raw.capsule as object) ?? {}), ...patch.capsule };
-			for (const key of Object.keys(merged)) if (merged[key] === undefined) delete merged[key];
-			next.capsule = merged;
-		}
 	}
 
 	const settings = checkSettings(file, next);

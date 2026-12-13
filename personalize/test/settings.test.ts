@@ -15,21 +15,21 @@ test("loadSettings: missing file yields empty settings", () => {
 test("updateSettings + loadSettings round-trip, creating parent dirs", () => {
 	const file = join(tmp(), "nested", "personalize.json");
 	updateSettings(file, { compactionModel: "deepseek/deepseek-flash" });
-	updateSettings(file, { capsule: { enabled: true, style: "half" } });
-	assert.deepEqual(loadSettings(file), {
-		compactionModel: "deepseek/deepseek-flash",
-		capsule: { enabled: true, style: "half" },
-	});
+	assert.deepEqual(loadSettings(file), { compactionModel: "deepseek/deepseek-flash" });
 	assert.ok(readFileSync(file, "utf8").endsWith("\n"));
 });
 
-test("updateSettings: undefined removes a key, other and unknown keys stay", () => {
+test("updateSettings: undefined removes a key; unknown keys, such as an old capsule, stay as they are", () => {
 	const file = join(tmp(), "p.json");
 	writeFileSync(file, JSON.stringify({ compactionModel: "a/b", capsule: { style: "block" }, future: 1 }));
 	updateSettings(file, { compactionModel: undefined });
 	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { style: "block" }, future: 1 });
-	updateSettings(file, { capsule: { enabled: false } });
-	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { capsule: { style: "block", enabled: false }, future: 1 });
+});
+
+test("loadSettings: an old capsule key is ignored, whatever it holds", () => {
+	const file = join(tmp(), "p.json");
+	writeFileSync(file, JSON.stringify({ capsule: "on" }));
+	assert.deepEqual(loadSettings(file), {});
 });
 
 test("loadSettings: invalid JSON throws a message naming the file", () => {
@@ -42,9 +42,7 @@ test("loadSettings: wrong types are rejected", () => {
 	const dir = tmp();
 	const cases: [unknown, RegExp][] = [
 		[{ compactionModel: 42 }, /compactionModel/],
-		[{ capsule: "on" }, /capsule/],
-		[{ capsule: { enabled: "yes" } }, /capsule\.enabled/],
-		[{ capsule: { style: "square" } }, /capsule\.style/],
+		[{ compactionModel: ["a/b"] }, /compactionModel/],
 	];
 	for (const [data, re] of cases) {
 		const file = join(dir, "bad.json");
@@ -53,11 +51,11 @@ test("loadSettings: wrong types are rejected", () => {
 	}
 });
 
-test("updateSettings: a bad patch writes nothing", () => {
+test("updateSettings: a malformed file is reported and left as it is", () => {
 	const file = join(tmp(), "p.json");
-	updateSettings(file, { compactionModel: "a/b" });
-	assert.throws(() => updateSettings(file, { capsule: { style: "square" as "round" } }), /capsule\.style/);
-	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { compactionModel: "a/b" });
+	writeFileSync(file, JSON.stringify({ compactionModel: 42 }));
+	assert.throws(() => updateSettings(file, {}), /compactionModel/);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { compactionModel: 42 });
 });
 
 test("legacy compaction-model.json is read until the first save folds it in and removes it", () => {
@@ -67,10 +65,10 @@ test("legacy compaction-model.json is read until the first save folds it in and 
 	writeFileSync(legacy, JSON.stringify({ model: "old/model:high" }));
 	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "old/model:high" });
 
-	// Saving something else keeps the legacy model, in the new file.
-	updateSettings(file, { capsule: { style: "half" } }, legacy);
+	// Any save keeps the legacy model, in the new file.
+	updateSettings(file, {}, legacy);
 	assert.equal(existsSync(legacy), false);
-	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "old/model:high", capsule: { style: "half" } });
+	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "old/model:high" });
 });
 
 test("legacy file: a reset in the new file is not undone by it", () => {
@@ -95,10 +93,10 @@ test("a malformed legacy file is ignored and left in place", () => {
 	const dir = tmp();
 	const file = join(dir, "personalize.json");
 	const legacy = join(dir, "compaction-model.json");
-	writeFileSync(file, JSON.stringify({ capsule: { enabled: false } }));
+	writeFileSync(file, JSON.stringify({ compactionModel: "new/model" }));
 	writeFileSync(legacy, "{ model: oops");
-	assert.deepEqual(loadSettings(file, legacy), { capsule: { enabled: false } });
-	updateSettings(file, { capsule: { enabled: true } }, legacy);
-	assert.deepEqual(loadSettings(file, legacy), { capsule: { enabled: true } });
+	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "new/model" });
+	updateSettings(file, { compactionModel: "other/model" }, legacy);
+	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "other/model" });
 	assert.equal(existsSync(legacy), true);
 });
