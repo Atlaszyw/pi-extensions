@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 6
+FORMAT = 7
 
 
 def find_slang():
@@ -208,6 +208,7 @@ class Index(object):
         self._cps = {}        # "file:line|name" -> coverpoint dict
         self._fsm = {}        # state register -> {"reset", "states", "trans"}
         self._idx = set()     # signals used inside a select: as an array index or a slice bound
+        self._cond_at = {}    # if/case/while file:line -> [enclosing conditions, its own condition]
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -242,6 +243,10 @@ class Index(object):
     def loads(self, name):
         n = self.known(name) or base(name)
         return [list(r) for r in self._through(self._lds, n, set([n]), [], set())]
+
+    def own_drivers(self, name):
+        """drivers() without following ports: the rows of name's own module."""
+        return [list(r) for r in self._drv.get(self.known(name) or base(name), ())]
 
     def ports(self, inst):
         return dict(self._ports.get(inst, {}))
@@ -335,6 +340,51 @@ class Index(object):
         return {"reset": f["reset"], "states": list(f["states"]),
                 "trans": [tuple(t) for t in f["trans"]]} if f else None
 
+    def condition_at(self, loc):
+        """(enclosing conditions, the condition) of the if/case/while that
+        starts at loc, or None."""
+        v = self._cond_at.get(loc)
+        return (list(v[0]), v[1]) if v else None
+
+    def cond_value(self, instance, cond):
+        """True/False when cond (one of the texts conditions() gives) only
+        tests signals tied to constants in instance: 'x', '!x', '!(x)',
+        'x == C', 'x != C'; else None."""
+        c, neg = cond.strip(), False
+        m = re.match(r"^!\((.*)\)$", c)
+        if m:
+            c, neg = m.group(1).strip(), True
+        m = re.match(r"^(!\s*)?([A-Za-z_]\w*)$", c)
+        if m:
+            v = self.tied("%s.%s" % (instance, m.group(2)))
+            if v is None or not _CONST.match(v):
+                return None
+            return (not _is_zero(v)) != (bool(m.group(1)) != neg)
+        m = re.match(r"^([A-Za-z_]\w*)\s*(==|!=)\s*(\S+)$", c)
+        if m:
+            v = self.tied("%s.%s" % (instance, m.group(1)))
+            a, b = _const_int({"constant": v}), _const_int({"constant": m.group(3)})
+            if a is None or b is None:
+                return None
+            return ((a == b) == (m.group(2) == "==")) != neg
+        return None
+
+    def unreachable(self, instance, loc):
+        """Why the statement at loc can never run in instance: a constant
+        condition (slang folded it), or an enclosing condition that only tests
+        tied signals and is false; None when it may run."""
+        if self.pruned_at(instance, loc):
+            return "under a condition that is constant in this instance"
+        conds = self.conditions(loc)
+        at = self.condition_at(loc)
+        if not conds and at:
+            conds = at[0] + [at[1]]
+        for c in conds:
+            if self.cond_value(instance, c) is False:
+                sig = re.findall(r"[A-Za-z_]\w*", c)[0]
+                return "%s is false here: %s.%s is tied to %s" % (c, instance, sig, self.tied("%s.%s" % (instance, sig)))
+        return None
+
     def is_index(self, name):
         """name is used inside a select somewhere (mem[wp], arr[rd_ptr[1:0]])."""
         return (self.known(name) or base(name)) in self._idx
@@ -363,7 +413,8 @@ class Index(object):
                 "dims": self._dims, "params": self._params,
                 "pruned_in": sorted(list(x) for x in self._pruned_in),
                 "const": self._const, "conds": self._conds,
-                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx)}
+                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx),
+                "cond_at": self._cond_at}
 
     @classmethod
     def from_json(cls, d):
@@ -387,6 +438,7 @@ class Index(object):
         ix._cps = d["cps"]
         ix._fsm = d["fsm"]
         ix._idx = set(d["idx"])
+        ix._cond_at = d["cond_at"]
         return ix
 
 
@@ -661,10 +713,12 @@ class _Builder(object):
         finally:
             self.conds.pop()
 
-    def cond_row(self, s, exprs, text):
+    def cond_row(self, s, exprs, text, plain=None):
         side = []
         cs = self.reads(exprs, [], side)
         loc = self.loc(s)
+        if plain is not None:
+            self.ix._cond_at.setdefault(loc, [list(self.conds), plain])
         for x in cs + [y for y in side if y not in cs]:
             self.ix._add(self.ix._lds, base(x), ("data", loc, text, ""))
         # rows carry their reads twice: as the csv field and as a list (for loads)
@@ -792,14 +846,14 @@ class _Builder(object):
                 self.stmt(live, ctrl, ev)
                 return
             ctext = ", ".join(self.text(c.get("expr")) for c in conds)
-            row = self.cond_row(s, [c.get("expr") for c in conds], "if (%s) ..." % ctext)
+            row = self.cond_row(s, [c.get("expr") for c in conds], "if (%s) ..." % ctext, ctext)
             self.nested(s.get("ifTrue"), ctrl + [row], ev, ctext)
             self.nested(s.get("ifFalse"), ctrl + [row], ev, "!(%s)" % ctext)
             return
         if k == "Case":
             items = s.get("items") or []
             row = self.cond_row(s, [s.get("expr")] + [it.get("expressions") for it in items],
-                                "case (%s) ..." % self.text(s.get("expr")))
+                                "case (%s) ..." % self.text(s.get("expr")), "case (%s)" % self.text(s.get("expr")))
             sel = self.text(s.get("expr"))
             reg = self.sym(s.get("expr")) if (s.get("expr") or {}).get("kind") == "NamedValue" else None
             for it in items:
@@ -818,7 +872,7 @@ class _Builder(object):
                 self.fsm_ctx.pop()
             return
         if k in ("WhileLoop", "DoWhileLoop"):
-            row = self.cond_row(s, s.get("cond"), "while (%s) ..." % self.text(s.get("cond")))
+            row = self.cond_row(s, s.get("cond"), "while (%s) ..." % self.text(s.get("cond")), self.text(s.get("cond")))
             self.nested(s.get("body"), ctrl + [row], ev, self.text(s.get("cond")))
             return
         if k == "ForLoop":

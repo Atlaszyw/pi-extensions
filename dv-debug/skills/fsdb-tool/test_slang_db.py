@@ -391,6 +391,32 @@ class TestIndex(unittest.TestCase):
         self.assertTrue(self.ix.is_index("top.rp"))   # assign mo = mem[rp]
         self.assertFalse(self.ix.is_index("top.din"))
 
+    def test_condition_at(self):
+        self.assertEqual(self.ix.condition_at(mark("cnt_en")), (["!(!rst_n)"], "en"))
+        self.assertIsNone(self.ix.condition_at(mark("sub_q")))
+
+    def test_cond_value(self):
+        self.assertIs(self.ix.cond_value("top.gc[0].u", "ld"), False)
+        self.assertIs(self.ix.cond_value("top.gc[0].u", "!(ld)"), True)
+        self.assertIs(self.ix.cond_value("top.gc[0].u", "!ld"), True)
+        self.assertIs(self.ix.cond_value("top.u_tie", "ld == 1'b1"), True)
+        self.assertIsNone(self.ix.cond_value("top.gc[1].u", "ld"))
+        self.assertIsNone(self.ix.cond_value("top", "a && b"))
+
+    def test_unreachable(self):
+        self.assertIn("constant", self.ix.unreachable("top", mark("dead")))
+        r = self.ix.unreachable("top.gc[0].u", mark("sub_r"))
+        self.assertIn("ld", r)
+        self.assertIn("1'b0", r)
+        self.assertIsNone(self.ix.unreachable("top.gc[1].u", mark("sub_r")))
+        self.assertIsNone(self.ix.unreachable("top", mark("cnt_inc")))
+
+    def test_own_drivers(self):
+        own = self.ix.own_drivers("top.w0")
+        self.assertEqual([r[0] for r in own], ["port"])  # no expansion through the port
+        self.assertEqual([r[1] for r in self.ix.own_drivers("top.cnt") if r[0] == "data"],
+                         [mark("cnt_rst"), mark("cnt_inc")])
+
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
         self.assertEqual(self.ix.drivers("top.nope"), [])

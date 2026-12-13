@@ -198,5 +198,38 @@ $FQ daemon status | grep -q '^pid' && pass || fail "covq calls run in fsdbq's se
 s=$(date +%s%N); $Q tests $V >/dev/null; ms=$(( ($(date +%s%N) - s) / 1000000 ))
 [ $ms -lt 3000 ] && pass || fail "a served covq call reuses the license (${ms} ms)"
 
+# ---- why: each hole unreachable by design (static, with the reason), or what it needs
+WY=$($Q why $V 2>/dev/null)
+HOLES=$($Q items $V --holes 2>/dev/null)
+printf '%s\n' "$WY" | head -1 | grep -qx $'id\tmetric\tverdict\treason' && pass || fail "why header"
+idv() { printf '%s\n' "$HOLES" | awk -F'\t' -v m="$1" -v i="$2" -v l="$3" -v g="$4" '$2==m && $3==i && $5==l && (g=="" || $6==g){print $1}'; }
+verdict() { printf '%s\n' "$WY" | awk -F'\t' -v id="$1" '$1==id{print $3}'; }
+reason() { printf '%s\n' "$WY" | awk -F'\t' -v id="$1" '$1==id{print $4}'; }
+[ -n "$(idv tgl covfix.u_dut 18 tied)" ] || fail "why: fixture lost the tied toggle holes"
+for id in $(idv tgl covfix.u_dut 18 tied); do
+  [ "$(verdict $id)" = static ] && reason $id | grep -qF "1'b0" && pass || fail "why: tied toggle static ($id: $(verdict $id) $(reason $id))"; done
+for m in line branch; do for id in $(idv $m 'covfix.u_dut.g[0].u_leaf' 4); do
+  [ "$(verdict $id)" = static ] && pass || fail "why: g[0] $m 4 static ($(verdict $id) $(reason $id))"; done; done
+for id in $(idv tgl 'covfix.u_dut.g[0].u_leaf' 2 en); do
+  [ "$(verdict $id)" = static ] && pass || fail "why: g[0] en tied ($(verdict $id) $(reason $id))"; done
+G1=$(printf '%s\n' "$HOLES" | awk -F'\t' '$3=="covfix.u_dut.g[1].u_leaf"{print $1}')
+for id in $G1; do [ "$(verdict $id)" != static ] && pass || fail "why: g[1] $id must not be static"; done
+for id in $(idv line covfix.u_dut 34); do
+  [ "$(verdict $id)" = needs ] && reason $id | grep -qF "mode == 3'd7" && pass || fail "why: line 34 needs mode == 3'd7 ($(verdict $id) $(reason $id))"; done
+for id in $(idv line covfix.u_dut 42) $(idv tgl covfix.u_dut 17 dead); do
+  [ "$(verdict $id)" != static ] && pass || fail "why: a value-range hole ($id) is not static"; done
+id=$(printf '%s\n' "$HOLES" | awk -F'\t' '$2=="fsm" && $7=="states/S_ERR"{print $1}')
+[ "$(verdict $id)" = needs ] && reason $id | grep -qF "a == 4'hf" && pass || fail "why: S_ERR needs a == 4'hf ($(verdict $id) $(reason $id))"
+id=$(idv assert covfix.u_dut 48 a_vac)
+[ "$(verdict $id)" = needs ] && reason $id | grep -q "disable iff" && pass || fail "why: a_vac context ($(verdict $id) $(reason $id))"
+id=$(idv group covfix 70 cp_a)
+[ "$(verdict $id)" = needs ] && reason $id | grep -qF "[12:15]" && pass || fail "why: cp_a hi values ($(verdict $id) $(reason $id))"
+EX=$(mktemp -d); $Q why $V --exclude-ids > $EX/ids.tsv 2>/dev/null
+head -1 $EX/ids.tsv | grep -qx $'id\treason' && [ "$(tail -n +2 $EX/ids.tsv | wc -l)" -ge 3 ] && pass || fail "why --exclude-ids format"
+tail -n +2 $EX/ids.tsv | cut -f1 | while read i; do [ "$(verdict $i)" = static ] || echo bad; done | grep -q bad && fail "why --exclude-ids lists only static holes" || pass
+$Q exclude $V --ids $EX/ids.tsv --out $EX/flow.el >/dev/null 2>&1 && [ -s $EX/flow.el ] && pass || fail "why --exclude-ids is accepted by exclude"
+rm -rf $EX
+expect_exit "why without a design" 3 $Q why $V --daidir /nonexistent
+
 echo "pass=$NPASS fail=$NFAIL"
 [ $NFAIL -eq 0 ] && echo "ALL PASS" || { echo "FAIL $NFAIL"; exit 1; }
