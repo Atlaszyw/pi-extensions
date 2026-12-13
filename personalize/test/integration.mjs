@@ -381,7 +381,9 @@ test("a session open in another pi is not resumed; after that pi exits it is", a
 	const b = startPi();
 	try {
 		assert.ok(await until(() => existsSync(entryOf(a.pid))), "A registered its session");
-		assert.equal(JSON.parse(readFileSync(entryOf(a.pid), "utf8")).sessionFile, sessionFile);
+		const record = JSON.parse(readFileSync(entryOf(a.pid), "utf8"));
+		assert.equal(record.sessionFile, sessionFile);
+		if (existsSync("/proc/self/stat")) assert.match(record.procStart ?? "", /^\d+$/, "records its start time");
 
 		const refused = await b.send({ type: "switch_session", sessionPath: sessionFile });
 		assert.equal(refused.data?.cancelled, true, JSON.stringify(refused));

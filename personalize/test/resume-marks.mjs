@@ -12,9 +12,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 function packagesDir() {
 	if (process.env.PI_PACKAGES_DIR) return process.env.PI_PACKAGES_DIR;
@@ -122,4 +122,21 @@ test("no source, no marks", async () => {
 	assert.doesNotMatch(view(), /●|正在别的 pi/);
 	selector.handleInput(ENTER);
 	assert.deepEqual(selected, [pathA]);
+});
+
+test("a /reload hands the window to the newest code", async () => {
+	// A second module instance, as jiti loads one on every /reload; its header text is changed.
+	const src = join(dirname(fileURLToPath(import.meta.url)), "..", "extensions", "personalize");
+	const copy = mkdtempSync(join(tmpdir(), "resume-marks-v2-"));
+	writeFileSync(join(copy, "open-registry.ts"), readFileSync(join(src, "open-registry.ts")));
+	const code = readFileSync(join(src, "resume-marks.ts"), "utf8");
+	assert.equal(code.split("恢复会被拦下").length, 2, "the header text occurs once");
+	writeFileSync(join(copy, "resume-marks.ts"), code.replace("恢复会被拦下", "恢复会被拦下 v2"));
+	const v2 = await import(pathToFileURL(join(copy, "resume-marks.ts")).href);
+
+	installResumeMarks(SessionSelectorComponent, source);
+	v2.installResumeMarks(SessionSelectorComponent, source);
+	const { view } = await open();
+	assert.ok(view().includes("恢复会被拦下 v2"), view());
+	assert.equal(lineWith(view(), "alpha").split("●").length - 1, 1);
 });

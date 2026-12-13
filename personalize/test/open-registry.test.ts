@@ -14,6 +14,8 @@ import {
 	judge,
 	type OpenEntry,
 	parseEntry,
+	probeName,
+	procStartOf,
 	removeEntry,
 	scanRunning,
 	sessionKey,
@@ -60,6 +62,29 @@ test("judge: same host, pid alive but heartbeat stale (pid reused) → idle, not
 	assert.equal(judge(entry({ host: "a", pid: 2 }), now - 200_000, now, self, fresh, alive), "idle");
 });
 
+test("judge: same host, a stopped pi (heartbeat stale) whose start time still matches → running", () => {
+	const e = entry({ host: "a", pid: 2, procStart: "123" });
+	assert.equal(judge(e, now - 200_000, now, self, fresh, alive, () => "123"), "running");
+});
+
+test("judge: same host, the pid's start time differs → the pid was reused → remove", () => {
+	const e = entry({ host: "a", pid: 2, procStart: "123" });
+	assert.equal(judge(e, now - 1000, now, self, fresh, alive, () => "999"), "remove");
+});
+
+test("judge: same host without a readable start time falls back to the heartbeat", () => {
+	const e = entry({ host: "a", pid: 2, procStart: "123" });
+	assert.equal(judge(e, now - 200_000, now, self, fresh, alive, () => undefined), "idle");
+	assert.equal(judge(e, now - 1000, now, self, fresh, alive, () => undefined), "running");
+});
+
+test("procStartOf: this process has a fixed start time; a pid that cannot exist has none", { skip: !existsSync("/proc/self/stat") }, () => {
+	const start = procStartOf(process.pid);
+	assert.match(start ?? "", /^\d+$/);
+	assert.equal(procStartOf(process.pid), start);
+	assert.equal(procStartOf(2 ** 22 + 12345), undefined);
+});
+
 test("judge: another host is judged by the heartbeat alone; a clock ahead of ours still counts", () => {
 	assert.equal(judge(entry(), now + 300_000, now, self, fresh, dead), "running");
 	assert.equal(judge(entry(), now - 100_000, now, self, fresh, dead), "idle");
@@ -86,7 +111,7 @@ test("entryFileName: host characters outside [A-Za-z0-9._-] become _", () => {
 });
 
 test("parseEntry: a valid entry comes back, anything else is undefined", () => {
-	const e = entry({ zellij: { session: "main", pane: "3" } });
+	const e = entry({ zellij: { session: "main", pane: "3" }, procStart: "4711" });
 	assert.deepEqual(parseEntry(JSON.stringify(e)), e);
 	assert.equal(parseEntry("{"), undefined);
 	assert.equal(parseEntry(JSON.stringify({ ...e, v: 2 })), undefined);
@@ -156,6 +181,39 @@ test("scanRunning skips files it cannot read and ignores other files", async () 
 	writeFileSync(join(dir, "notes.txt"), "x");
 	assert.deepEqual(await scanRunning(dir, self, fresh), [entry({ host: "b", pid: 7 })]);
 	assert.equal(existsSync(join(dir, "b-8.json")), true, "a broken entry stays until it is a day old");
+});
+
+test("probeName: every scan of one process gets its own probe file", () => {
+	const a = probeName(self);
+	const b = probeName(self);
+	assert.notEqual(a, b);
+	assert.ok(a.startsWith(".probe-a-1.json."), a);
+});
+
+test("scanRunning: overlapping scans by one process do not trip over each other's probe", async () => {
+	// Timing-dependent smoke test: with one shared probe name about 1 in 100 staggered pairs failed.
+	const dir = join(tmp(), "open-sessions");
+	await writeEntry(dir, entry({ host: "b", pid: 7 }));
+	let rejected = 0;
+	for (let i = 0; i < 150; i++) {
+		const first = scanRunning(dir, self, fresh);
+		await new Promise((ok) => setTimeout(ok, 1));
+		const results = await Promise.allSettled([first, scanRunning(dir, self, fresh)]);
+		rejected += results.filter((r) => r.status === "rejected").length;
+	}
+	assert.equal(rejected, 0);
+	assert.deepEqual(readdirSync(dir), ["b-7.json"]);
+});
+
+test("scanRunning removes a probe left behind a day ago, keeps a recent one", async () => {
+	const dir = join(tmp(), "open-sessions");
+	await writeEntry(dir, entry({ host: "b", pid: 7 }));
+	writeFileSync(join(dir, ".probe-c-5.json.1"), "0");
+	writeFileSync(join(dir, ".probe-c-6.json.1"), "0");
+	const twoDaysAgo = (Date.now() - 2 * 86_400_000) / 1000;
+	utimesSync(join(dir, ".probe-c-5.json.1"), twoDaysAgo, twoDaysAgo);
+	await scanRunning(dir, self, fresh);
+	assert.deepEqual(readdirSync(dir).sort(), [".probe-c-6.json.1", "b-7.json"]);
 });
 
 test("scanRunning: no directory, no entries; removeEntry of a missing file does not throw", async () => {

@@ -6,10 +6,12 @@
  * A process rewrites its file every heartbeat. Whether another one is still running is judged
  * from that file's mtime against the mtime of a probe file written into the same directory just
  * before: both come from the same clock (the file server's, on NFS), so a node whose own clock
- * is off cannot fool it. On the same host the process must also still exist; PIDs are only
- * compared on the host that issued them, since cluster nodes reuse each other's PIDs.
+ * is off cannot fool it. PIDs are only compared on the host that issued them, since cluster
+ * nodes reuse each other's PIDs. On the same host a record also names its process's start time
+ * (Linux /proc); while that process exists with that start time it is running, beating or not,
+ * so a pi stopped with Ctrl+Z or a machine waking from sleep keeps its sessions protected.
  */
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -25,6 +27,8 @@ export interface OpenEntry {
 	/** Heartbeat counter; each rewrite adds one. */
 	beat: number;
 	zellij?: { session: string; pane?: string };
+	/** The process's start time in clock ticks since boot (field 22 of /proc/<pid>/stat), where there is one. */
+	procStart?: string;
 }
 
 export interface Self {
@@ -73,6 +77,7 @@ export function parseEntry(text: string): OpenEntry | undefined {
 		startedAt: d.startedAt as string,
 		beat: d.beat as number,
 	};
+	if (typeof d.procStart === "string") out.procStart = d.procStart;
 	const z = d.zellij as Record<string, unknown> | undefined;
 	if (z && typeof z === "object" && typeof z.session === "string") {
 		out.zellij = { session: z.session, ...(typeof z.pane === "string" ? { pane: z.pane } : {}) };
@@ -82,7 +87,8 @@ export function parseEntry(text: string): OpenEntry | undefined {
 
 /**
  * What to make of one entry. `mtimeMs` is the entry file's mtime, `nowMs` the probe's; their
- * difference may be negative when the entry's writer runs ahead.
+ * difference may be negative when the entry's writer runs ahead. `startOf` gives a local
+ * process's start time, undefined where it cannot be read.
  */
 export function judge(
 	entry: OpenEntry | undefined,
@@ -91,12 +97,17 @@ export function judge(
 	self: Self,
 	fresh: number,
 	isAlive: (pid: number) => boolean,
+	startOf: (pid: number) => string | undefined = () => undefined,
 ): Verdict {
 	const age = nowMs - mtimeMs;
 	if (!entry) return age > CLEANUP_MS ? "remove" : "idle";
 	const sameHost = entry.host === self.host;
 	if (sameHost && entry.pid === self.pid) return "idle";
 	if (sameHost && !isAlive(entry.pid)) return "remove";
+	if (sameHost && entry.procStart !== undefined) {
+		const start = startOf(entry.pid);
+		if (start !== undefined) return start === entry.procStart ? "running" : "remove";
+	}
 	if (age > CLEANUP_MS) return "remove";
 	return age <= fresh ? "running" : "idle";
 }
@@ -108,6 +119,20 @@ export function pidAlive(pid: number): boolean {
 	} catch (err) {
 		return (err as NodeJS.ErrnoException).code === "EPERM";
 	}
+}
+
+/** A local process's start time (field 22 of /proc/<pid>/stat); undefined without /proc or such a process. */
+export function procStartOf(pid: number): string | undefined {
+	let stat: string;
+	try {
+		stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+	} catch {
+		return undefined;
+	}
+	// The command name (field 2) is in parentheses and may hold spaces and parentheses itself.
+	const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+	const start = fields[19]; // field 22; fields[0] is field 3
+	return start && /^\d+$/.test(start) ? start : undefined;
 }
 
 /** A session file's path for comparison: symlinks resolved, also for a file not written yet. */
@@ -135,6 +160,12 @@ export function describeWhere(entry: OpenEntry, selfHost: string): string {
 }
 
 let tmpSeq = 0;
+let probeSeq = 0;
+
+/** A probe file name of its own for each scan, so overlapping scans of one process cannot remove each other's. */
+export function probeName(self: Self): string {
+	return `.probe-${entryFileName(self)}.${++probeSeq}`;
+}
 
 /** Write an entry under its own name: a temp file first, then a rename, so readers never see half of it. */
 export async function writeEntry(dir: string, entry: OpenEntry): Promise<void> {
@@ -160,6 +191,7 @@ export async function scanRunning(
 	self: Self,
 	fresh: number,
 	isAlive: (pid: number) => boolean = pidAlive,
+	startOf: (pid: number) => string | undefined = procStartOf,
 ): Promise<OpenEntry[]> {
 	let names: string[];
 	try {
@@ -168,7 +200,7 @@ export async function scanRunning(
 		if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw err;
 	}
-	const probe = join(dir, `.probe-${entryFileName(self)}`);
+	const probe = join(dir, probeName(self));
 	await writeFile(probe, String(Date.now()));
 	let nowMs: number;
 	try {
@@ -180,16 +212,17 @@ export async function scanRunning(
 	const verdicts = await Promise.all(
 		names.map(async (name): Promise<OpenEntry | undefined> => {
 			const file = join(dir, name);
-			const isTmp = name.startsWith(".") && name.endsWith(".tmp");
-			if (!isTmp && (name.startsWith(".") || !name.endsWith(".json"))) return undefined;
+			// Temp files and probes left behind by a process that died halfway are removed a day later.
+			const isLeftover = name.startsWith(".") && (name.endsWith(".tmp") || name.startsWith(".probe-"));
+			if (!isLeftover && (name.startsWith(".") || !name.endsWith(".json"))) return undefined;
 			try {
 				const { mtimeMs } = await stat(file);
-				if (isTmp) {
+				if (isLeftover) {
 					if (nowMs - mtimeMs > CLEANUP_MS) await rm(file, { force: true });
 					return undefined;
 				}
 				const entry = parseEntry(await readFile(file, "utf8"));
-				const verdict = judge(entry, mtimeMs, nowMs, self, fresh, isAlive);
+				const verdict = judge(entry, mtimeMs, nowMs, self, fresh, isAlive, startOf);
 				if (verdict === "remove") await rm(file, { force: true });
 				return verdict === "running" ? entry : undefined;
 			} catch {

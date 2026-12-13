@@ -8,7 +8,8 @@
  *   - its header gets a line saying how many there are,
  *   - its list's onSelect refuses such a session and says where it runs; the window stays open.
  *
- * The wrapper is installed once per process and kept across /reload; the newest MarkSource wins.
+ * The wrapper is installed once per process and kept across /reload; what it does to a window
+ * (attach) and the MarkSource come from the newest install, so a /reload hands windows to new code.
  * Without the internals it expects (another pi version) a window is left as pi built it.
  * The scan runs when a window opens and again on a later frame once its result is 3 s old.
  */
@@ -34,6 +35,7 @@ type Method = (this: unknown, ...args: unknown[]) => unknown;
 interface Hook {
 	original: Method;
 	source?: MarkSource;
+	attach?: (selector: SelectorLike, source: MarkSource) => void;
 }
 
 /** The parts of pi's window this relies on; all checked before use. */
@@ -64,9 +66,9 @@ export function installResumeMarks(Selector: { prototype: object }, source: Mark
 		proto.buildBaseLayout = function (this: SelectorLike, ...args: unknown[]) {
 			const h = g[HOOK] ?? created;
 			const out = h.original.apply(this, args);
-			if (h.source && !this[ATTACHED]) {
+			if (h.source && h.attach && !this[ATTACHED]) {
 				try {
-					attach(this, h.source);
+					h.attach(this, h.source);
 				} catch (err) {
 					console.error(`[open-sessions] /resume marks left out: ${(err as Error).stack ?? err}`);
 				}
@@ -76,6 +78,7 @@ export function installResumeMarks(Selector: { prototype: object }, source: Mark
 		g[HOOK] = hook = created;
 	}
 	hook.source = source;
+	hook.attach = attach;
 	return true;
 }
 

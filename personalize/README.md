@@ -56,14 +56,16 @@ tab scope · re:<pattern> regex · "phrase" exact
 
 - 每个 pi 进程在 `~/.pi/agent/open-sessions/` 里写一个 `<主机名>-<pid>.json`，内容是它开着的会话文件、目录、启动时间、心跳计数，在 zellij 里时还有 zellij 会话名和窗格号（取自 `ZELLIJ_SESSION_NAME`、`ZELLIJ_PANE_ID`）。切换会话时改写，退出时删除（最多等 1 秒）。`--no-session` 的 pi 不登记。RPC 和 print 模式的 pi 也登记，它们一样会写会话文件。
 - 每 20 秒重写一次文件（心跳）。环境变量 `PI_OPEN_SESSIONS_HEARTBEAT_MS` 可以改这个间隔，测试时用。
-- 怎么判断别的 pi 还在运行：检查时先在同一目录写一个参照文件，拿它的修改时间当"现在"，和各登记文件的修改时间比较。两者都由同一个文件系统给出（NFS 上是服务器的时钟），所以哪个节点的时钟不准都不影响。最近 90 秒（心跳的 4.5 倍）内更新过才算在运行。同一台机器上还要求那个 pid 的进程还在；pid 只在同一台机器上比较，因为集群各节点的 pid 会重复。
-- 同一台机器上进程已经不在的登记、一天没更新的登记，谁检查到谁顺手删掉。同一台机器上 pid 还在但心跳停了的（pid 被别的程序复用，或者 pi 卡住了）不算在运行，也不删。
+- 怎么判断别的 pi 还在运行：检查时先在同一目录写一个参照文件，拿它的修改时间当"现在"，和各登记文件的修改时间比较。两者都由同一个文件系统给出（NFS 上是服务器的时钟），所以哪个节点的时钟不准都不影响。别的节点上的 pi，最近 90 秒（心跳的 4.5 倍）内更新过才算在运行。pid 只在同一台机器上比较，因为集群各节点的 pid 会重复。
+- 同一台机器上看进程本身：登记里记着进程的启动时间（Linux 的 `/proc/<pid>/stat`）。那个 pid 的进程还在、启动时间也对得上，就算在运行，不管心跳停没停。所以用 Ctrl+Z 挂起的 pi、笔记本睡眠刚醒时的 pi，它们的会话照样受保护。进程已经不在，或者启动时间对不上（pid 被别的程序复用了），登记就被删掉。读不到 `/proc` 的系统（macOS）退回看心跳：pid 还在且 90 秒内更新过才算在运行。
+- 一天没更新的登记、进程死在半路留下的临时文件和参照文件，谁检查到谁顺手删掉。
 - `/resume` 窗口：pi 导出了窗口组件 `SessionSelectorComponent`，但没有留扩展接口。扩展在它构建界面的 `buildBaseLayout` 外面包一层，只改那一个窗口：列表行前缀、标题区、选中回调。这一层每个进程只包一次，`/reload` 之后由新加载的代码接替。找不到预期的内部字段时（换了 pi 版本），窗口保持原样，只剩恢复前的拦截。
 
 ### 已知限制
 
 - `pi -r` 启动时的会话选择器在扩展加载之前运行，标不了也拦不了，只能在会话打开后警告。
 - 别的节点上的作业被 bkill 或者节点宕机后，它开着的会话在 90 秒内仍算在运行。同一台机器上的进程退出后，马上就不算了。
+- 别的节点上被 Ctrl+Z 挂起超过 90 秒的 pi，心跳停了，它的会话会被当成没在运行（跨节点只能看心跳）。同一台机器上不受影响。
 - 不拦 Ctrl+D 删除别处正开着的会话。
 - 只认得用同一个 agent 目录（`~/.pi/agent`，或 `PI_CODING_AGENT_DIR`）的 pi。
 
@@ -141,9 +143,9 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 ## 测试
 
 ```bash
-npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断（44 个）
+npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断（51 个）
 npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），13 个场景
-npm run test:resume       # /resume 窗口标记接 pi 真实的 SessionSelectorComponent：圆点、说明行、回车被拦下、只包一层、关掉后不标（4 个）
+npm run test:resume       # /resume 窗口标记接 pi 真实的 SessionSelectorComponent：圆点、说明行、回车被拦下、只包一层、关掉后不标、/reload 后由新代码接管（5 个）
 npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash，压缩 deepseek-anthropic/deepseek-v4-flash
                           # 可用 --main / --compact 换模型，例如：
                           # node test/real-deepseek.mjs --compact deepseek/deepseek-v4-pro:high

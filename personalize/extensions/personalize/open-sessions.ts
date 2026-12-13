@@ -21,6 +21,7 @@ import {
 	freshMs,
 	heartbeatMs,
 	type OpenEntry,
+	procStartOf,
 	removeEntry,
 	scanRunning,
 	type Self,
@@ -36,6 +37,8 @@ const SCAN_TIMEOUT_MS = 2000;
 const REMOVE_TIMEOUT_MS = 1000;
 
 const STARTED_AT = new Date(Date.now() - process.uptime() * 1000).toISOString();
+/** Lets pi on this host tell this process from a later one that got the same pid. */
+const PROC_START = procStartOf(process.pid);
 
 function zellijOf(env: NodeJS.ProcessEnv): OpenEntry["zellij"] {
 	const session = env.ZELLIJ_SESSION_NAME;
@@ -82,6 +85,7 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 			startedAt: STARTED_AT,
 			beat: 0,
 			...(zellij ? { zellij } : {}),
+			...(PROC_START ? { procStart: PROC_START } : {}),
 		};
 		void writeEntry(dir(), entry).catch(() => {});
 		heartbeat = setInterval(() => {
