@@ -209,4 +209,4 @@ Produce `phase4_audit.md` with: Pass 1 (signal catalog + gap signals + dead code
 |------|-------------|
 | `reference/audit-output-format.md` | Complete output template with example data for all 5 passes, synthesis, and output validation checklist (~100 lines) |
 | `reference/pass-reference.md` | Quick reference table: all 5 passes × primary tool × key search patterns × success metric, plus grep commands and audit quality thresholds |
-| `ramping-up-on-legacy-rtl/reference/pyslang-usage.md` | Verified pyslang snippets: Pass 1 signal catalog, Pass 2 always-block inventory, Pass 3f signal-dependency verification |
+| `ramping-up-on-legacy-rtl/reference/rtlq-usage.md` | rtlq commands: Pass 1 signal catalog (`signals`), Pass 2 always-block inventory (`procs`, `fsm`), Pass 3f signal-dependency verification (`depends`) |

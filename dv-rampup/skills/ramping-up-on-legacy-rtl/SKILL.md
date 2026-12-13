@@ -31,7 +31,7 @@ Four-phase layered analysis that builds understanding from structural facts thro
 - `$RT` — this skill's directory (`ramping-up-on-legacy-rtl/`). `rampup.sh` lives here.
 - `$VT` — the `vplan-tools` skill directory (Python-based CLI).
 - Shell: `bash`. Scripts invoked via `bash $RT/rampup.sh [subcommand]`.
-- `pyslang` (optional but strongly recommended): the pyslang (slang) SystemVerilog frontend makes structural and data-flow claims *mechanical* instead of grep-guessed. **Install:** `pip install pyslang` (PEP-668 systems: `python3 -m venv <dir> && <dir>/bin/pip install pyslang`). **Reference:** `reference/pyslang-usage.md` documents the verified snippets and phase mapping. If pyslang is unavailable, the phases proceed with direct RTL reading; it is an accelerant, not a dependency.
+- `rtlq` (optional but strongly recommended): `python3 $RT/rtlq/rtlq.py`, a slang-based RTL query tool bundled in this skill, makes structural and data-flow claims *mechanical* instead of grep-guessed — ports, resolved parameters, every signal with its width and writer, processes, state machines, clock domains and crossings, drivers/loads, and "does X depend on Y". **Needs:** the `slang` executable (`FSDBQ_SLANG`, `PATH` or `~/.local/bin`; installed locally and on THU). **Reference:** `reference/rtlq-usage.md` maps commands to phases; `rtlq/rtlq.md` documents every command. If slang is unavailable, the phases proceed with direct RTL reading; it is an accelerant, not a dependency.
 
 ## Dispatch Protocol
 
@@ -110,7 +110,7 @@ do with that.
 | `reference/annotation-vocabulary.md` | Item IDs, the four resolution states, the four index lines, and the closure difference. The single source of truth; where a prompt disagrees with it, it wins |
 | `reference/downstream-flow.md` | How `phase4_audit.md` feeds the VP pipeline |
 | `reference/time-budget.md` | Per-phase wall-clock estimates |
-| `reference/pyslang-usage.md` | Verified pyslang snippets that mechanically extract ports, parameters, signals, always blocks, `case` sites, and signal dependencies — feeds Phases 1, 3, and 4. Read before dispatching any phase that will use it |
+| `reference/rtlq-usage.md` | rtlq commands that mechanically extract ports, parameters, signals, always blocks, state machines, clock domains and signal dependencies — feeds Phases 1–4. Read before dispatching any phase that will use it |
 | `classifying-design-patterns/reference/` | The five-field pattern library (intent + reference implementations) |
 | `analyzing-module-behavior/reference/transaction-chain-methods.md` | Chain taxonomy for flow classification and tracing |
 

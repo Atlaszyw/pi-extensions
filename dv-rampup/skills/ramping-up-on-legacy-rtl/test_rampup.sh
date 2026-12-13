@@ -513,6 +513,40 @@ t_index_prefixes_agree() {
   done
 }
 
+t_no_pyslang_left() {
+  # pyslang is installed nowhere this plugin runs; the phases use rtlq (slang CLI) instead.
+  local hits
+  hits="$(grep -rln 'pyslang' "$RU_DIR/../.." --include='*.md' 2>/dev/null)"
+  assert_eq "" "$hits" "no dv-rampup document mentions pyslang"
+}
+
+t_rtlq_usage_names_real_commands() {
+  # Every '$RQ <cmd>' in rtlq-usage.md must be a command the bundled rtlq has.
+  local doc="$RU_DIR/reference/rtlq-usage.md"
+  [[ -f "$doc" ]] || { _bad "reference/rtlq-usage.md exists"; return; }
+  local cmds known c
+  cmds="$(grep -oE '\$RQ [a-z]+' "$doc" | awk '{print $2}' | sort -u)"
+  known="$(cd "$RU_DIR/rtlq" && python3 -c 'import rtlq; print("\n".join(rtlq.USAGE))')"
+  assert_has "$cmds" "depends" "rtlq-usage.md shows the dependency check"
+  while read -r c; do
+    [[ -z "$c" ]] && continue
+    if grep -qx -- "$c" <<<"$known"; then _ok; else _bad "rtlq-usage.md uses unknown rtlq command '$c'"; fi
+  done <<<"$cmds"
+}
+
+t_rtlq_bundle_runs() {
+  # The copy under rtlq/ runs on its own (slang_db.py and vcs-compat.f beside it).
+  local rc
+  python3 "$RU_DIR/rtlq/rtlq.py" >/dev/null 2>&1; rc=$?
+  assert_eq "1" "$rc" "rtlq without arguments is a usage error (exit 1), not an import failure"
+  local f="$WORK/rq_t.sv"
+  printf 'module rq_t(input logic clk, input logic v, output logic r);\n  assign r = v;\nendmodule\n' >"$f"
+  if command -v slang >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/slang" ]] || [[ -n "${FSDBQ_SLANG:-}" ]]; then
+    assert_has "$(python3 "$RU_DIR/rtlq/rtlq.py" depends rq_t.r rq_t.v "$f" 2>&1)" "assign r = v" \
+      "rtlq depends finds a combinational path"
+  fi
+}
+
 # ---------------------------------------------------------------- driver
 
 for t in $(declare -F | awk '{print $3}' | grep '^t_'); do
