@@ -233,11 +233,23 @@ def _s1_reextract(d, tool, w, chk):
 
 # ---- stage 2 ------------------------------------------------------------------
 
+def _rtlq_path():
+    """dv-debug's rtlq.py (fsdb-tool next to this skill), or the one beside chkgen in a flat install."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for p in (os.path.join(os.path.dirname(here), "fsdb-tool", "rtlq.py"), os.path.join(here, "rtlq.py")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
 def _s2_common(d, tool, w, meta, rows, extra_inputs, label, rname, task_extra, env_only=False):
     envtoml = os.path.join(d, "env.toml")
     ref = lambda n: _ref(tool, SKILL[2], n)  # noqa: E731
     inputs = [f"- chk 目录：`{d}`", f"- RTL 目录：`{meta['rtl']}`", f"- 环境目录：`{meta['env']}`",
               f"- env.toml（你写）：`{envtoml}`；格式见 `{ref('env-toml.md')}`；映射方法见 `{ref('mapping-guide.md')}`"]
+    rq = _rtlq_path()
+    if rq:
+        inputs.append(f"- rtlq（只读的 RTL 查询，用法见 mapping-guide.md 第 2 节）：`python3 {rq}`")
     inputs += extra_inputs
     if env_only:
         fills = ["本批没有需要映射的行（no rows to map）；只需要写 env.toml：",

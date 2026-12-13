@@ -96,8 +96,8 @@ class Window(Base):
         Work.ok(self.cmd("window"))
         args = (self.w.root / "fsdbq_args.txt").read_text().split()
         self.assertEqual(args[:2], ["sample", FSDB])
-        self.assertIn("tb_top.u_dut.mini_hub.req[1:0]", args)
-        self.assertIn("tb_top.u_dut.mini_hub.gnt", args)
+        self.assertIn("tb_top.u_dut.req[1:0]", args)
+        self.assertIn("tb_top.u_dut.gnt", args)
         self.assertEqual(args[args.index("--clk") + 1], "tb_top.clk")
         self.assertEqual(args[args.index("-b") + 1], "0")  # 25000-320000 < 0, clamped
         self.assertEqual(args[args.index("-e") + 1], "45000")
@@ -157,7 +157,7 @@ class Window2(Base):
         for f in ("window.tsv", "package.md"):
             t = (self.w.chk / "triage" / CHK / f).read_text()
             self.assertNotIn("tb_top.u_dut", t)
-            self.assertNotIn("mini_hub.req", t)
+            self.assertNotIn("u_dut.req", t)
 
     def test_window_is_deleted_when_rerun_fails(self):
         Work.ok(self.cmd("window"))
@@ -184,7 +184,7 @@ class Package(Base):
         self.w.write_env(remote__fsdbq=str(self.w.root / "fake_fsdbq.sh"), env__contract_sections=["§0"])
         Work.ok(self.cmd("package"))
         t = (self.w.chk / "triage" / CHK / "package.md").read_text()
-        for bad in ("checkers/", "rtl/", "Artifact", "mini_hub.sv:4", "mini_hub.sv:7"):
+        for bad in ("checkers/", "rtl/", "Artifact", "mini_hub.sv:5", "mini_hub.sv:8"):
             self.assertNotIn(bad, t)
         for good in ("prio 高者获得 grant", "arb: bad grant", "25000", "edge\ttime_ps\treq\tgnt\npos\t100\t1", "所有信号在 clk 上升沿采样",
                      str(self.w.root / "SPEC.md"), "sections --dir=", "--show=<sid>", "| req | req[1:0] | 2 | same |"):

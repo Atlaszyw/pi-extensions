@@ -1,19 +1,32 @@
+import os
+import pathlib
+import sys
+import tempfile
 import unittest
 
 from helpers import Work, run
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from chklib import lint as _lint  # noqa: E402
+
 from test_lint_s1 import ROWS, SECTIONS
 
 SMAP = [
-    dict(Concept="req", Scope="mini_hub", Signal="req[1:0]", Width="2", Align="same", Evidence="mini_hub.sv:4",
+    dict(Concept="req", Scope="", Signal="req[1:0]", Width="2", Align="same", Evidence="mini_hub.sv:5",
          Confidence="certain"),
-    dict(Concept="gnt", Scope="mini_hub", Signal="gnt", Width="2", Align="same", Evidence="mini_hub.sv:7",
+    dict(Concept="gnt", Scope="", Signal="gnt", Width="2", Align="same", Evidence="mini_hub.sv:8",
          Confidence="certain"),
 ]
 
 
-class LintS2(unittest.TestCase):
+class S2Base(unittest.TestCase):
     def setUp(self):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        old = os.environ.get("FSDBQ_CACHE")
+        os.environ["FSDBQ_CACHE"] = cache.name
+        self.addCleanup(lambda: os.environ.__setitem__("FSDBQ_CACHE", old) if old is not None
+                        else os.environ.pop("FSDBQ_CACHE", None))
         self.w = Work()
         self.addCleanup(self.w.cleanup)
         Work.ok(self.w.init())
@@ -40,6 +53,9 @@ class LintS2(unittest.TestCase):
         if rehash:
             Work.ok(run("rehash", table, f"--dir={self.w.chk}", "--reason=test"))
 
+
+
+class LintS2(S2Base):
     def test_clean_stage2_has_no_errors(self):
         rc, out = self.w.lint(2)
         s2 = [f for f in out["findings"] if f["code"].startswith("s2/")]
@@ -59,15 +75,15 @@ class LintS2(unittest.TestCase):
         self.assertHas("ERROR", "s2/unknown-key")
 
     def test_bad_evidence_format(self):
-        self.tamper("signal_map", "mini_hub.sv:4", "mini_hub.sv")
+        self.tamper("signal_map", "mini_hub.sv:5", "mini_hub.sv")
         self.assertHas("ERROR", "s2/bad-evidence")
 
     def test_bad_evidence_missing_file(self):
-        self.tamper("signal_map", "mini_hub.sv:4", "nofile.sv:4")
+        self.tamper("signal_map", "mini_hub.sv:5", "nofile.sv:5")
         self.assertHas("ERROR", "s2/bad-evidence")
 
     def test_bad_evidence_line_out_of_range(self):
-        self.tamper("signal_map", "mini_hub.sv:4", "mini_hub.sv:999")
+        self.tamper("signal_map", "mini_hub.sv:5", "mini_hub.sv:999")
         self.assertHas("ERROR", "s2/bad-evidence")
 
     def test_signal_form(self):
@@ -118,3 +134,61 @@ class LintS2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+HAVE_SLANG = os.path.isfile(_lint.find_slang())
+
+
+@unittest.skipUnless(HAVE_SLANG, "slang not installed")
+class LintS2Design(S2Base):
+    """signal_map rows checked against the design slang builds from env.toml's compile command."""
+
+    def smap(self, concept, **cols):
+        Work.ok(self.w.set("signal_map", 2, {"Concept": concept}, **cols))
+
+    def finding(self, code):
+        return [f for f in self.w.lint(2)[1]["findings"] if f["code"] == code]
+
+    def test_no_signal(self):
+        self.smap("gnt", Signal="gnt_x")
+        self.assertHas("ERROR", "s2/no-signal")
+
+    def test_no_signal_names_the_right_scope(self):
+        self.smap("gnt", Scope="u_x")
+        f = self.finding("s2/no-signal")
+        self.assertEqual(len(f), 1)
+        self.assertIn("tb_top.u_dut.u_x.gnt", f[0]["msg"])
+        self.assertIn("Scope=''", f[0]["msg"])  # where a gnt is: the DUT itself
+
+    def test_width(self):
+        self.smap("gnt", Width="3")
+        f = self.finding("s2/width")
+        self.assertEqual(len(f), 1)
+        self.assertIn("2", f[0]["msg"])
+
+    def test_slice_width(self):
+        self.smap("req", Signal="req[1]", Width="2")
+        self.assertHas("ERROR", "s2/width")
+        self.smap("req", Width="1")
+        self.assertNotIn(("ERROR", "s2/width"), self.w.codes(2))
+
+    def test_evidence_unrelated(self):
+        self.smap("gnt", Evidence="mini_hub.sv:4")
+        self.assertHas("WARN", "s2/evidence-unrelated")
+
+    def test_evidence_driver_line_is_related(self):
+        self.smap("gnt", Evidence="mini_hub.sv:19")   # else if (req[1]) gnt = 2'b10;
+        self.assertNotIn(("WARN", "s2/evidence-unrelated"), self.w.codes(2))
+
+    def test_slang_missing_is_a_warning(self):
+        os.environ["CHKGEN_SLANG"] = "/nonexistent/slang"
+        self.addCleanup(os.environ.pop, "CHKGEN_SLANG", None)
+        self.smap("gnt", Signal="gnt_x")
+        codes = self.w.codes(2)
+        self.assertIn(("WARN", "s2/slang-skipped"), codes)
+        self.assertNotIn(("ERROR", "s2/no-signal"), codes)
+
+    def test_unbuildable_compile_is_a_warning(self):
+        self.w.write_env(env__dut_path="tb_top.u_nope")
+        self.assertIn(("WARN", "s2/slang-skipped"), self.w.codes(2))
+

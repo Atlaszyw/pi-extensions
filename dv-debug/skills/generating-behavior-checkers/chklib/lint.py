@@ -1,6 +1,7 @@
 """Gate checks. Stage N runs every check registered for stages 1..N."""
 import os
 import re
+import sys
 from collections import namedtuple
 
 from . import docs, schema, store, util
@@ -209,6 +210,122 @@ def s2_signal_map(ctx):
         bad = _evidence_problem(rtl, r["Evidence"])
         if bad:
             out.append(E("s2/bad-evidence", w, f"Evidence={r['Evidence']!r}: {bad}"))
+    return out
+
+
+def _slang_db():
+    """slang_db from dv-debug's fsdb-tool (this package), or next to chkgen in a flat install."""
+    import importlib
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for d in (os.path.join(os.path.dirname(here), "fsdb-tool"), here):
+        if os.path.isfile(os.path.join(d, "slang_db.py")):
+            if d not in sys.path:
+                sys.path.insert(0, d)
+            return importlib.import_module("slang_db")
+    return None
+
+
+def _design(ctx):
+    """(index, dut_path) of the design slang builds from env.toml's build.compile in the env
+    directory, scoped to the tb top; (None, why) when it cannot be had. Built once per lint."""
+    if hasattr(ctx, "_design"):
+        return ctx._design
+    from . import envcfg
+    ctx._design = None, "no design"
+    try:
+        cfg = envcfg.load(ctx.dir)
+    except store.StoreError as e:
+        ctx._design = None, f"env.toml unreadable ({e})"
+        return ctx._design
+    comp = cfg.get("build", {}).get("compile")
+    dut = cfg.get("env", {}).get("dut_path")
+    if not isinstance(comp, str) or not isinstance(dut, str) or not dut:
+        ctx._design = None, "env.toml has no build.compile or env.dut_path yet"
+        return ctx._design
+    S = _slang_db()
+    if S is None:
+        ctx._design = None, "slang_db.py not found (dv-debug/skills/fsdb-tool)"
+        return ctx._design
+    exe = find_slang()
+    if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
+        ctx._design = None, f"slang not found ({exe}); set CHKGEN_SLANG"
+        return ctx._design
+    old = os.environ.get("FSDBQ_SLANG")
+    os.environ["FSDBQ_SLANG"] = exe
+    try:
+        ix = S.load_sources([comp], _env_root(ctx), scopes=[dut.split(".")[0]])
+    except S.SlangUnavailable as e:
+        ctx._design = None, f"slang could not index build.compile: {e}"
+        return ctx._design
+    finally:
+        if old is None:
+            os.environ.pop("FSDBQ_SLANG", None)
+        else:
+            os.environ["FSDBQ_SLANG"] = old
+    if dut not in ix.instances():
+        first = f" (first slang error: {ix.errors[0]})" if ix.errors else ""
+        ctx._design = None, f"env.dut_path {dut} is not an instance in the design built from build.compile{first}"
+        return ctx._design
+    ctx._design = ix, dut
+    return ctx._design
+
+
+_SLICE_RE = re.compile(r"^(\w+)(?:\[(\d+)(?::(\d+))?\])?$")
+
+
+def _want_width(d, sl):
+    """The Width a Signal with slice sl ((hi, lo) or (i, None) or None) must have, or None
+    when the declaration does not tell (an unsized type, a slice of a multi-dimensional one)."""
+    if d["width"] is None:
+        return None
+    if sl is None:
+        return f"{d['width']}{d['unpacked']}"
+    packed_dims = len(re.findall(r"\[-?\d+:-?\d+\]", re.sub(r"^\d+ ", "", d["type"]).split("$", 1)[0]))
+    if d["unpacked"]:
+        return str(d["width"]) if sl[1] is None and d["unpacked"].count("x") == 1 else None
+    if packed_dims > 1:
+        return None
+    return "1" if sl[1] is None else str(abs(int(sl[0]) - int(sl[1])) + 1)
+
+
+@check(2)
+def s2_design(ctx):
+    rows = [r for r in ctx.t["signal_map"] if schema.SIGNAL_RE.match(r["Signal"])]
+    if not rows:
+        return []
+    ix, dut = _design(ctx)
+    if ix is None:
+        return [W("s2/slang-skipped", "signal_map", f"Signal, Width and Evidence not checked against the design: {dut}")]
+    rtl = ctx.meta.get("rtl", "")
+    out = []
+    for r in rows:
+        w = f"signal_map {r['Concept']}"
+        m = _SLICE_RE.match(r["Signal"])
+        name = m.group(1)
+        sl = (m.group(2), m.group(3)) if m.group(2) is not None else None
+        full = ".".join(x for x in (dut, r["Scope"].strip(), name) if x)
+        if full not in ix.names:
+            same = sorted(n[len(dut) + 1:] for n in ix.names
+                          if n.startswith(dut + ".") and n.rsplit(".", 1)[-1] == name)
+            hint = ("; a " + name + " is at " + ", ".join(
+                f"Scope={x.rsplit('.', 1)[0] if '.' in x else ''!r}" for x in same[:5])) if same else ""
+            out.append(E("s2/no-signal", w, f"{full} is not in the design (slang, from build.compile){hint}"))
+            continue
+        d = ix.decl(full)
+        want = _want_width(d, sl) if d else None
+        if want is not None and r["Width"].strip() and r["Width"].strip() != want:
+            out.append(E("s2/width", w, f"Width={r['Width']} but {full}{'[' + ':'.join(x for x in sl if x) + ']' if sl else ''} "
+                                        f"is {want} bits ({d['type'].split(' ', 1)[-1] if d['type'][:1].isdigit() else d['type']}, "
+                                        f"{os.path.basename(d['loc'])})"))
+        f, _, ln = r["Evidence"].strip().rpartition(":")
+        if rtl and f and ln.isdigit():
+            ev = f"{os.path.realpath(os.path.join(rtl, f))}:{ln}"
+            related = {x[1] for x in ix.drivers(full) + ix.loads(full)}
+            if d:
+                related.add(d["loc"])
+            if ev not in related:
+                out.append(W("s2/evidence-unrelated", w,
+                             f"Evidence={r['Evidence']} neither declares, drives, reads nor connects {full}"))
     return out
 
 

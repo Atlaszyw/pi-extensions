@@ -33,7 +33,22 @@
 
 ## 2. 找信号：命令
 
-**grep**（在 RTL 目录下运行，输出的路径就是 Evidence 要的相对路径）：
+**rtlq**（只读；slang 编译 env.toml 的 `build.compile`，给出编译器认定的事实，比 grep 准）。派发文档给出 `python3 <rtlq>`。在环境目录下运行，`C` 是 env.toml 的 `build.compile` 原样（`{CHK_F}` 会被忽略）；env.toml 还没写好时，把 `--cmd "$C"` 换成 RTL 目录（`<rtl>`，DUT 就成了顶层，名字前缀是模块名而不是 `dut_path`）：
+
+```bash
+cd <env>; R="python3 <rtlq>"; C='<build.compile>'
+$R tree tb_top.u_dut --cmd "$C"                          # DUT 的实例层次：Scope 就是实例路径去掉 dut_path
+$R ports tb_top.u_dut --cmd "$C"                         # 端口：方向、位宽、tb 接的信号
+$R signals tb_top.u_dut --match 'trc|drop' --cmd "$C"    # 候选：kind、位宽（Width 照抄）、writer（ff@posedge clk / comb / assign …）
+$R drivers tb_top.u_dut.t_cnt_q --cmd "$C"               # 给 t_cnt_q 赋值的每条语句
+$R loads tb_top.u_dut.trc_drop_q --cmd "$C"              # 读它的语句：CSR 读出多路选择器那一行在这里
+$R params tb_top.u_dut --cmd "$C"                        # 参数值（参数下标换成数字时用）
+$R fsm tb_top.u_dut --cmd "$C"                           # 状态机：状态、复位态、转移
+```
+
+rtlq 的 `file:line` 相对环境目录（`rtl/ctxsw_hub.sv:653`）；写 Evidence 时改成相对 RTL 目录（`ctxsw_hub.sv:653`）。writer 帮你判断 Align：`ff@…` 是寄存器，`comb`/`assign` 是组合逻辑。用法细节见 rtlq 同目录的 `rtlq.md`。`lint --stage=2` 用同一个设计检查 Signal 是否存在、Width 是否与声明一致、Evidence 是否与该信号有关（第 12 节）。
+
+**grep**（slang 不可用时，或者找 CSR 地址名、注释这类文字；在 RTL 目录下运行，输出的路径就是 Evidence 要的相对路径）：
 
 ```bash
 cd <rtl>
@@ -46,7 +61,7 @@ sed -n '2300,2322p' ctxsw_hub.sv                                # 读驱动语�
 
 找到驱动行后一定读它所在的块（`sed -n`）：要看清它是在 `assign`、`always_comb` 还是 `always_ff` 里，以及右边算的是什么。
 
-**层次**：DUT 由多个模块组成时，`grep -n "<子模块名>" <顶层文件>` 找实例化语句，记下实例名（不是模块名），逐级往下。
+**层次**：DUT 由多个模块组成时，`rtlq tree` 直接列出实例路径；没有 slang 时 `grep -n "<子模块名>" <顶层文件>` 找实例化语句，记下实例名（不是模块名），逐级往下。
 
 ## 3. 优先级
 
@@ -201,6 +216,10 @@ $W pending --dir=$D --as-stage=2 --chk=<Chk_ID> --ref='<Spec_Ref>' --question='"
 | `s2/env-invalid` | ERROR | env.toml 缺失、TOML 语法错或字段不合规 | 按 env-toml.md 改 |
 | `s2/env-unprobed` | ERROR | 环境还没有探测 | 预期的；编排器运行 `compile --baseline`。你不处理 |
 | `s2/inferred-internal` | WARN | internal 行用了 `inferred` 概念 | 报告中逐个说明凭哪条驱动语句认定 |
+| `s2/no-signal` | ERROR | `dut_path.Scope.Signal` 不在 slang 按 `build.compile` 编出的设计里 | 消息给出同名信号所在的 Scope：按它改 Scope，或换成真实信号名（`rtlq signals`） |
+| `s2/width` | ERROR | Width 与 RTL 声明不符：位切片按切片宽度，unpacked 数组按 `元素位宽x个数` | 照消息里的位宽改 |
+| `s2/evidence-unrelated` | WARN | Evidence 那一行既不声明、驱动、读取，也不连接这个信号 | 换成驱动、读出或声明行（`rtlq drivers`/`loads`）；摊平行这类例外在报告中说明 |
+| `s2/slang-skipped` | WARN | 没能对照设计检查：没有 slang、env.toml 还没写好、或 `build.compile` 编不出 `dut_path` | 报告中写明原因；env.toml 写好后重跑 lint |
 | `s1/pending-missing` | ERROR | 行设了 `Status=pending` 却没有登记 | 运行 `pending` 子命令登记 |
 | `ext/external-write` | ERROR | 有 CSV 被命令以外的方式改过 | 你不能直接改 CSV；在报告中说明，不要自己 rehash |
 

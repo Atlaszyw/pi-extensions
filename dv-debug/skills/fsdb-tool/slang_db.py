@@ -153,10 +153,10 @@ _HDR_EXT = (".svh", ".vh", ".svi", ".inc")
 
 
 def _is_command(a, cwd):
-    """A whole compile command line (vcs ..., xrun ..., slang ...): several
-    words, the first a program, not an option or a file."""
+    """A whole compile command line (vcs ..., xrun ..., /path/to/slang ...):
+    several words, the first a program, not an option or an HDL file."""
     w = a.split()
-    return len(w) > 1 and w[0][:1] not in ("-", "+") and not os.path.exists(os.path.join(cwd, w[0]))
+    return len(w) > 1 and w[0][:1] not in ("-", "+") and not w[0].lower().endswith(_SRC_EXT)
 
 
 def source_args(args, cwd):
