@@ -325,6 +325,12 @@ OBJ_DATA = {
 }
 
 
+def _have_slang():
+    sys.path.insert(0, os.path.join(HERE, "..", "fsdb-tool"))
+    import slang_db
+    return slang_db.find_slang() is not None
+
+
 class TestCommands(unittest.TestCase):
     """The objq wrapper end to end, with fake_fsdbobj.py as the helper."""
 
@@ -376,6 +382,27 @@ class TestCommands(unittest.TestCase):
         self.assertRow("pkt@1.ratio\t0.25", "value", "F", "pkt@1.ratio", "@0")
         self.assertRow("my_sb@1.match_cnt\t32'b00000000000000000000000000000010",
                        "value", "F", "my_sb@1.match_cnt", "@25000ps", "--bin")
+
+    def _class_design(self):
+        """simv.daidir beside F whose vcs_rebuild compiles a class source."""
+        src = os.path.join(self.tmp, "src.sv")
+        with open(src, "w") as f:
+            f.write("class my_sb;\n  int match_cnt;\n  int q[$];\n  function void write(int v);\n"
+                    "    match_cnt++;\n    q.push_back(v);\n  endfunction\nendclass\nmodule top;\nendmodule\n")
+        os.makedirs(os.path.join(self.tmp, "simv.daidir"))
+        with open(os.path.join(self.tmp, "simv.daidir", "vcs_rebuild"), "w") as f:
+            f.write("vcs 'src.sv' -o simv\n")
+        return dict(FSDBQ_CACHE=os.path.join(self.tmp, "cache"))
+
+    @unittest.skipIf(not _have_slang(), "slang not found")
+    def test_writers(self):
+        env = self._class_design()
+        out = self.assertRow("$unit.my_sb\twrite\tsrc.sv:5\tmatch_cnt++;", "writers", "F", "my_sb@1.match_cnt", **env)
+        self.assertEqual(out[0], "class\tmethod\tfile:line\tstatement")
+        # a queue is not in the FSDB, but the class declares it
+        self.assertRow("$unit.my_sb\twrite\tsrc.sv:6\tq.push_back(v);", "writers", "F", "my_sb@1.q", **env)
+        self.assertEqual(self.objq("writers", "F", "my_sb@1.nope", **env)[0], 2)
+        self.assertEqual(self.objq("writers", "F", "my_sb@1.match_cnt", "--kdb", "/nonexistent", **env)[0], 3)
 
     def test_value_handles(self):
         self.assertRow("my_sb@1.last\tmy_item@2", "value", "F", "my_sb@1.last", "@25000ps")

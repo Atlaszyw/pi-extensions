@@ -91,6 +91,7 @@ DESCRIBE = {
     "obj_changes": "Every change of class-object fields in a window (begin/end), in time order; no Verdi license needed.",
     "obj_find": "First time (or every time with all) a class-object field equals a value (eq) or holds X/Z (x); no Verdi license needed.",
     "obj_sample": "Clock-by-clock table of class-object fields: the value just BEFORE each rising edge of clk (a 1-bit RTL clock); no Verdi license needed.",
+    "obj_writers": "Where a class field changes: every class-method statement that writes it (assignments, ++/+=, queue methods), along the base classes, from the design's sources; no Verdi license needed.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
 

@@ -53,6 +53,7 @@ USAGE = {
     "[--rel cyc|time|none] [--bin] [--max N]",
     "sample": "objq sample FSDB --clk C NAME... [@T] [--post] [--when EXPR] [-b T] [-e T] "
     "[--rel cyc|time|none] [--bin] [--max N]",
+    "writers": "objq writers FSDB NAME [--kdb DIR] [--max N]",
 }
 
 EXAMPLES = {  # what -h ends with; test_objq_unit parses each
@@ -72,6 +73,7 @@ EXAMPLES = {  # what -h ends with; test_objq_unit parses each
         "objq sample F --clk tb_top.clk my_sb@1.match_cnt -e 40ns",
         "objq sample F --clk tb_top.clk --when 'my_sb@1.match_cnt == 3' my_item@3.data",
     ],
+    "writers": ["objq writers F my_sb@1.match_cnt", "objq writers F uvm_test_top.env.sb.match_cnt"],
 }
 
 # Every column (or key) each command can print.
@@ -83,6 +85,7 @@ COLS = {
     "changes": ["time", "rel", "signal", "value"],
     "find": ["time", "rel", "value"],
     "sample": ["edge", "time", "rel"],
+    "writers": ["class", "method", "file:line", "statement"],
 }
 
 # Options fsdbq has too: defaults and help as in fsdbq_core.build_parser (--clk's help
@@ -148,6 +151,9 @@ def build_parser(description=None):
     sp.add_argument("--post", action="store_true", help="value just after the edge")
     sp.add_argument("--when", help="keep edges where expr holds, e.g. 'a.valid && a.ready'")
     sp.add_argument("sigs", nargs="+", metavar="NAME")
+    sp = add("writers", "class-method statements that write a field, along the base classes (from slang)", ["--max"])
+    sp.add_argument("sig", metavar="NAME")
+    sp.add_argument("--kdb", help="simv.daidir of the compile (default: next to the FSDB)")
     return p
 
 
@@ -758,6 +764,32 @@ def cmd_sample(ctx, a):
     emit(["edge"] + rel.cols("time") + a.sigs, rows(), a.max, core.none_in(b, e, ctx.clk))
 
 
+def cmd_writers(ctx, a):
+    """Where a field changes: every assignment, ++/+= and queue method on it
+    in the class's (and its base classes') methods, from slang's class index
+    (license-free: slang_db is pure Python)."""
+    import slang_db
+
+    reject_rtl(ctx, [a.sig], a.argv)
+    canon, rest = split_name(ctx.idx, a.sig)
+    field = re.sub(r"^(super\.)+", "", rest)
+    if not field or "." in field:
+        raise QError(EXIT_USAGE, "writers takes one field of an object, not a handle chain: %s" % a.sig)
+    cls = ctx.idx.objects[canon].cls
+    daidir = os.path.join(os.getcwd(), a.kdb or os.path.join(os.path.dirname(a.fsdb), "simv.daidir"))
+    try:
+        ci = slang_db.load_classes(daidir)
+    except slang_db.SlangUnavailable as ex:
+        raise QError(EXIT_NO_DEP, "writers needs slang's class index: %s" % ex)
+    if not ci.has_field(cls, field):
+        if ctx.idx.field(canon, rest) is None:
+            raise _no_field(ctx.idx, a.sig, canon, rest)
+        raise QError(EXIT_NO_DEP, "class %s is not in slang's class index (its source is not in the compile, "
+                     "or it extends a class slang could not read: set FSDBQ_UVM for UVM)" % cls)
+    rows = [[c, m, core.rel_loc(loc, os.getcwd()), text] for c, m, loc, text in ci.writers(cls, field)]
+    emit(COLS["writers"], rows, a.max)
+
+
 CMDS = {
     "info": cmd_info,
     "list": cmd_list,
@@ -766,6 +798,7 @@ CMDS = {
     "changes": cmd_changes,
     "find": cmd_find,
     "sample": cmd_sample,
+    "writers": cmd_writers,
 }
 
 
