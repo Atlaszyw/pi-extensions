@@ -10,7 +10,7 @@ no `fsdb2vcd`, no VCD parser.
 
 ## Call it
 
-Each subcommand is a dv-debug MCP tool: `fsdbq <cmd>` is `fsdb_<cmd>` (`last-activity` is
+Each subcommand is a dv-tools MCP tool: `fsdbq <cmd>` is `fsdb_<cmd>` (`last-activity` is
 `fsdb_last_activity`). Its parameters are the command's words: `fsdb`, the names (`signals` list,
 or `signal` / `scope`), `at` for `@T`, `begin`/`end` for `-b`/`-e`, every other `--opt` as `opt`
 (`clk`, `max`, `bin`, `kdb`, `rel`, `when`, `eq`, …), and `cwd`, the directory relative paths

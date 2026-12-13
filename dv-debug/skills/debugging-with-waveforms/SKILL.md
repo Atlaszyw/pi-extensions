@@ -5,12 +5,15 @@ description: Use when a simulation failed — UVM_ERROR, scoreboard MISMATCH, UV
 
 # Debugging with waveforms
 
-**REQUIRED SUB-SKILL:** fsdb-tool, fsdb-rc. This loop only queries the waveform (dv-debug MCP
+**REQUIRED SUB-SKILL:** fsdb-tool, fsdb-rc. This loop only queries the waveform (dv-tools MCP
 tools `fsdb_*`), reads RTL with `grep`/`sed` and writes a view (`fsdb_rc`); it never compiles or
 simulates. Every `fsdb_*` call below also takes the parameters `cwd` (DIR, which holds the FSDB,
 run.log and simv.daidir) and `fsdb` (`novas.fsdb`); independent calls of a step go out together. The playbooks write
 calls as commands (`$Q timeline $F …`): each is the tool `fsdb_<cmd>` with those words as
 parameters (fsdb-tool, "Call it"). Tools print facts; you make every decision.
+
+The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
+server up and its commands on PATH; elsewhere add `dv-tools/bin` to PATH or use its MCP server).
 
 Without the MCP tools, run each call as its command, one shell block per step opening with
 `cd DIR; Q=fsdbq; R=fsdbrc; F=novas.fsdb; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O`,

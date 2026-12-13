@@ -86,7 +86,7 @@ DESCRIBE = {
     "cov_asserts": "Per assertion: attempts, successes, failures and a verdict (never_attempted, vacuous_only, ...).",
     "cov_why": "Every hole with a verdict: static (the design can never cover it in that instance, with the reason: a constant condition, a tied signal, an unreachable state) or needs (the condition, transition, property or bin values it takes); exclude_ids gives the static ones as cov_exclude's ids file.",
     "cov_delta": "Status changes between two items tables (old, new: the `# saved:` paths of two cov_items calls with the same scope/metric/el); needs no Verdi.",
-    "cov_exclude": "Exclude holes, each with a reason (ids: TSV id<TAB>reason), into the flow's own exclusion file `out`; never the project's .el.",
+    "cov_exclude": "Exclude holes, each with a reason (ids: TSV id<TAB>reason), into an exclusion file `out` that covq writes and keeps (new, or one it wrote before); never a project's existing .el.",
     "obj_info": "Time unit, begin and end time and top scopes of an FSDB, without a Verdi license (objq).",
     "obj_list": "Class objects (UVM components, transactions) in the FSDB: object, class, uvm_path, born; no Verdi license needed.",
     "obj_fields": "All fields of one class object at a time `at`; no Verdi license needed.",

@@ -1,6 +1,6 @@
 ---
 name: fsdb-rc
-description: Use when you need a Verdi signal.rc waveform view of a debug session — timeline stages, the first error, the divergence, evidence signals, colors and notes — from the fsdbq output of the session (saved by the dv-debug MCP tools, or tee'd); it starts no Verdi and takes no license.
+description: Use when you need a Verdi signal.rc waveform view of a debug session — timeline stages, the first error, the divergence, evidence signals, colors and notes — from the fsdbq output of the session (saved by the dv-tools MCP tools, or tee'd); it starts no Verdi and takes no license.
 ---
 
 # fsdb-rc (`fsdbrc`)
@@ -10,11 +10,14 @@ text output: no FSDB, no license, no Verdi. Open the result with `verdi -ssf <F>
 
 ## Inputs
 
-Through the dv-debug MCP tools nothing needs a tee: every `fsdb_errors`, `fsdb_timeline`,
+Through the dv-tools MCP tools nothing needs a tee: every `fsdb_errors`, `fsdb_timeline`,
 `fsdb_value`, `fsdb_sample` and `fsdb_changes` result is saved (its last line is `# saved: <file>`),
 and `fsdb_rc` reads the ones saved from its `cwd` when `timeline`, `errors` and `seen` are not
 given; its first line, `# inputs (saved): …`, names them. Pass them yourself only to leave one
 out, e.g. a timeline of another failure checked from the same directory.
+
+The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
+server up and its commands on PATH; elsewhere add `dv-tools/bin` to PATH or use its MCP server).
 
 From a shell, tee them while you debug:
 

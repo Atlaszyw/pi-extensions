@@ -529,6 +529,7 @@ class TestRtlTools(unittest.TestCase):
         for name, t in mcp.build_tools().items():
             self.assertTrue(t.description.strip(), name)
             self.assertNotIn("skill", t.description.lower(), name)
+            self.assertNotIn("flow", (t.description + json.dumps(t.spec()["inputSchema"])).lower(), name)
         self.assertIn("rtl_", mcp.INSTRUCTIONS)
 
     @unittest.skipUnless(have_slang(), "slang not installed")

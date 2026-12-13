@@ -10,7 +10,7 @@ no URG text report, no parser.
 
 ## Call it
 
-Each subcommand is a dv-debug MCP tool: `covq <cmd>` is `cov_<cmd>`, with the command's words as
+Each subcommand is a dv-tools MCP tool: `covq <cmd>` is `cov_<cmd>`, with the command's words as
 parameters (`vdb`; `holes`, `tests`, `scope` list, `metric`, `el` list, `ids`, `out`) and `cwd`,
 the directory relative paths resolve against. Independent calls go out together:
 

@@ -280,6 +280,20 @@ OLD_TOOL_PATHS = re.compile(
 
 
 class TestToolPaths(unittest.TestCase):
+    def test_mcp_server_name(self):
+        """The server is dv-tools; a skill saying 'dv-debug MCP' sends a tool search the wrong way."""
+        bad = [rel(p) for p in glob.glob(os.path.join(SKILLS, "*", "*.md")) if re.search(r"dv-debug MCP", read(p))]
+        self.assertEqual(bad, [])
+
+    def test_prerequisite_names_dv_tools(self):
+        """Every skill that runs a tool says the tools come from dv-tools."""
+        bad = []
+        for path in glob.glob(os.path.join(SKILLS, "*", "SKILL.md")):
+            text = read(path)
+            if re.search(r"\b(Q|R)=(fsdbq|fsdbrc|covq)\b|`objq`", text) and "dv-tools" not in text:
+                bad.append(rel(path))
+        self.assertEqual(bad, [])
+
     def test_no_old_tool_paths(self):
         repo = os.path.dirname(os.path.dirname(SKILLS))
         bad = []

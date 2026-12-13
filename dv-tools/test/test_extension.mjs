@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const pkg = join(dirname(fileURLToPath(import.meta.url)), "..");
 const mod = await import(new URL("../extensions/dv-tools.ts", import.meta.url));
 delete process.env.DV_TOOLS;
+process.env.PATH = "/usr/bin:/bin"; // the test's own PATH: a pi shell already has dv-tools/bin on it
 delete process.env.DV_TOOLS_MCP;
 delete process.env.DV_DEBUG_MCP;
 
@@ -19,6 +20,10 @@ assert.equal(process.env.PATH.split(delimiter)[0], join(pkg, "bin"));
 
 mod.default({ registerMcpServer: () => {} }); // a second load adds bin/ once
 assert.equal(process.env.PATH.split(delimiter).filter((p) => p === join(pkg, "bin")).length, 1);
+
+process.env.PATH = ["/first", join(pkg, "bin"), "/usr/bin"].join(delimiter); // already there, not first: left as is
+mod.default({ registerMcpServer: () => {} });
+assert.equal(process.env.PATH, ["/first", join(pkg, "bin"), "/usr/bin"].join(delimiter));
 
 process.env.DV_TOOLS = "/elsewhere"; // a DV_TOOLS the user set wins
 mod.default({ registerMcpServer: () => {} });

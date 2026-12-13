@@ -10,7 +10,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 FAKE = """#!/bin/sh
 echo "$@" >> "$HOME/claude.log"
-if [ "$1 $2" = "mcp get" ]; then grep -q "^mcp add" "$HOME/claude.log"; exit $?; fi
+if [ "$1 $2" = "mcp get" ]; then
+  last=$(grep "^mcp add\\|^mcp remove" "$HOME/claude.log" | tail -1)
+  case "$last" in "mcp add"*) echo "dv-tools:"; echo "  Command: ${last##* -- }"; exit 0;; esac
+  [ -f "$HOME/registered" ] && { echo "dv-tools:"; echo "  Command: $(cat "$HOME/registered")"; exit 0; }
+  exit 1
+fi
+if [ "$1 $2" = "mcp remove" ]; then rm -f "$HOME/registered"; fi
 """
 
 
@@ -50,6 +56,23 @@ class TestSetupClaude(unittest.TestCase):
         self.assertEqual(len([ln for ln in self.log() if ln.startswith("mcp add")]), 1)
         self.assertIn("already registered", out)
         self.assertNotIn("linked:", out)
+
+    def test_repairs_a_registration_of_another_checkout(self):
+        with open(os.path.join(self.home, "registered"), "w") as fh:
+            fh.write("/gone/worktree/dv-tools/mcp/dv-tools-mcp")
+        out = self.run_setup()
+        log = self.log()
+        self.assertIn("mcp remove --scope user dv-tools", log)
+        self.assertEqual([ln for ln in log if ln.startswith("mcp add")],
+                         ["mcp add --scope user dv-tools -- %s" % os.path.join(PKG, "mcp", "dv-tools-mcp")])
+        self.assertIn("re-registered", out)
+
+    def test_replaces_links_into_a_removed_checkout(self):
+        d = os.path.join(self.home, ".local", "bin")
+        os.makedirs(d)
+        os.symlink("/gone/worktree/dv-tools/bin/rtlq", os.path.join(d, "rtlq"))
+        self.run_setup()
+        self.assertEqual(os.path.realpath(os.path.join(d, "rtlq")), os.path.realpath(os.path.join(PKG, "bin", "rtlq")))
 
     def test_leaves_a_foreign_command_alone(self):
         d = os.path.join(self.home, ".local", "bin")

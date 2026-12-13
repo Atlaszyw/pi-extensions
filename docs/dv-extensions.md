@@ -9,7 +9,7 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
 | **dv-debug** | debugging-with-waveforms、fsdb-tool、fsdb-rc、fsdb-class-objects、vcs-coverage-tool（共 5 个） | – | – | dv-tools（工具和 MCP） |
 | **dv-tools** | 没有 skill：fsdbq、objq、covq、fsdbrc、rtlq 和它们的 MCP server（51 个工具） | – | – | – |
 
-- **本机直接改仓库就行**：本机 pi 已经用 `pi install` 把 `~/Projects/pi-extensions` 下的 personalize（原 compaction-model）、dv-rampup、dv-vp、dv-debug 作为本地包装上了，pi 直接从这些目录加载，改完重启 pi 或执行 `/reload` 就生效。改完提交并推送，Mac 上 `git pull` 后把文件夹拷到服务器。
+- **本机直接改仓库就行**：本机 pi 已经用 `pi install` 把 `~/Projects/pi-extensions` 下的 personalize（原 compaction-model）、dv-rampup、dv-vp、dv-debug 作为本地包装上了（2026-12-14 拆分后还要加装 dv-tools：`pi install ~/Projects/pi-extensions/dv-tools`，否则 dv 系列 skill 用到的命令和 MCP 工具都没有），pi 直接从这些目录加载，改完重启 pi 或执行 `/reload` 就生效。改完提交并推送，Mac 上 `git pull` 后把文件夹拷到服务器。
 - **仓库的来历**：2026-12-01 新建，原名 dv-extensions，同日改名为 pi-extensions，并把 compaction-model 从 `~/Projects/pi` 移了进来（那个目录不是 git 仓库，现在只留一个说明；GitHub 会把旧仓库地址重定向过来）。2026-12-02 起不再打 tar 包，改为整个文件夹拷到服务器（`deploy.md`）。各个 skill 原来的开发历史没有推到 GitHub，因为旧历史里有清华 license 服务器的地址。这些历史（main、stimulus-skills、feat/behavior-checker-skills 三个分支，共 95 个提交）归档在本机的裸仓库 `~/Projects/dv-skills-history.git`，例如可以用 `git -C ~/Projects/dv-skills-history.git log feat/behavior-checker-skills` 查看。
 - `.superpowers/`、`.removed/`、`__pycache__/` 都写进了 `.gitignore`，不进仓库。
 - **新加 skill**：放进对应 extension 的 `skills/<名字>/` 下，同组内仍按同级目录互相引用。新子代理按 `subagents/README.md` 里的格式（与 pi-subagents 相同）放进 `agents/`，新编排命令放进 `prompts/`。
