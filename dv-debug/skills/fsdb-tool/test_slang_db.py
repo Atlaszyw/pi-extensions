@@ -757,5 +757,84 @@ class TestClasses(unittest.TestCase):
         self.assertFalse(self.ci.has_field("tpkg.my_sb", "nope"))
 
 
+RTL = os.path.join(HERE, "testdata", "slang", "rtl")
+
+
+@unittest.skipUnless(S.find_slang(), "slang not installed")
+class TestSources(TempDir):
+    """load_sources: a design given as RTL files, directories or a compile command."""
+
+    def setUp(self):
+        TempDir.setUp(self)
+        os.environ["FSDBQ_CACHE"] = os.path.join(self.tmp, "cache")
+        self.ix = S.load_sources([RTL], HERE)
+
+    def test_widths(self):
+        d = self.ix.decl
+        self.assertEqual((d("top.u_core.st_q")["width"], d("top.u_core.pr")["width"]), (2, 8))
+        self.assertEqual((d("top.u_core.m")["width"], d("top.u_core.m")["unpacked"]), (8, "x8"))
+        self.assertEqual((d("top.u_core.cnt")["width"], d("top.u_core.rdy")["width"]), (4, 1))
+        self.assertEqual(S.width_of("logic signed[15:0]", {}), 16)
+        self.assertEqual(S.width_of("logic[2:0][3:0]", {}), 12)
+        self.assertEqual((S.width_of("integer", {}), S.width_of("bit", {})), (32, 1))
+        self.assertIsNone(S.width_of("1234 nowhere::t", {}))  # an alias it cannot resolve
+
+    def test_generate_names(self):
+        inst = self.ix.instances()
+        self.assertIn("top.u_core.gl[1].u", inst)
+        self.assertEqual(inst["top.u_core.u_arr[0]"][0], "sub")
+        self.assertEqual(inst["top.u_core"][0], "core")
+        self.assertIn("top.u_core.gl[0].u.q", self.ix.names)
+        self.assertEqual(self.ix.tops(), ["top"])
+
+    def test_params(self):
+        ps = [p[:3] for p in self.ix.params_of("top.u_core")]
+        self.assertIn(("LW", "3", "localparam"), ps)
+        self.assertIn(("W", "8", "parameter"), ps)
+
+    def test_ports_have_direction(self):
+        self.assertEqual(self.ix.decl("top.u_core.clk")["kind"], "in")
+        self.assertEqual(self.ix.decl("top.u_core.rdy")["kind"], "out")
+        self.assertEqual(self.ix.decl("top.u_core.busy_q")["kind"], "var")
+        self.assertTrue(self.ix.decl("top.u_core.busy_q")["loc"].endswith("core.sv:17"))
+        self.assertIn("top.u_core.busy_q", self.ix.signals_of("top.u_core"))
+        self.assertNotIn("top.u_core.gl[0].u.q", self.ix.signals_of("top.u_core"))
+
+    def test_enum_values(self):
+        self.assertEqual(self.ix.enum_value("RUN"), "2'b1")
+
+    def test_include_dir_and_cache(self):
+        self.assertTrue(any(f.endswith("defs.svh") for f in self.ix.files))
+        self.assertEqual(sorted(S.load_sources([RTL], HERE).names), sorted(self.ix.names))
+        self.assertEqual(self.ix.errors, [])
+
+    def test_cache_hit_and_edit(self):
+        src = os.path.join(self.tmp, "rtl")
+        shutil.copytree(RTL, src)
+        count = os.path.join(self.tmp, "runs")
+        wrap = os.path.join(self.tmp, "bin", "slang")
+        write(wrap, '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' % (count, S.find_slang()), stat.S_IRWXU)
+        os.environ["FSDBQ_SLANG"] = wrap
+        runs = lambda: len(open(count).read().split()) if os.path.exists(count) else 0
+        S.load_sources([src], self.tmp)
+        S.load_sources([src], self.tmp)
+        self.assertEqual(runs(), 1)
+        t = os.path.getmtime(os.path.join(src, "inc", "defs.svh")) + 10
+        os.utime(os.path.join(src, "inc", "defs.svh"), (t, t))  # an include file changed
+        S.load_sources([src], self.tmp)
+        self.assertEqual(runs(), 2)
+
+    def test_compile_command(self):
+        cmd = "vcs -full64 -sverilog %s/pkg.sv %s/core.sv +incdir+%s/inc {CHK_F} -o simv -l comp.log" % (RTL, RTL, RTL)
+        ix = S.load_sources([cmd], HERE)
+        self.assertIn("top.u_core.st_q", ix.names)
+
+    def test_deep_scope_keeps_full_names(self):
+        ix = S.load_sources([RTL], HERE, scopes=["top.u_core"])
+        self.assertIn("top.u_core.st_q", ix.names)
+        self.assertNotIn("top.din", ix.names)
+        self.assertEqual(ix.drivers("top.u_core.rdy")[0][1].rsplit("/", 1)[-1], "core.sv:20")
+
+
 if __name__ == "__main__":
     unittest.main()

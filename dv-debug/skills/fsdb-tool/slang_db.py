@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 9
+FORMAT = 10
 
 
 def find_slang():
@@ -131,17 +131,66 @@ def build_command(daidir, tops, json_out, slang, compat, uvm=None, deps_out=None
     if uvm and "-ntb_opts" in vcs:
         argv += ["+incdir+" + uvm, os.path.join(uvm, "uvm_pkg.sv")]
     argv += _filter_vcs(vcs, compat)
-    argv += [
+    return argv + _slang_flags(json_out, tops, deps_out), compile_dir(daidir)
+
+
+def _slang_flags(json_out, scopes, deps_out):
+    argv = [
         "--single-unit", "--compat", "vcs", "-Wno-unknown-sys-name",
         "--ignore-unknown-modules", "--disable-instance-caching",
         "--error-limit", "0",
         "--ast-json", json_out, "--ast-json-source-info",
     ]
-    for t in tops:
+    for t in scopes:
         argv += ["--ast-json-scope", t]
     if deps_out:
         argv += ["--Mall", deps_out]
-    return argv, compile_dir(daidir)
+    return argv
+
+
+_UNIT_EXT = (".v", ".sv", ".vp", ".svp", ".vg", ".vo", ".verilog", ".vlog")
+_HDR_EXT = (".svh", ".vh", ".svi", ".inc")
+
+
+def _is_command(a, cwd):
+    """A whole compile command line (vcs ..., xrun ..., slang ...): several
+    words, the first a program, not an option or a file."""
+    w = a.split()
+    return len(w) > 1 and w[0][:1] not in ("-", "+") and not os.path.exists(os.path.join(cwd, w[0]))
+
+
+def source_args(args, cwd):
+    """The slang source arguments for args: HDL files, directories (every HDL
+    file under one, sorted; each directory holding include files also an
+    +incdir+), -f/-F lists, +incdir+, +define+, -y/-v, -timescale=, -top, or
+    a whole compile command (its program and {placeholders} dropped). Every
+    other option is filtered out as for vcs_rebuild."""
+    words = []
+    for a in args:
+        if _is_command(a, cwd):
+            words += [w for w in shlex.split(a)[1:] if not (w.startswith("{") and w.endswith("}"))]
+        elif os.path.isdir(os.path.join(cwd, a)):
+            units, incs = [], []
+            for d, subs, files in os.walk(os.path.join(cwd, a)):
+                subs[:] = sorted(x for x in subs if not x.startswith("."))
+                rel = os.path.relpath(d, cwd)
+                if any(f.lower().endswith(_HDR_EXT) for f in files):
+                    incs.append("+incdir+" + rel)
+                units += [os.path.join(rel, f) for f in sorted(files) if f.lower().endswith(_UNIT_EXT)]
+            words += incs + units
+        elif a == "--top":
+            words.append("-top")
+        else:
+            words.append(a)
+    return _filter_vcs(words, COMPAT)
+
+
+def sources_command(args, cwd, scopes, json_out, slang, compat, uvm=None, deps_out=None):
+    """(argv, cwd) of the slang run that dumps the design args name."""
+    argv = [slang, "-f", compat]
+    if uvm and any("-ntb_opts" in a for a in args):
+        argv += ["+incdir+" + uvm, os.path.join(uvm, "uvm_pkg.sv")]
+    return argv + source_args(args, cwd) + _slang_flags(json_out, scopes, deps_out), cwd
 
 
 # ---------------------------------------------------------------- index
@@ -214,6 +263,11 @@ class Index(object):
         self._amb = set()     # file:line holding statements under different conditions
         self._opaque = set()  # "inner|file:line": input port connected through an expression
         self._callargs = set()  # signals passed to a task/function call (it may write them)
+        self._decl = {}       # signal -> [type text, width or None, unpacked ("x8"), decl file:line, kind]
+        self._inst = {}       # instance -> [module, instantiation file:line]
+        self._tops = []       # top instances (a deep scope counts as one)
+        self._plist = {}      # instance -> [[parameter, value, parameter|localparam, file:line]]
+        self._enum = {}       # enum literal -> its value
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -284,6 +338,32 @@ class Index(object):
         """The reset of the process that writes name (an event signal its
         first if tests), or None."""
         return self._proc_of(name, self._rst)
+
+    def decl(self, name):
+        """{type, width, unpacked, loc, kind} of a signal: width in bits (None
+        when the type cannot be sized), unpacked "x8" style or "", kind
+        in/out/inout/ref/var/net; None when name is not an indexed signal."""
+        v = self._decl.get(self.known(name) or base(name))
+        return dict(zip(("type", "width", "unpacked", "loc", "kind"), v)) if v else None
+
+    def instances(self):
+        """{instance: (module, file:line of the instantiation)}."""
+        return dict((k, tuple(v)) for k, v in self._inst.items())
+
+    def tops(self):
+        return list(self._tops)
+
+    def params_of(self, inst):
+        """[(name, value, parameter|localparam, file:line)] of the instance."""
+        return [tuple(p) for p in self._plist.get(inst, [])]
+
+    def signals_of(self, inst):
+        """The signals declared in the instance itself (not in its children;
+        named blocks and generate blocks of it are children too)."""
+        return sorted(n for n in self._decl if n.rsplit(".", 1)[0] == inst)
+
+    def enum_value(self, lit):
+        return self._enum.get(lit)
 
     def dims(self, name):
         return [tuple(x) for x in self._dims.get(self.known(name) or base(name), [])]
@@ -467,7 +547,9 @@ class Index(object):
                 "const": self._const, "conds": self._conds,
                 "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx),
                 "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
-                "opaque": sorted(self._opaque), "callargs": sorted(self._callargs)}
+                "opaque": sorted(self._opaque), "callargs": sorted(self._callargs),
+                "decl": self._decl, "inst": self._inst, "tops": self._tops, "plist": self._plist,
+                "enum": self._enum}
 
     @classmethod
     def from_json(cls, d):
@@ -496,6 +578,11 @@ class Index(object):
         ix._amb = set(d["amb"])
         ix._opaque = set(d["opaque"])
         ix._callargs = set(d["callargs"])
+        ix._decl = d["decl"]
+        ix._inst = d["inst"]
+        ix._tops = d["tops"]
+        ix._plist = d["plist"]
+        ix._enum = d["enum"]
         return ix
 
 
@@ -516,6 +603,8 @@ class _Builder(object):
         self.conds_ok = []  # parallel to conds: the condition reads only signals of this instance
         self.defaults = {}  # instance -> {"clock": event, "disable": expr} (default clocking / disable iff)
         self.lit = {}       # signal -> {file:line: text} of writes that read nothing (FSM reset values)
+        self.aliases = {}   # typedef / enum addr -> its target type text (enum: its base type)
+        self.pdir = {}      # port's internal symbol addr -> direction
 
     # -- source text and locations
     def _file(self, f):
@@ -592,6 +681,20 @@ class _Builder(object):
             self.defaults.setdefault(scope, {})["disable"] = n["expr"]
         if k == "Parameter" and nm and scope and not local and not sub and n.get("value") is not None:
             self.ix._params[scope + "." + nm] = n["value"]
+            self.ix._plist.setdefault(scope, []).append(
+                [nm, n["value"], "localparam" if n.get("isLocal") else "parameter", self.loc(n)])
+        if k == "TypeAlias" and "addr" in n and n.get("target"):
+            self.aliases[str(n["addr"])] = n["target"]
+        if k == "EnumType" and "addr" in n:
+            self.aliases[str(n["addr"])] = n.get("baseType")
+        if k == "EnumValue" and nm and n.get("value") is not None:
+            self.ix._enum.setdefault(nm, n["value"])
+        if k == "Port" and n.get("internalSymbol") and n.get("direction"):
+            self.pdir[n["internalSymbol"].split(" ", 1)[0]] = str(n["direction"]).lower()
+        if k == "Instance" and here is not None:
+            body = n.get("body") if isinstance(n.get("body"), dict) else {}
+            mod = (body.get("definition") or "").split(" ", 1)[-1] or body.get("name") or nm
+            self.ix._inst.setdefault(here, [mod, self.loc(n)])
         if k == "ModportPort" and "addr" in n and n.get("internalSymbol"):
             self.alias[str(n["addr"])] = n["internalSymbol"].split(" ", 1)[0]
         if "addr" in n and nm and (k in _SIGNALS or k in _SCOPES):
@@ -602,6 +705,11 @@ class _Builder(object):
                 dims = _unpacked(n.get("type"))
                 if dims:
                     self.ix._dims[full] = dims
+                if full not in self.ix._decl:
+                    self.ix._decl[full] = [n.get("type") or "", None,
+                                           "".join("x%d" % (abs(h - l) + 1) for l, h in dims),
+                                           self.loc(n), "net" if k == "Net" else "var",
+                                           str(n["addr"])]
         nxt = here if here is not None else scope
         if k == "InstanceArray":
             low = _range_lower(n.get("range"))
@@ -1161,6 +1269,64 @@ _PROC_KIND = {"AlwaysFF": "always_ff", "AlwaysComb": "always_comb", "AlwaysLatch
 _EDGE = {"PosEdge": "posedge", "NegEdge": "negedge", "BothEdges": "edge", "None": "edge"}
 
 
+_BASE_W = {"logic": 1, "reg": 1, "bit": 1, "wire": 1, "tri": 1, "wand": 1, "wor": 1, "uwire": 1,
+           "byte": 8, "shortint": 16, "int": 32, "integer": 32, "longint": 64, "time": 64}
+_PACKED = re.compile(r"^([A-Za-z_]\w*)(?: (?:signed|unsigned))?((?:\[-?\d+:-?\d+\])*)$")
+
+
+def _members(body):
+    """The member declarations of a struct body text (split on ';' outside braces)."""
+    out, depth, cur = [], 0, ""
+    for ch in body:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if ch == ";" and depth == 0:
+            if cur.strip():
+                out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def width_of(t, aliases, _depth=0):
+    """Bits in a slang type text (packed part only; the unpacked $[..]
+    dimensions are apart): logic[7:0] 8, logic[2:0][3:0] 12, int 32, a
+    typedef or enum by its target, a packed struct the sum of its members, a
+    packed union the widest; None when it cannot be told."""
+    if not t or _depth > 16:
+        return None
+    t = t.strip()
+    for kw, agg in (("struct packed{", sum), ("union packed{", max)):
+        if t.startswith(kw):
+            depth, end = 0, None
+            for i, ch in enumerate(t):
+                depth += (ch == "{") - (ch == "}")
+                if ch == "}" and depth == 0:
+                    end = i
+                    break
+            if end is None:
+                return None
+            ws = [width_of(m.rsplit(" ", 1)[0] if " " in m else None, aliases, _depth + 1)
+                  for m in _members(t[len(kw):end])]
+            return agg(ws) if ws and None not in ws else None
+    t = t.split("$", 1)[0]
+    m = re.match(r"^(\d+) \S+$", t)  # a typedef or enum, by address
+    if m:
+        return width_of(aliases.get(m.group(1)), aliases, _depth + 1)
+    m = _PACKED.match(t)
+    if not m or m.group(1) not in _BASE_W:
+        return None
+    w = _BASE_W[m.group(1)]
+    for lo, hi in re.findall(r"\[(-?\d+):(-?\d+)\]", m.group(2)):
+        w *= abs(int(hi) - int(lo)) + 1
+    return w
+
+
 def _unpacked(t):
     """'logic[3:0]$[0:1][2]' -> [(0, 1), (0, 1)]: the unpacked dimensions."""
     if not isinstance(t, str) or "$" not in t:
@@ -1212,12 +1378,27 @@ def _roots(ast):
     return ast
 
 
-def index_from_ast(ast, cwd):
+def index_from_ast(ast, cwd, scopes=()):
     """Index of the slang --ast-json output ast (json.load'ed); file names in
-    it are relative to cwd, where slang ran."""
+    it are relative to cwd, where slang ran. scopes: the --ast-json-scope
+    values, in order: a deep one (top.u_core) names its root instance by the
+    whole path, as slang names it by its last part."""
     b = _Builder(cwd)
-    b.names(_roots(ast), "")
-    b.walk(_roots(ast))
+    vals = ast if isinstance(ast, list) else [ast]
+    roots = []
+    for i, v in enumerate(vals):
+        parent = scopes[i].rsplit(".", 1)[0] if i < len(scopes) and "." in scopes[i] else ""
+        if isinstance(v, dict) and "design" in v:
+            v = v["design"]
+        roots.append((parent, v))
+        b.names(v, parent)
+    for parent, v in roots:
+        b.walk(v, parent)
+    for d in b.ix._decl.values():
+        d[1] = width_of(d[0], b.aliases)
+        d[4] = b.pdir.get(d.pop(), d[4])
+    deep = [t for t in scopes if "." in t]
+    b.ix._tops = sorted(set([i for i in b.ix._inst if "." not in i] + [t for t in deep if t in b.ix._inst]))
     for t, args, proc in b.inits:
         if not any(r[0] == "data" for r in b.ix._drv.get(t, ())):
             b.proc, b.conds = proc, []
@@ -1438,36 +1619,77 @@ def load_classes(daidir):
     return _load(daidir, [], "classes", ClassIndex, classes_from_ast)
 
 
-def _load(daidir, tops, kind, cls, build):
+def load_sources(args, cwd, scopes=()):
+    """The Index of the design args name (HDL files, directories, -f lists,
+    or a compile command; see source_args), relative to cwd, scoped to
+    scopes when given. Cached until a file slang read, a -f list, the
+    expanded file list or slang changes. Raises SlangUnavailable."""
     import hashlib
 
-    # $object_root, $unit, $root: no design scope, and slang stops on the first one it cannot parse
-    tops = [t for t in tops if not t.startswith("$")]
-    import json
-    import subprocess
-    import tempfile
+    cwd = os.path.abspath(cwd)
+    scopes = [t for t in scopes if not t.startswith("$")]
+    slang = _find_slang_or_raise()
+    words = source_args(args, cwd)
+    lists = [words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-f", "-F")]
+    key = hashlib.sha1("\0".join(["sources", cwd] + list(args) + ["|"] + list(scopes)
+                                  + [os.path.realpath(slang)]).encode()).hexdigest()
+    stamp = {"words": words, "lists": dict((f, _mtime(os.path.join(cwd, f))) for f in lists),
+             "scopes": list(scopes)}
 
-    rebuild = os.path.join(daidir, "vcs_rebuild")
-    built = _mtime(rebuild)
-    if built is None:
-        raise SlangUnavailable("no vcs_rebuild in %s" % daidir)
+    def command(jpath, dpath):
+        return sources_command(args, cwd, scopes, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"), dpath)
+    return _cached(key, stamp, slang, command, Index, lambda ast, c: index_from_ast(ast, c, scopes), None)
+
+
+def _find_slang_or_raise():
     slang = find_slang()
     sid = _slang_id(slang) if slang else None
     if sid is None or not os.access(sid[0], os.X_OK):
         raise SlangUnavailable("slang not found%s" % (": %s" % slang if slang else
                                                        " (set FSDBQ_SLANG, or put slang on PATH)"))
-    key = hashlib.sha1("\0".join([kind, os.path.realpath(daidir)] + list(tops) + [sid[0]]).encode()).hexdigest()
+    return slang
+
+
+def _load(daidir, tops, kind, cls, build):
+    import hashlib
+
+    # $object_root, $unit, $root: no design scope, and slang stops on the first one it cannot parse
+    tops = [t for t in tops if not t.startswith("$")]
+    rebuild = os.path.join(daidir, "vcs_rebuild")
+    built = _mtime(rebuild)
+    if built is None:
+        raise SlangUnavailable("no vcs_rebuild in %s" % daidir)
+    slang = _find_slang_or_raise()
+    key = hashlib.sha1("\0".join([kind, os.path.realpath(daidir)] + list(tops)
+                                  + [os.path.realpath(slang)]).encode()).hexdigest()
+
+    def command(jpath, dpath):
+        return build_command(daidir, tops, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"), dpath)
+    return _cached(key, {"rebuild": built, "tops": list(tops)}, slang, command, cls, build, built)
+
+
+def _cached(key, stamp, slang, command, cls, build, built):
+    """cls from the cache record key when its stamp (stamp + format, slang,
+    FSDBQ_UVM, vcs-compat.f) and every file slang read are unchanged, else
+    build(ast, cwd) from a new run of command(json_out, deps_out) -> (argv,
+    cwd). built: the compile's time, for the sources-changed notes (None:
+    no compile to compare with)."""
+    import json
+    import subprocess
+    import tempfile
+
     cdir = _cache_dir()
     cfile = os.path.join(cdir, key + ".json")
-    stamp = {"format": FORMAT, "rebuild": built, "slang": sid, "tops": list(tops),
-             "uvm": os.environ.get("FSDBQ_UVM", ""), "compat": _mtime(COMPAT)}
+    stamp = dict(stamp, format=FORMAT, slang=_slang_id(slang), uvm=os.environ.get("FSDBQ_UVM", ""),
+                 compat=_mtime(COMPAT))
+    notes = (lambda ix: _changed_notes(ix, built)) if built is not None else (lambda ix: [])
     try:
         with open(cfile, encoding="utf-8") as fh:
             rec = json.load(fh)
         if rec.get("stamp") == stamp and all(_mtime(f) == t for f, t in rec["files"].items()):
             ix = cls.from_json(rec["index"])
             ix.errors = rec.get("errors", [])
-            ix.notes = _changed_notes(ix, built)
+            ix.notes = notes(ix)
             return ix
     except (IOError, OSError, ValueError, KeyError):
         pass
@@ -1482,7 +1704,7 @@ def _load(daidir, tops, kind, cls, build):
     os.close(fd)
     dpath = jpath + ".deps"
     try:
-        argv, cwd = build_command(daidir, tops, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"), dpath)
+        argv, cwd = command(jpath, dpath)
         if not os.path.isdir(cwd):
             raise SlangUnavailable("compile directory %s does not exist" % cwd)
         p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1512,5 +1734,5 @@ def _load(daidir, tops, kind, cls, build):
             os.rename(tmp, cfile)
         except OSError:
             pass  # a full or read-only cache only costs the next run a rebuild
-    ix.notes = _changed_notes(ix, built)
+    ix.notes = notes(ix)
     return ix
