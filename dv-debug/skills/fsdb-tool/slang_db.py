@@ -416,6 +416,7 @@ class _Builder(object):
             if len(cv) == 1 and cv[0] is not None and _CONST.match(cv[0]):
                 live, gone = (s.get("ifFalse"), s.get("ifTrue")) if _is_zero(cv[0]) else (s.get("ifTrue"), s.get("ifFalse"))
                 self.dead(gone)
+                self.ix.pruned.add(self.loc(s))  # the constant if controls nothing
                 self.stmt(live, ctrl, ev)
                 return
             row = self.cond_row(s, [c.get("expr") for c in conds],

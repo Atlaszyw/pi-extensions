@@ -58,6 +58,8 @@ module top;
   always_ff @(posedge clk) begin
     if (ld) mem[wp] <= din;                            // L:mem_wr
     if (P == 3) dead <= x;                             // L:dead
+    if (P == 3)                                        // L:dead_if
+      dead <= ~x;
   end
   assign mo = mem[rp];                                 // L:mem_rd
 

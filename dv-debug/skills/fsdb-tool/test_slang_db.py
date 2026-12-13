@@ -168,6 +168,7 @@ class TestIndex(unittest.TestCase):
     def test_dead_branch_pruned(self):
         self.assertEqual(self.rows("drivers", "top.dead"), [])
         self.assertIn(mark("dead"), self.ix.pruned)
+        self.assertIn(mark("dead_if"), self.ix.pruned)  # the constant if itself controls nothing
         self.assertNotIn(mark("dead"), [r[1] for r in self.rows("loads", "top.x")])
 
     def test_port_through(self):
