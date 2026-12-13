@@ -2,7 +2,7 @@
   "name": "pi-personalize",
   "version": "0.2.0",
   "private": true,
-  "description": "Pi extension: personal customizations — compaction on a model of your choice; /resume marks and refuses sessions open in another pi.",
+  "description": "Pi extension: personal customizations — compaction on a model of your choice; /resume marks and refuses sessions open in another pi; edits that add comments to code are rejected.",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {

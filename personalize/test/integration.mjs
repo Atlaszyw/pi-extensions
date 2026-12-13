@@ -25,6 +25,8 @@ const SUMMARY_MARKER = "context summarization assistant";
 /** @type {{ api: "openai" | "anthropic", model: string, summary: boolean }[]} */
 let requests = [];
 let anthropicFails = false;
+/** The system prompt of the latest conversation request. */
+let lastSystem = "";
 
 function readBody(req) {
 	return new Promise((ok) => {
@@ -56,6 +58,31 @@ const server = createServer(async (req, res) => {
 		const base = { id: "c1", object: "chat.completion.chunk", created: 0, model: body.model };
 		const last = body.messages?.at(-1);
 		const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+		const textOf = (c) => (typeof c === "string" ? c : (c ?? []).map((p) => p.text ?? "").join(""));
+		if (!summary) {
+			lastSystem = (body.messages ?? [])
+				.filter((m) => m.role === "system" || m.role === "developer")
+				.map((m) => textOf(m.content))
+				.join("\n");
+		}
+		// "TOOLCALL <name> <json>" makes the model call that tool with those arguments.
+		const toolCall = last?.role === "user" ? /TOOLCALL (\w+) (\{.*\})$/.exec(textOf(last.content)) : null;
+		if (!summary && toolCall) {
+			const call = (fn) => ({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fn }] } }] });
+			return sse(res, [
+				[null, call({ id: `call_${requests.length}`, type: "function", function: { name: toolCall[1], arguments: "" } })],
+				[null, call({ function: { arguments: toolCall[2] } })],
+				[
+					null,
+					{
+						...base,
+						choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+						usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+					},
+				],
+				[null, "[DONE]"],
+			]);
+		}
 		if (!summary && last?.role === "user" && lastText.includes("READFILE")) {
 			// Make pi run its real `read` tool so the session records a file operation.
 			const call = (fn) => ({ ...base, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...fn }] } }] });
@@ -439,6 +466,61 @@ test("the heartbeat rewrites the entry", async () => {
 		await sleep(700);
 		const later = JSON.parse(readFileSync(entryOf(pi.pid), "utf8")).beat;
 		assert.ok(later > first, `beat ${first} -> ${later}`);
+	} finally {
+		await pi.stop();
+	}
+});
+
+// ---------------------------------------------------------------- comment guard
+
+const toolResults = (pi) =>
+	pi.events.filter((m) => m.type === "message_end" && m.message?.role === "toolResult").map((m) => m.message);
+const resultText = (msg) => (msg.content ?? []).map((p) => p.text ?? "").join("");
+const ADD_COMMENT = 'TOOLCALL edit {"path":"code.py","edits":[{"oldText":"x = 1","newText":"# set x\\nx = 1"}]}';
+
+test("an edit that adds a comment is rejected and the file stays as it was", async () => {
+	const file = join(workDir, "code.py");
+	writeFileSync(file, "x = 1\n");
+	const pi = startPi();
+	try {
+		await pi.prompt(ADD_COMMENT);
+		const result = toolResults(pi).at(-1);
+		assert.ok(result, "a tool result");
+		assert.equal(result.isError, true, resultText(result));
+		assert.match(resultText(result), /rejected: it adds 1 comment line/);
+		assert.match(resultText(result), /L1: # set x/);
+		assert.equal(readFileSync(file, "utf8"), "x = 1\n");
+		assert.match(lastSystem, /Do not add comments/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("/comments allow lets the same edit through and drops the prompt section", async () => {
+	const file = join(workDir, "code.py");
+	writeFileSync(file, "x = 1\n");
+	const pi = startPi();
+	try {
+		await pi.prompt("/comments allow");
+		assert.deepEqual(JSON.parse(readFileSync(join(agentDir, "personalize.json"), "utf8")), { comments: "allow" });
+		await pi.prompt(ADD_COMMENT);
+		assert.equal(readFileSync(file, "utf8"), "# set x\nx = 1\n");
+		assert.doesNotMatch(lastSystem, /Do not add comments/);
+		await pi.prompt("/comments status");
+		assert.ok(pi.notifications().some((m) => m.startsWith("[comments]") && m.includes("allow")), pi.notifications().join("\n"));
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("a write of a new file without comments goes through, with one it does not", async () => {
+	const pi = startPi();
+	try {
+		await pi.prompt('TOOLCALL write {"path":"new.ts","content":"export const a = 1;\\n"}');
+		assert.equal(readFileSync(join(workDir, "new.ts"), "utf8"), "export const a = 1;\n");
+		await pi.prompt('TOOLCALL write {"path":"new2.ts","content":"// why\\nexport const a = 1;\\n"}');
+		assert.equal(existsSync(join(workDir, "new2.ts")), false);
+		assert.equal(toolResults(pi).at(-1)?.isError, true);
 	} finally {
 		await pi.stop();
 	}

@@ -1,11 +1,12 @@
 # personalize：pi 的个性化设置
 
-一个放个人定制的 pi 包。每项功能是一个独立模块，共用一个设置文件 `~/.pi/agent/personalize.json`。目前有两项：
+一个放个人定制的 pi 包。每项功能是一个独立模块，共用一个设置文件 `~/.pi/agent/personalize.json`。目前有三项：
 
 | 功能 | 作用 | 命令 |
 |---|---|---|
 | 压缩模型 | 上下文压缩（自动压缩和 `/compact`）改用你指定的 provider/模型，对话模型不变 | `/compaction-model` |
 | 打开中的会话 | `/resume` 窗口里标出正在别的 pi 里打开的会话，不让恢复；启动时打开了这样的会话就警告 | 无 |
+| 注释拦截 | 模型用 edit / write 往代码里加注释时，拒绝这次修改，让它去掉注释重交 | `/comments` |
 
 这个包原名 `compaction-model`，2026-12-11 改名并扩成现在的样子。压缩模型的命令、参数、环境变量都没变。
 
@@ -21,11 +22,12 @@
 
 ```json
 {
-  "compactionModel": "deepseek-anthropic/deepseek-v4-flash"
+  "compactionModel": "deepseek-anthropic/deepseek-v4-flash",
+  "comments": "block"
 }
 ```
 
-- 由 `/compaction-model` 写入，也可以手改。写入时只改对应的键，其他键原样保留，包括本版本不认识的键。旧版画胶囊标签时留下的 `capsule` 键会被忽略，原样保留。
+- 由 `/compaction-model` 和 `/comments` 写入，也可以手改。写入时只改对应的键，其他键原样保留，包括本版本不认识的键。旧版画胶囊标签时留下的 `capsule` 键会被忽略，原样保留。
 - 旧版把压缩模型存在 `~/.pi/agent/compaction-model.json`（`{"model": …}`）。`personalize.json` 里没有 `compactionModel` 时会读这个旧文件。下一次通过任一命令保存时，旧值会并入 `personalize.json`，旧文件随之删除，以免之后重置的设置又被它带回来。旧文件读不了（格式坏了）时直接忽略，也不删除，留给你自己处理。
 - 文件格式不对（不是 JSON、类型错）时，命令会报出文件路径和原因。压缩照常回退到 pi 默认。
 
@@ -68,6 +70,59 @@ tab scope · re:<pattern> regex · "phrase" exact
 - 别的节点上被 Ctrl+Z 挂起超过 90 秒的 pi，心跳停了，它的会话会被当成没在运行（跨节点只能看心跳）。同一台机器上不受影响。
 - 不拦 Ctrl+D 删除别处正开着的会话。
 - 只认得用同一个 agent 目录（`~/.pi/agent`，或 `PI_CODING_AGENT_DIR`）的 pi。
+
+## 注释拦截
+
+模型写代码、改代码时爱加解释性注释。这项功能在模型用 edit / write 修改代码文件时检查注释：注释行变多，这次修改就不落盘，模型收到错误，看到新增了哪几行，去掉后重新提交。
+
+```
+/comments           # 交互选择：block / allow
+/comments block     # 拦截（默认）
+/comments allow     # 放开，不检查
+/comments status    # 当前模式和来源
+```
+
+设置存在 `personalize.json` 的 `comments` 键（`"block"` 或 `"allow"`）。设置文件格式不对时按 `block` 处理，`/comments status` 会报出原因。
+
+### 规则
+
+- 比较修改前后整个文件的注释行数，变多就拒绝。edit 的各段替换先套到文件原文上，得到修改后的全文再比较，所以字符串、块注释从哪里开始都按整篇算，不会因为替换片段从中间截断而误判。
+- 改写已有注释（行数不变）、删除注释都放行。新建文件没有"修改前"，里面的注释都算新增。
+- 块注释跨几行就算几行；行尾注释所在的行也算注释行；Python 的 docstring（行首就是三引号字符串）算注释。
+- 不算注释的：第 1 行的 shebang（`#!`），以及 lint、类型检查、格式化、综合和仿真工具的指令，例如 `# noqa`、`# type: ignore`、`# -*- coding -*-`、`// eslint-disable-next-line`、`// @ts-expect-error`、`// prettier-ignore`、`//go:build`、`// NOLINT`、`// clang-format off`、`// synopsys translate_off`、`// pragma`、`// verilator lint_off`、`# shellcheck disable`、`// #region`。
+- 字符串里的内容跳过：URL 里的 `//`、shell 的 `$#` 和 `${#a[@]}`、SV 的 `8'hFF`、Rust 的生命周期 `'a` 都不会被当成注释。
+
+检查的文件（按扩展名，`Makefile`、`Dockerfile`、`CMakeLists.txt` 按文件名）：
+
+| 注释写法 | 语言 |
+|---|---|
+| `//`、`/* */` | C/C++、Objective-C、Java、Kotlin、Scala、Groovy、Go、Rust、Swift、C#、Dart、Zig、JS/TS、SystemVerilog/Verilog、PHP、proto、Solidity、SCSS/Less；CSS 只有 `/* */` |
+| `#` | Python、shell（sh/bash/zsh/fish/ksh）、Ruby、Perl、R、Tcl、Makefile、CMake、YAML、TOML、Nix、Elixir、Julia、PowerShell、Dockerfile、awk、conf/cfg |
+| `--` | Lua（另有 `--[[ ]]`）、SQL（另有 `/* */`）、Haskell/Elm（另有 `{- -}`）、VHDL、Ada |
+| `<!-- -->` | HTML、XML、SVG |
+| `;` | Lisp 系（el、clj、scm、lisp）、ini（另有 `#`） |
+
+Markdown、纯文本、JSON、CSV 和认不出的扩展名都不检查。
+
+### 模型看到什么
+
+- 拦截打开时，系统提示里有一句：`Do not add comments when writing or editing code: no new comment lines, docstrings or trailing comments. Rewording or removing existing comments is fine. An edit or write that adds comments to a code file is rejected.`
+- 被拒时，工具返回错误，例如：
+
+```
+personalize: edit of code.py rejected: it adds 1 comment line(s):
+  L1: # set x
+The user does not want comments added to code (this includes docstrings and trailing comments). Resubmit the change without them. Rewording or removing existing comments is fine.
+```
+
+  最多列 5 行，多出的写成 `… and N more`。codemode 等工具里发起的 edit / write 同样检查。
+
+### 已知限制
+
+- 用 bash 写的文件（heredoc、`sed -i`、python 脚本）pi 看不到写入，不检查。
+- pi 的 edit 允许替换文本和原文有细微出入（模糊匹配）。扩展精确匹配不上时，只比较替换前后的文本片段，报出的注释行不带行号。
+- 读不到的已有文件被 write 整个覆盖时，当作新文件处理，里面原有的注释也会算成新增。
+- 这是按行扫描，不是语法解析：少见的写法（比如 heredoc 里的 `#`、正则字面量里的 `//`）可能被误判。误判时可以先 `/comments allow`。
 
 ## 压缩模型
 
@@ -143,8 +198,8 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 ## 测试
 
 ```bash
-npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断（51 个）
-npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），13 个场景
+npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断、注释识别（64 个）
+npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），16 个场景
 npm run test:resume       # /resume 窗口标记接 pi 真实的 SessionSelectorComponent：圆点、说明行、回车被拦下、只包一层、关掉后不标、/reload 后由新代码接管（5 个）
 npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash，压缩 deepseek-anthropic/deepseek-v4-flash
                           # 可用 --main / --compact 换模型，例如：
@@ -165,6 +220,8 @@ npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash�
 - 用 `--session` 启动到别处正开着的会话时发出警告
 - `--no-session` 不登记
 - 心跳会重写登记
+- 加了注释的 edit 被拒、文件不变，系统提示里有那句话；`/comments allow` 之后同样的修改能写进去，系统提示里没有那句话
+- write 新文件：不带注释能写，带注释被拒
 
 `test:resume` 从 pi 的安装目录（`~/.pi/agent/install/releases/<current-version>`）加载 pi-coding-agent 和 pi-tui，可用 `PI_PACKAGES_DIR` 指向别的 `node_modules`。
 
@@ -187,11 +244,14 @@ extensions/personalize/model-ref.ts          压缩模型的纯逻辑：模型�
 extensions/personalize/open-sessions.ts      功能：打开中的会话（登记、心跳、拦截恢复、启动警告）
 extensions/personalize/open-registry.ts      打开中的会话的纯逻辑：登记文件读写、存活判断、位置说明
 extensions/personalize/resume-marks.ts       /resume 窗口里的圆点、说明行和回车拦截
+extensions/personalize/comment-guard.ts      功能：注释拦截（拦 edit / write、系统提示、/comments 命令）
+extensions/personalize/comment-scan.ts       注释拦截的纯逻辑：语言表、按行扫描注释、套用 edit、比较前后
 scripts/setup-deepseek.mjs                   用 auth.json 里的 deepseek key 注册 deepseek-anthropic
 test/model-ref.test.ts                       单元测试：模型引用
 test/settings.test.ts                        单元测试：设置文件
 test/open-registry.test.ts                   单元测试：会话登记
 test/resume-marks.mjs                        /resume 窗口标记接真实 SessionSelectorComponent
+test/comment-scan.test.ts                    单元测试：注释识别
 test/harness.mjs                             以 RPC 模式驱动 pi 的测试工具
 test/integration.mjs                         mock 端到端测试
 test/real-deepseek.mjs                       真实 API 冒烟测试

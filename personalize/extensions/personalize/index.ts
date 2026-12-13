@@ -4,6 +4,7 @@
  *
  *   compaction-model.ts   compaction runs on a provider/model of your choice   /compaction-model
  *   open-sessions.ts      a session open in another pi is not resumed            (no command)
+ *   comment-guard.ts      an edit or write that adds comments to code is rejected  /comments
  *
  * A new feature is a module exporting register<Feature>(pi, store), called below.
  */
@@ -12,6 +13,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
+import { registerCommentGuard } from "./comment-guard.ts";
 import { registerCompactionModel } from "./compaction-model.ts";
 import { registerOpenSessions } from "./open-sessions.ts";
 import { fileStore } from "./settings.ts";
@@ -24,4 +26,5 @@ export default function personalize(pi: ExtensionAPI) {
 	);
 	registerCompactionModel(pi, store);
 	registerOpenSessions(pi, () => join(getAgentDir(), "open-sessions"));
+	registerCommentGuard(pi, store);
 }

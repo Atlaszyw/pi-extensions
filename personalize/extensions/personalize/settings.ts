@@ -3,7 +3,8 @@
  * imports, so it can be unit-tested with plain `node --test`.
  *
  *   {
- *     "compactionModel": "provider/model[:thinking]"
+ *     "compactionModel": "provider/model[:thinking]",
+ *     "comments": "block"
  *   }
  *
  * Keys this version does not know are kept as they are, such as "capsule" from versions that drew
@@ -17,9 +18,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
+export const COMMENT_MODES = ["block", "allow"] as const;
+export type CommentMode = (typeof COMMENT_MODES)[number];
+
 export interface Settings {
 	/** `provider/model[:thinking]`; absent means "use the conversation model" (pi default). */
 	compactionModel?: string;
+	/** Whether edits that add comments to code are rejected; absent means block. */
+	comments?: CommentMode;
 }
 
 function readJsonObject(file: string): Record<string, unknown> | undefined {
@@ -48,6 +54,13 @@ function checkSettings(file: string, data: Record<string, unknown>): Settings {
 	if (model !== undefined) {
 		if (typeof model !== "string") throw new Error(`Invalid ${file}: "compactionModel" must be a string`);
 		if (model.trim()) out.compactionModel = model;
+	}
+	const comments = data.comments;
+	if (comments !== undefined) {
+		if (!(COMMENT_MODES as readonly unknown[]).includes(comments)) {
+			throw new Error(`Invalid ${file}: "comments" must be "block" or "allow"`);
+		}
+		out.comments = comments as CommentMode;
 	}
 	return out;
 }
@@ -90,6 +103,10 @@ export function updateSettings(file: string, patch: Settings, legacyFile?: strin
 	if ("compactionModel" in patch) {
 		if (patch.compactionModel?.trim()) next.compactionModel = patch.compactionModel.trim();
 		else delete next.compactionModel;
+	}
+	if ("comments" in patch) {
+		if (patch.comments === undefined) delete next.comments;
+		else next.comments = patch.comments;
 	}
 
 	const settings = checkSettings(file, next);

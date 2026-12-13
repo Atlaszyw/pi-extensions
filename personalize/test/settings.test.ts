@@ -100,3 +100,11 @@ test("a malformed legacy file is ignored and left in place", () => {
 	assert.deepEqual(loadSettings(file, legacy), { compactionModel: "other/model" });
 	assert.equal(existsSync(legacy), true);
 });
+
+test("comments: block or allow round-trips; anything else is refused", () => {
+	const file = join(tmp(), "p.json");
+	updateSettings(file, { comments: "allow" });
+	assert.deepEqual(loadSettings(file), { comments: "allow" });
+	writeFileSync(file, JSON.stringify({ comments: "maybe" }));
+	assert.throws(() => loadSettings(file), /comments/);
+});
