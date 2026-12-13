@@ -4,8 +4,8 @@ Replaces scan_rtl.sh. Two modes:
   Default (scan): hits for seven classes, one per line.
   Survey: module/clock/reset/param inventories and archetype hints.
 
-Engines (--engine=auto|slang|grep, default auto): with slang (the rtlq copy in
-../rtlq), the fsm, param, uninit-q and cdc classes and the survey's EXACT
+Engines (--engine=auto|slang|grep, default auto): with slang (rtlq from the
+dv-tools package, found by dvtools_path), the fsm, param, uninit-q and cdc classes and the survey's EXACT
 inventory come from slang's elaboration of the design; fallback, error and
 timing (text and comments) and CDC waiver comments stay grep. auto falls back
 to grep with a note on stderr when slang cannot index the sources.
@@ -331,7 +331,11 @@ _HDL_UNIT = (".v", ".sv", ".vp", ".svp", ".vg", ".vo", ".verilog", ".vlog")
 
 
 def _rtlq():
-    d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rtlq")
+    """rtlq from the dv-tools package; ImportError saying why when it is not there."""
+    from . import dvtools_path
+    d = dvtools_path.find("fsdb-tool/rtlq.py")
+    if d is None:
+        raise ImportError(dvtools_path.why())
     if d not in sys.path:
         sys.path.insert(0, d)
     import rtlq  # noqa: E402
@@ -381,7 +385,7 @@ def _slang_index(src):
     try:
         rtlq = _rtlq()
     except ImportError as e:
-        return None, "rtlq not found next to vplanlib (%s)" % e
+        return None, str(e)
     try:
         return rtlq.S.load_sources(src, os.getcwd()), None
     except rtlq.S.SlangUnavailable as e:

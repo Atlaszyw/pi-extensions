@@ -9,7 +9,9 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "rtlq"))
+sys.path.insert(0, HERE)
+from vplanlib import dvtools_path  # noqa: E402
+sys.path.insert(0, dvtools_path.find("fsdb-tool/slang_db.py") or HERE)
 import slang_db  # noqa: E402
 
 D = "testdata/scan/design.sv"
@@ -58,6 +60,17 @@ class TestGrep(ScanCase):
         self.assertEqual(rc, 0)
         self.assertIn("slang", err)
         self.assertEqual(out, open(GOLDEN).read())
+
+    def test_no_dv_tools_falls_back(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        alone = os.path.join(tmp, "vplan-tools")
+        shutil.copytree(HERE, alone, ignore=shutil.ignore_patterns("__pycache__", "rtlq"))
+        p = subprocess.run([sys.executable, os.path.join(alone, "vplan.py"), "scan-rtl", "--kinds=fsm",
+                            os.path.join(HERE, D)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, env=dict(os.environ, DV_TOOLS="", HOME=tmp))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("dv-tools not found", p.stderr)
 
     def test_engine_slang_required(self):
         rc, out, err = scan("--engine=slang", D, env={"FSDBQ_SLANG": "/nonexistent/slang"})

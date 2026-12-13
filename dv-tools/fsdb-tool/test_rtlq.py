@@ -184,26 +184,6 @@ class TestAnalyses(RtlqCase):
         self.assertEqual(rows, [])
 
 
-REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-BUNDLE = ("slang_db.py", "rtlq.py", "vcs-compat.f", "rtlq.md")
-COPIES = ("dv-vp/skills/vplan-tools/rtlq", "dv-rampup/skills/ramping-up-on-legacy-rtl/rtlq")
-
-
-class TestCopies(unittest.TestCase):
-    def test_copies_identical(self):
-        """dv-vp and dv-rampup carry copies of rtlq; dv-debug/scripts/sync-rtlq.sh makes them."""
-        checked = 0
-        for c in COPIES:
-            pkg = os.path.join(REPO, c.split("/")[0])
-            if not os.path.isdir(pkg):
-                continue
-            for f in BUNDLE:
-                with open(os.path.join(HERE, f), "rb") as a, open(os.path.join(REPO, c, f), "rb") as b:
-                    self.assertEqual(a.read(), b.read(), "%s/%s differs: run dv-debug/scripts/sync-rtlq.sh" % (c, f))
-                checked += 1
-        if not checked:
-            self.skipTest("dv-vp and dv-rampup are not next to dv-debug")
-
 
 class TestDoc(RtlqCase):
     def test_doc_examples_are_real(self):

@@ -520,13 +520,23 @@ t_no_pyslang_left() {
   assert_eq "" "$hits" "no dv-rampup document mentions pyslang"
 }
 
+rtlq_dir() {
+  # rtlq lives in the dv-tools package: the repository's, else the one whose bin/ is on PATH
+  local d
+  d="$(cd "$(readlink -f "$RU_DIR")/../../../dv-tools/fsdb-tool" 2>/dev/null && pwd)"
+  if [[ -z "$d" ]] && command -v rtlq >/dev/null 2>&1; then
+    d="$(cd "$(dirname "$(readlink -f "$(command -v rtlq)")")/../fsdb-tool" && pwd)"
+  fi
+  echo "$d"
+}
+
 t_rtlq_usage_names_real_commands() {
   # Every '$RQ <cmd>' in rtlq-usage.md must be a command the bundled rtlq has.
   local doc="$RU_DIR/reference/rtlq-usage.md"
   [[ -f "$doc" ]] || { _bad "reference/rtlq-usage.md exists"; return; }
   local cmds known c
   cmds="$(grep -oE '\$RQ [a-z]+' "$doc" | awk '{print $2}' | sort -u)"
-  known="$(cd "$RU_DIR/rtlq" && python3 -c 'import rtlq; print("\n".join(rtlq.USAGE))')"
+  known="$(cd "$(rtlq_dir)" && python3 -c 'import rtlq; print("\n".join(rtlq.USAGE))')"
   assert_has "$cmds" "depends" "rtlq-usage.md shows the dependency check"
   while read -r c; do
     [[ -z "$c" ]] && continue
@@ -535,14 +545,16 @@ t_rtlq_usage_names_real_commands() {
 }
 
 t_rtlq_bundle_runs() {
-  # The copy under rtlq/ runs on its own (slang_db.py and vcs-compat.f beside it).
-  local rc
-  python3 "$RU_DIR/rtlq/rtlq.py" >/dev/null 2>&1; rc=$?
+  # rtlq from dv-tools runs (the phases call it as `rtlq`).
+  local rc d
+  d="$(rtlq_dir)"
+  [[ -n "$d" ]] || { _bad "rtlq found (dv-tools beside the repository or rtlq on PATH)"; return; }
+  python3 "$d/rtlq.py" >/dev/null 2>&1; rc=$?
   assert_eq "1" "$rc" "rtlq without arguments is a usage error (exit 1), not an import failure"
   local f="$WORK/rq_t.sv"
   printf 'module rq_t(input logic clk, input logic v, output logic r);\n  assign r = v;\nendmodule\n' >"$f"
   if command -v slang >/dev/null 2>&1 || [[ -x "$HOME/.local/bin/slang" ]] || [[ -n "${FSDBQ_SLANG:-}" ]]; then
-    assert_has "$(python3 "$RU_DIR/rtlq/rtlq.py" depends rq_t.r rq_t.v "$f" 2>&1)" "assign r = v" \
+    assert_has "$(python3 "$d/rtlq.py" depends rq_t.r rq_t.v "$f" 2>&1)" "assign r = v" \
       "rtlq depends finds a combinational path"
   fi
 }
