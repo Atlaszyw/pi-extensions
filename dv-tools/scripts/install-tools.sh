@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Copy fsdbq, covq, fsdbrc and objq (with the files they load) into one directory:
-# the layout the behavior-checker flow expects (env.toml `fsdbq`, default
-# ~/Tools/fsdb_tool/fsdbq) and that DV_DEBUG_TOOL_DIR can point the MCP server at.
+# Copy fsdbq, covq, fsdbrc, objq and rtlq (with the files they load) into one directory: a flat
+# install for DV_TOOLS_TOOL_DIR (the MCP server then runs these copies) or for a machine without
+# this repository; flow scripts in other packages also fall back to ~/Tools/fsdb_tool.
 # Run it on the machine with Verdi, from this package:
 #   scripts/install-tools.sh [DIR]        (DIR defaults to ~/Tools/fsdb_tool)
-# The skills and the MCP server do not need it: they run the tools in place.
+# pi, the MCP server and the skills do not need it: they run the tools in place.
 set -euo pipefail
 pkg=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=${1:-$HOME/Tools/fsdb_tool}
