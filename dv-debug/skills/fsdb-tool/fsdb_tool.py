@@ -731,6 +731,9 @@ def stmt_rows(stmts):
 class KdbDesign(object):
     engine = "kdb"
 
+    def known(self, name):
+        return True
+
     def drivers(self, name):
         return stmt_rows(lang.trace_driver2(name))
 
@@ -767,15 +770,47 @@ class SlangDesign(object):
 
     def __init__(self, ix):
         self.ix = ix
+        self.begin(None)
+
+    def begin(self, kdb_loader):
+        """Start a command: kdb_loader() gives a KdbDesign (or raises
+        QError) for names slang does not index."""
+        self._loader, self._kdb, self._noted = kdb_loader, None, set()
+
+    def known(self, name):
+        return self.ix.known(name) is not None
+
+    def _other(self, name):
+        """A name slang does not index (a module it could not elaborate):
+        note it once, and answer from the KDB when there is one."""
+        if self._kdb is None:
+            try:
+                self._kdb = self._loader() if self._loader else False
+            except QError:
+                self._kdb = False
+        n = _vec_base(name)
+        if n not in self._noted:
+            self._noted.add(n)
+            why = "a module slang could not elaborate: VHDL, encrypted, or not in the compile"
+            if self.ix.errors:
+                why += "; slang reported %d errors, first: %s" % (len(self.ix.errors), self.ix.errors[0])
+            core.note("%s is not in slang's index (%s)%s" % (n, why, "; using the KDB for it" if self._kdb else ""))
+        return self._kdb or None
 
     def drivers(self, name):
+        if not self.known(name):
+            k = self._other(name)
+            return k.drivers(name) if k else []
         return self.ix.drivers(name)
 
     def loads(self, name):
+        if not self.known(name):
+            k = self._other(name)
+            return k.loads(name) if k else []
         return self.ix.loads(name)
 
     def nonblocking(self, row):
-        return self.ix.nonblocking(row[1])
+        return self.ix.nonblocking(row[1]) or bool(self._kdb and "<=" in row[2])
 
     def ports(self, inst):
         return self.ix.ports(inst)
@@ -796,13 +831,28 @@ def _slang_stamp(daidir, files):
 
 
 def _slang_design(daidir, tops):
+    """The slang design of daidir, kept in memory while its stamp holds. A
+    failure is kept too (until vcs_rebuild changes), so a server does not run
+    a failing slang again for every command. Any exception building the index
+    (an AST this code does not expect) counts as slang being unavailable."""
     key = (os.path.realpath(daidir), tuple(tops)) + tuple(
         os.environ.get(k, "") for k in ("FSDBQ_SLANG", "FSDBQ_UVM", "FSDBQ_CACHE"))
     hit = _DESIGN.get("slang")
     if hit and hit[0] == key and hit[1] == _slang_stamp(daidir, hit[2].ix.files):
         return hit[2]
-    d = SlangDesign(slang_db.load(daidir, tops))
+    built = _slang_stamp(daidir, ())[0]
+    fail = _DESIGN.get("slang_fail")
+    if fail and fail[0] == key and fail[1] == built:
+        raise slang_db.SlangUnavailable(fail[2])
+    try:
+        d = SlangDesign(slang_db.load(daidir, tops))
+    except Exception as e:  # noqa: BLE001 (not BaseException: a cancel still cancels)
+        why = str(e) if isinstance(e, slang_db.SlangUnavailable) else \
+            "slang index failed (%s: %s)" % (type(e).__name__, e)
+        _DESIGN["slang_fail"] = (key, built, why)
+        raise slang_db.SlangUnavailable(why)
     _DESIGN["slang"] = (key, _slang_stamp(daidir, d.ix.files), d)
+    _DESIGN.pop("slang_fail", None)
     return d
 
 
@@ -811,6 +861,7 @@ def load_design(a, f):
     when none is available."""
     engine = os.environ.get("FSDBQ_ENGINE", "auto")
     daidir = _daidir(a)
+    _recompile_note(a, daidir)
     why = None
     if engine != "kdb":
         try:
@@ -818,11 +869,11 @@ def load_design(a, f):
             d = _slang_design(daidir, tops)
             for n in d.ix.notes:
                 core.note(n)
+            d.begin(None if engine == "slang" else lambda: (load_kdb(a), KdbDesign())[1])
             _DESIGN["cur"] = d
             return d
-        except (slang_db.SlangUnavailable, ValueError, KeyError, TypeError, OSError) as e:
-            why = str(e) if isinstance(e, slang_db.SlangUnavailable) else \
-                "slang index failed (%s: %s)" % (type(e).__name__, e)
+        except slang_db.SlangUnavailable as e:
+            why = str(e)
             if engine == "slang":
                 raise QError(EXIT_NO_DEP, "design database unavailable at %s: slang: %s" % (daidir, why))
     try:
@@ -841,11 +892,25 @@ def _design():
     return _DESIGN["cur"]
 
 
-def _missing_note(name):
-    """slang reported errors and name is not in its index: say so once."""
-    d = _DESIGN.get("cur")
-    if isinstance(d, SlangDesign) and d.ix.errors and slang_db.base(_vec_base(name)) not in d.ix.names:
-        core.note("slang reported %d errors (first: %s)" % (len(d.ix.errors), d.ix.errors[0]))
+def _recompile_note(a, daidir):
+    """The design was compiled again after the FSDB was written: what slang
+    (or the KDB) reads may not be what was simulated."""
+    if not getattr(a, "fsdb", None):
+        return
+    fsdb = os.path.join(_cwd(), a.fsdb)
+    try:
+        if os.path.getmtime(os.path.join(daidir, "vcs_rebuild")) > os.path.getmtime(fsdb):
+            core.note("%s was compiled after %s was written: the design may differ from the simulation"
+                      % (daidir, fsdb))
+    except OSError:
+        pass
+
+
+def _no_drivers_note(name):
+    """The no-driver hint, for a name the design database indexes (a name
+    slang does not have was noted already)."""
+    if _design().known(name):
+        core.note((NO_DRV_HINT % name).strip())
 
 
 NO_DRV_HINT = (
@@ -873,10 +938,8 @@ def _stmt_cmd(f, a, which, last, hint):
     rows = []
     for n in a.sigs:
         rs = _rel_rows(getattr(d, which)(n))
-        if not rs:
-            _missing_note(n)
         if not rs and hint:
-            core.note((NO_DRV_HINT % n).strip())
+            _no_drivers_note(n)
         rows += [([n] if len(a.sigs) > 1 else []) + r for r in rs]
     head = (["signal"] if len(a.sigs) > 1 else []) + ["kind", "file:line", "statement", last]
     emit(head, rows, a.max)
@@ -962,8 +1025,7 @@ def cmd_xtrace(f, clk, a):
         best_loc, nxt = "", []
         stmts = d.drivers(name)
         if not stmts:
-            _missing_note(name)
-            core.note((NO_DRV_HINT % name).strip())
+            _no_drivers_note(name)
         for kind, loc, text, reads in stmts:
             if kind == "port":
                 continue
@@ -1165,7 +1227,7 @@ def walk_upstream(
             done.add(name)
             main, reads, is_reg, ctrl, has, data = info[name]
             if not has:
-                core.note((NO_DRV_HINT % name).strip())
+                _no_drivers_note(name)
             kind = _kind(is_reg, bool(reads))
             stage = dist[name]
             rows.append(
@@ -1210,7 +1272,7 @@ def walk_upstream(
         val = value_at(s, tprobe)
         main, reads, is_reg, ctrl, has, data = _drv_info(name)
         if not has:
-            core.note((NO_DRV_HINT % name).strip())
+            _no_drivers_note(name)
         text = main[2] if main else ""
         locs = _locs([r for r in data if r[3]] or data)
         kind = _kind(is_reg, bool(reads))
@@ -1424,7 +1486,7 @@ def cmd_fanin(f, clk, a):
     net = _through_ports(f, a.sig, set())
     stmts = [r for r in _design().drivers(_vec_base(net)) if r[0] != "port"]
     if not stmts:
-        core.note((NO_DRV_HINT % net).strip())
+        _no_drivers_note(net)
     own = set([_vec_base(a.sig), _vec_base(net)])
     drv = collections.OrderedDict()  # name -> {"roles": [...], "rows": [...]}
     budget, cut = _budget(a), False

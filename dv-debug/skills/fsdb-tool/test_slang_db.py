@@ -56,7 +56,7 @@ class TestCommand(TempDir):
         argv, _ = S.build_command(d, ["tb_top", "other"], "/o/ast.json", "/bin/slang", "/c/vcs-compat.f")
         self.assertEqual(argv[0], "/bin/slang")
         self.assertEqual(argv[1:3], ["-f", "/c/vcs-compat.f"])
-        vcs = ["-full64", "-ntb_opts", "uvm-1.2", "+incdir+inc", "a.sv", "-o", "simv", "-l", "comp.log"]
+        vcs = ["+incdir+inc", "a.sv"]  # only what slang needs: files, -f, +incdir+, +define+, ...
         self.assertEqual(argv[3:3 + len(vcs)], vcs)
         rest = argv[3 + len(vcs):]
         for flag in ("--single-unit", "-Wno-unknown-sys-name", "--ignore-unknown-modules",
@@ -70,6 +70,18 @@ class TestCommand(TempDir):
         self.assertIn(("--ast-json-scope", "tb_top"), pairs)
         self.assertIn(("--ast-json-scope", "other"), pairs)
 
+    def test_vcs_options_filtered(self):
+        d = self.daidir(rebuild=(
+            "vcs '-full64' '-sverilog' '+lint=TFIPC-L' '-debug_acc+all+dmptf' '-debug_access' '-ucli' "
+            "'-licqueue' '-Xcheck' '-v2005' '-ntb_opts' 'uvm-1.2' '-timescale=1ns/1ps' '+incdir+inc' "
+            "'+define+A=1' '-f' 'files.f' '-y' 'lib' '-v' 'cells.v' '+libext+.v+.sv' '-top' 'tb' "
+            "'-P' 'novas.tab' 'pli.a' '-CFLAGS' '-DVCS' 'a.sv' 'b.v' '-o' 'simv' '-l' 'comp.log' 2>&1\n"))
+        argv, _ = S.build_command(d, [], "j", "s", "c", uvm="/u")
+        rest = argv[3:argv.index("--single-unit")]
+        self.assertEqual(rest, ["+incdir+/u", "/u/uvm_pkg.sv", "-timescale=1ns/1ps", "+incdir+inc", "+define+A=1",
+                                "-f", "files.f", "-y", "lib", "-v", "cells.v", "+libext+.v+.sv", "-top", "tb",
+                                "a.sv", "b.v"])
+
     def test_command_cwd_from_elabcom(self):
         d = self.daidir(elabcom="#!/bin/sh -f\n\ncd /x/y\nexport A=1\ncd /not/this\n")
         self.assertEqual(S.build_command(d, ["t"], "j", "s", "c")[1], "/x/y")
@@ -80,7 +92,7 @@ class TestCommand(TempDir):
     def test_uvm_added_only_with_ntb_opts(self):
         d = self.daidir()
         argv, _ = S.build_command(d, ["t"], "j", "s", "c", uvm="/u")
-        i = argv.index("-full64")
+        i = argv.index("+incdir+inc")  # the first vcs argument slang keeps
         self.assertIn("+incdir+/u", argv[:i])
         self.assertIn("/u/uvm_pkg.sv", argv[:i])
         d2 = os.path.join(self.tmp, "plain", "simv.daidir")
@@ -253,7 +265,45 @@ class TestIndex(unittest.TestCase):
 
     def test_initializers(self):
         self.assertEqual([r[1] for r in self.rows("drivers", "top.wn", "data")], [mark("wn")])
-        self.assertEqual(self.rows("drivers", "top.v0"), [])  # a variable's initial value is not a driver
+
+    def test_modport_access(self):
+        d = self.rows("drivers", "top.bif.valid", "data")
+        self.assertEqual([(r[1], r[3]) for r in d], [(mark("mp_drv"), "top.bp.go")])
+        self.assertEqual(self.rows("drivers", "top.bc.seen", "data")[0][3], "top.bif.valid")
+        self.assertIn(mark("mp_rd"), [r[1] for r in self.rows("loads", "top.bif.clk", "ctrl")])
+
+    def test_block_local_not_module_level(self):
+        self.assertEqual([r[1] for r in self.rows("drivers", "top.tmp", "data")], [mark("tmp_mod")])
+        self.assertEqual(self.rows("drivers", "top.shadow_out", "data")[0][3], "top.blk.tmp")
+        self.assertIn("top.blk.tmp", self.ix.names)
+        self.assertEqual([r[1] for r in self.rows("drivers", "top.blk.tmp", "data")], [mark("tmp_loc")])
+
+    def test_known_names(self):
+        self.assertEqual(self.ix.known("top.pr.hi"), "top.pr")
+        self.assertEqual(self.ix.drivers("top.pr.hi"), self.ix.drivers("top.pr"))
+        self.assertEqual(self.ix.known("top.mem[1]"), "top.mem")
+        self.assertIsNone(self.ix.known("top.nope"))
+        for n in ("top.u2[0][0].r", "top.u2[1][1].r"):
+            self.assertIn(n, self.ix.names)
+
+    def test_constant_tie_off(self):
+        self.assertIn(["port", mark("u_tie"), "ld", ""], self.rows("drivers", "top.u_tie.ld"))
+
+    def test_text_bytes_and_non_ascii(self):
+        self.assertEqual(self.rows("drivers", "top.y5", "data")[0][2], "assign y5 = din[0]")
+        t = [r[2] for r in self.rows("loads", "top.y5") if r[1] == mark("utf8_str")][0]
+        self.assertEqual(t, '$display("\\u5b8c\\u6210 %b", y5);')
+
+    def test_constant_selects_evaluated(self):
+        self.assertEqual(self.rows("drivers", "top.y3", "data")[0][3], "top.x[3:0]")
+        self.assertEqual(self.rows("drivers", "top.y4", "data")[0][3], "top.bits[2]")
+
+    def test_force_is_a_driver(self):
+        self.assertIn(["data", mark("force"), "force u_a.d = 4'h0;", ""], self.rows("drivers", "top.u_a.d"))
+
+    def test_initializer_only_when_sole_driver(self):
+        self.assertEqual([r[1] for r in self.rows("drivers", "top.v0", "data")], [mark("v0_init")])
+        self.assertEqual([r[1] for r in self.rows("drivers", "top.en_init", "data")], [mark("en_init")])
 
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
@@ -300,7 +350,8 @@ class TestLoad(TempDir):
         self.assertEqual(S.load(self.daidir, ["top"]).notes, [])
         t = os.path.getmtime(self.daidir + "/vcs_rebuild") + 10
         os.utime(self.src, (t, t))
-        want = "%s changed after the compile; file:line may not match the simulation" % os.path.realpath(self.src)
+        want = ("1 source(s) changed after the compile (first: %s): statements and file:line come from "
+                "the edited sources and may not match the simulation" % os.path.realpath(self.src))
         self.assertEqual(S.load(self.daidir, ["top"]).notes, [want])
         self.assertEqual(S.load(self.daidir, ["top"]).notes, [want])  # also from the cache
 
@@ -318,6 +369,63 @@ class TestLoad(TempDir):
         with self.assertRaises(S.SlangUnavailable) as cm:
             S.load(self.daidir, ["top"])
         self.assertIn("exit 7", str(cm.exception))
+
+    def test_cache_keyed_by_uvm_and_format(self):
+        S.load(self.daidir, ["top"])
+        os.environ["FSDBQ_UVM"] = os.path.join(self.tmp, "uvm")
+        S.load(self.daidir, ["top"])
+        self.assertEqual(self.runs(), 2)
+        old = S.FORMAT
+        S.FORMAT = old + 1
+        self.addCleanup(setattr, S, "FORMAT", old)
+        S.load(self.daidir, ["top"])
+        self.assertEqual(self.runs(), 3)
+
+    def test_unwritable_cache(self):
+        bad = os.path.join(self.tmp, "a_file")
+        write(bad, "x")
+        os.environ["FSDBQ_CACHE"] = bad
+        self.assertIn("top.cnt", S.load(self.daidir, ["top"]).names)
+
+    def test_many_changed_sources_one_note(self):
+        other = os.path.join(self.tmp, "src", "inc.svh")
+        write(other, "`define INC_W 4\n")
+        with open(self.src) as fh:
+            body = fh.read()
+        write(self.src, '`include "inc.svh"\n' + body)
+        t = os.path.getmtime(self.daidir + "/vcs_rebuild") + 10
+        os.utime(self.src, (t, t))
+        os.utime(other, (t, t))
+        notes = S.load(self.daidir, ["top"]).notes
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(notes[0].startswith("2 source(s) changed after the compile (first: "), notes[0])
+
+    def test_c_locale(self):
+        import subprocess
+        env = dict(os.environ, LC_ALL="C", LANG="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        code = ("import sys; sys.path.insert(0, %r); import slang_db as S; "
+                "print(S.load(%r, ['top']).drivers('top.y5')[0][2])" % (HERE, self.daidir))
+        p = subprocess.run([sys.executable, "-c", code], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
+        self.assertEqual((p.returncode, p.stdout.strip().splitlines()[-1]), (0, "assign y5 = din[0]"), p.stdout)
+
+    def test_junk_vcs_options(self):
+        write(os.path.join(self.daidir, "vcs_rebuild"),
+              "vcs '-full64' '+lint=TFIPC-L' '-debug_access' '-ucli' '-v2005' 'design.sv' '-o' 'simv' 2>&1\n")
+        self.assertIn("top.cnt", S.load(self.daidir, ["top"]).names)
+
+    def test_many_loads_fast(self):
+        import time
+        big = os.path.join(self.tmp, "big", "big.sv")
+        write(big, "module top(input logic clk, input logic [19999:0] d);\n"
+                   "  for (genvar i = 0; i < 20000; i++) begin : g\n"
+                   "    logic r;\n    always_ff @(posedge clk) r <= d[i];\n  end\nendmodule\n")
+        dd = os.path.join(self.tmp, "big", "simv.daidir")
+        write(os.path.join(dd, "vcs_rebuild"), "vcs 'big.sv' -o simv\n")
+        t0 = time.time()
+        ix = S.load(dd, ["top"])
+        self.assertEqual(len(ix.loads("top.clk")), 20000)
+        self.assertLess(time.time() - t0, 10)
 
     def test_errors_kept(self):
         with open(self.src, "a") as fh:

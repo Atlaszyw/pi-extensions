@@ -25,6 +25,20 @@ module mon (input logic clk, input logic [3:0] s);
   always_ff @(posedge clk) seen <= |s;                 // L:mon_seen
 endmodule
 
+interface bus_if (input logic clk);
+  logic valid;
+  modport mst (output valid);
+  modport slv (input valid, clk);
+endinterface
+
+module prod (bus_if.mst b, input logic go);
+  assign b.valid = go;                                 // L:mp_drv
+endmodule
+
+module cons (bus_if.slv b, output logic seen);
+  always_ff @(posedge b.clk) seen <= b.valid;          // L:mp_rd
+endmodule
+
 module top;
   import pkg::*;
   localparam int P = 2;
@@ -85,6 +99,35 @@ module top;
   assign m = en ? din : w0;                            // L:mux
   wire [3:0] wn = din ^ 4'h1;                          // L:wn
   logic [3:0] v0 = 4'h2;
+  initial v0 = 4'h3;                                   // L:v0_init
+  logic en_init = 1'b1;                                // L:en_init
+
+  logic go, seen2;
+  bus_if bif (.clk(clk));
+  prod bp (.b(bif), .go(go));
+  cons bc (.b(bif), .seen(seen2));
+
+  logic [3:0] tmp, shadow_out;
+  assign tmp = din;                                    // L:tmp_mod
+  always_comb begin : blk
+    logic [3:0] tmp;
+    tmp = ~din;                                        // L:tmp_loc
+    shadow_out = tmp;                                  // L:shadow
+  end
+
+  sub u2 [1:0][1:0] (.clk(clk), .ld(ld), .d(din), .q());
+  sub u_tie (.clk(clk), .ld(1'b1), .d(din), .q());     // L:u_tie
+
+  localparam int W = 4;
+  logic [3:0] y3;
+  logic y4, y5;
+  assign y3 = x[W-1:0];                                // L:psel
+  assign y4 = bits[W-2];                               // L:pidx
+
+  initial force u_a.d = 4'h0;                          // L:force
+
+  /*注释*/ assign y5 = din[0];                          // L:utf8
+  initial $display("完成 %b", y5);                     // L:utf8_str
 
   task automatic chk(input logic [7:0] v);
   endtask

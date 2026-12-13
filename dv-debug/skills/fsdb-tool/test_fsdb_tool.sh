@@ -116,6 +116,37 @@ rm -rf $NK
 $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -qF "ms <= p1 + 8'h01;" && pass || fail "slang is the default (source text)"
 FSDBQ_ENGINE=kdb $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -qF "ms <= (p1 + 'h01);" && pass || fail "FSDBQ_ENGINE=kdb uses the KDB"
 FSDBQ_SLANG=/nonexistent/slang $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -q "^# note: slang unavailable (slang not found: /nonexistent/slang); using the KDB" && pass || fail "fallback to the KDB is noted"
+# the copied vcs_rebuild is newer than the FSDB: a recompile after the simulation
+$Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -q "compiled after" && fail "no recompile note for the real compile" || pass
+NK=$(mktemp -d); mkdir -p $NK/simv.daidir; cp $K/vcs_rebuild $K/.elabcomCmd $NK/simv.daidir/
+$Q drivers $F --kdb $NK/simv.daidir fixture.u_sub.y 2>/dev/null | grep -q "^# note: .*simv.daidir was compiled after .*fixture.fsdb was written" && pass || fail "recompile after the FSDB is noted"
+rm -rf $NK
+# a module slang does not have (VHDL, encrypted, missing): a note, and the KDB for those names when there is one
+NK=$(mktemp -d); mkdir -p $NK/simv.daidir
+awk '/^module sub/{skip=1} !skip{print} skip&&/^endmodule/{skip=0}' $FIX/fixture.sv > $NK/fx.sv
+printf "vcs 'fx.sv' '-o' 'simv'\n" > $NK/simv.daidir/vcs_rebuild; printf 'cd %s\n' $NK > $NK/simv.daidir/.elabcomCmd
+D=$($Q drivers $F --kdb $NK/simv.daidir fixture.u_sub.y 2>/dev/null)
+printf '%s\n' "$D" | grep -q "^# note: fixture.u_sub.y is not in slang's index" && pass || { fail "unknown module noted"; printf '%s\n' "$D" | sed 's/^/  got:  /'; }
+printf '%s\n' "$D" | grep -q "driven only from the testbench" && fail "unknown module gets the testbench hint" || pass
+cp -r $K/. $NK/simv.daidir.k; chmod -R u+w $NK/simv.daidir.k; cp $NK/simv.daidir/vcs_rebuild $NK/simv.daidir/.elabcomCmd $NK/simv.daidir.k/
+D=$($Q drivers $F --kdb $NK/simv.daidir.k fixture.u_sub.y 2>/dev/null)
+printf '%s\n' "$D" | grep -q "not in slang's index.*; using the KDB for it" && printf '%s\n' "$D" | grep -q "fixture.sv:$LY" && pass || { fail "unknown module: the KDB answers"; printf '%s\n' "$D" | sed 's/^/  got:  /'; }
+rm -rf $NK
+# an index that breaks on an AST it does not expect falls back like a missing slang
+FK=$(mktemp -d); cat > $FK/slang <<'EOS'
+#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --ast-json ] && out=$2; shift; done
+echo '{"kind":"Instance","name":"fixture","body":{"kind":"InstanceBody","members":[{"kind":"ProceduralBlock","procedureKind":"Always","body":{"kind":"Conditional","conditions":[null]}}]}}' > "$out"
+EOS
+chmod +x $FK/slang
+FSDBQ_SLANG=$FK/slang $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -q "^# note: slang unavailable (slang index failed (AttributeError" && pass || fail "index failure falls back to the KDB"
+# a failing slang runs once per compile in the server, not once per command
+if [ "${FSDBQ_DAEMON:-1}" != 0 ]; then
+  printf '#!/bin/sh\necho x >> %s/runs\nexit 7\n' $FK > $FK/bad; chmod +x $FK/bad
+  FSDBQ_SLANG=$FK/bad $Q drivers $F --kdb $K fixture.ms >/dev/null 2>&1; FSDBQ_SLANG=$FK/bad $Q drivers $F --kdb $K fixture.p2 >/dev/null 2>&1
+  [ "$(wc -l < $FK/runs)" -eq 1 ] && pass || fail "failed slang is not rerun per command ($(wc -l < $FK/runs) runs)"
+fi
+rm -rf $FK
 E=$($Q drivers $F --kdb /nonexistent fixture.u_sub.y 2>&1 >/dev/null)
 printf '%s\n' "$E" | grep -q "slang: no vcs_rebuild" && printf '%s\n' "$E" | grep -q "KDB: " && pass || { fail "exit 3 names both reasons"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 

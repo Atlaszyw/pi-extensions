@@ -101,3 +101,14 @@ fsdbq 的 `drivers`、`loads`、`fanin`、`xtrace`、`path`、`timeline` 和 `er
 - **errors 的 `dut_via`**：写出给出端口映射的引擎（`slang` 或 `kdb`）。
 - **UVM**：没有 `FSDBQ_UVM` 时，TB 里用 UVM 宏写的语句（检查器里的 `` `uvm_error ``）不在索引里，loads 会少这些行；DUT 不受影响。一致性测试设了 `FSDBQ_UVM`，8 个设计 1783 个信号没有解释不了的差异。
 - **objq**：在 THU 上验证，`UVM_VERDI_COMPWAVE` 和 `$fsdbDumpClassObjectByFile` 两种 dump 都不需要 `-kdb`（VCS 在 `-lca -debug_access+all` 下本来就写 `simv.kdb`），文档两处都去掉了。
+- **审查后的修复**（全分支审查，opus）：
+  - modport 访问（`b.valid`，`b` 是 `bus_if.mst` 端口）解析到接口里真正的信号；
+  - 命名块里的局部变量记在块名下（`top.blk.tmp`），不再冒充模块级信号；没有名字的块里的局部变量不进索引；
+  - vcs 命令行只取 slang 需要的部分（源文件、`-f`/`-F`、`-y`/`-v`、`+incdir+`、`+define+`、`+libext+`、`-timescale=`、`-top`），其余选项按 vcs-compat.f 的参数个数丢掉，`+lint=…`、`-debug_access` 这类不再让 slang 失败；
+  - 缓存戳记加上索引格式号 `FORMAT`、`FSDBQ_UVM`、vcs-compat.f；文件列表来自 slang 的 `--Mall`（include 文件也算）；缓存目录不可写时照常建索引；
+  - 常量位选写成数值（`x[W-1:0]` → `x[3:0]`）；`force`/过程 `assign` 是驱动；变量声明的初值在它是唯一驱动时算驱动；端口接常量时有一条没有读的 port 行；二维实例数组；
+  - 源码按字节列切片、按 UTF-8 解码，非 ASCII 字符写成 `\uXXXX`，C 语言环境下也不出错；
+  - 同一条命令里 slang 索引里没有的名字（VHDL、加密、没编进来的模块）：`# note: <name> is not in slang's index (…)`，有 KDB 时这个名字改由 KDB 回答；
+  - 编译晚于 FSDB 时提示 `<daidir> was compiled after <fsdb> was written`；改过的源文件合成一条提示；
+  - 后台进程里 slang 失败会记住（直到重新编译），不再每条命令重跑；建索引时的任何异常都按 slang 不可用处理（退回 KDB）；
+  - 大设计：去重改用集合（2 万个寄存器共用一个时钟，从 21 s 降到约 2 s）。

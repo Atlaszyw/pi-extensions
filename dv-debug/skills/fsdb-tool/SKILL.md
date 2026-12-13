@@ -95,14 +95,19 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 ## Design database
 
 The tracing commands get the RTL statements from slang, not from a Verdi KDB: slang elaborates the
-design the `vcs` command in `simv.daidir/vcs_rebuild` compiled (same files, `-f` lists, `+define+`,
-`+incdir+`, run in the compile directory). Any VCS compile will do: no `-kdb`. The index is cached
-(`FSDBQ_CACHE`, default `~/.cache/fsdbq`) and rebuilt when the compile or a source changes.
+design the `vcs` command in `simv.daidir/vcs_rebuild` compiled, in the compile directory, from that
+command's source files, `-f`/`-F` lists, `-y`/`-v` libraries, `+incdir+`, `+define+`, `+libext+`,
+`-timescale=` and `-top` (other VCS options are left out). No `-kdb` needed. The index is cached
+(`FSDBQ_CACHE`, default `~/.cache/fsdbq`) and rebuilt when the compile or any file slang read changes.
 
-- A source edited after the compile: `# note: <file> changed after the compile; file:line may not
-  match the simulation`.
+- Notes that say the answer may not match the simulation:
+  `# note: <n> source(s) changed after the compile (first: <file>): …` (sources edited since), and
+  `# note: <daidir> was compiled after <fsdb> was written: …` (recompiled since the run).
+- A name slang does not have (a module it could not elaborate: VHDL, encrypted, not in the compile):
+  `# note: <name> is not in slang's index (…)`; with a KDB, that name is answered from the KDB
+  (`; using the KDB for it`).
 - slang is `FSDBQ_SLANG`, else `slang` on PATH, else `~/.local/bin/slang`. Without slang (or a
-  `vcs_rebuild`) fsdbq uses the KDB, if the compile made one, with
+  `vcs_rebuild`, or when its index fails) fsdbq uses the KDB, if the compile made one, with
   `# note: slang unavailable (<why>); using the KDB`; with neither it exits 3.
   `FSDBQ_ENGINE=kdb` always uses the KDB, `FSDBQ_ENGINE=slang` never does.
 - `FSDBQ_UVM=<dir with uvm_pkg.sv>`, an unencrypted UVM: without it slang cannot expand UVM macros,

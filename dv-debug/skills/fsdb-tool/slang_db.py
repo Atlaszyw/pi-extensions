@@ -25,6 +25,9 @@ def _here(name):
 
 
 COMPAT = _here("vcs-compat.f")
+# Bump when index_from_ast changes what it records: cached indexes of an older
+# format are rebuilt.
+FORMAT = 2
 
 
 def find_slang():
@@ -47,7 +50,7 @@ def _vcs_args(daidir):
     """The vcs arguments from daidir/vcs_rebuild (without 'vcs' and 2>&1)."""
     path = os.path.join(daidir, "vcs_rebuild")
     try:
-        with open(path) as fh:
+        with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.read().splitlines()
     except (IOError, OSError):
         raise SlangUnavailable("no vcs_rebuild in %s" % daidir)
@@ -62,7 +65,7 @@ def compile_dir(daidir):
     """Where vcs ran: the first 'cd' of daidir/.elabcomCmd, else the daidir's
     parent directory."""
     try:
-        with open(os.path.join(daidir, ".elabcomCmd")) as fh:
+        with open(os.path.join(daidir, ".elabcomCmd"), encoding="utf-8", errors="replace") as fh:
             for ln in fh:
                 if ln.startswith("cd "):
                     return ln[3:].strip()
@@ -71,14 +74,63 @@ def compile_dir(daidir):
     return os.path.dirname(os.path.abspath(daidir))
 
 
-def build_command(daidir, tops, json_out, slang, compat, uvm=None):
+_KEEP_ARG = ("-f", "-F", "-y", "-v", "-top")       # kept with the word after them
+_KEEP_PREFIX = ("+incdir+", "+define+", "+libext+", "-timescale=")
+_SRC_EXT = (".v", ".sv", ".svh", ".vh", ".vp", ".svp", ".vg", ".svi", ".sva", ".vo", ".vlib", ".verilog", ".vlog")
+
+
+def _compat_rules(compat):
+    """{token: words it consumes} from the --cmd-ignore lines of vcs-compat.f."""
+    rules = {}
+    try:
+        with open(compat, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                parts = ln.split()
+                if len(parts) == 2 and parts[0] == "--cmd-ignore" and "," in parts[1]:
+                    tok, n = parts[1].rsplit(",", 1)
+                    if n.isdigit():
+                        rules[tok] = int(n)
+    except (IOError, OSError):
+        pass
+    return rules
+
+
+def _filter_vcs(args, compat):
+    """The vcs arguments slang needs: source files, -f/-F lists, -y/-v
+    libraries, +incdir+, +define+, +libext+, -timescale=, -top. Every other
+    option is dropped with the words it takes (vcs-compat.f's counts, else
+    none); a stray word that is not an HDL file is dropped too."""
+    rules = _compat_rules(compat)
+    out, i = [], 0
+    while i < len(args):
+        w = args[i]
+        if w in _KEEP_ARG and i + 1 < len(args):
+            out += [w, args[i + 1]]
+            i += 2
+        elif w.startswith(_KEEP_PREFIX):
+            out.append(w)
+            i += 1
+        elif w[:1] in ("-", "+"):
+            n = rules.get(w)
+            if n is None:
+                n = rules.get(w.split("=", 1)[0] if w[0] == "-" else "+" + w[1:].split("+", 1)[0], 0)
+            i += 1 + n
+        else:
+            if w.lower().endswith(_SRC_EXT):
+                out.append(w)
+            i += 1
+    return out
+
+
+def build_command(daidir, tops, json_out, slang, compat, uvm=None, deps_out=None):
     """(argv, cwd) of the slang run that dumps the design compiled into
-    daidir, scoped to the FSDB's top scopes."""
+    daidir, scoped to the FSDB's top scopes; deps_out: also list every file
+    read (includes too) there."""
     vcs = _vcs_args(daidir)
     argv = [slang, "-f", compat]
     if uvm and "-ntb_opts" in vcs:
         argv += ["+incdir+" + uvm, os.path.join(uvm, "uvm_pkg.sv")]
-    argv += vcs
+    argv += _filter_vcs(vcs, compat)
     argv += [
         "--single-unit", "--compat", "vcs", "-Wno-unknown-sys-name",
         "--ignore-unknown-modules", "--disable-instance-caching",
@@ -87,6 +139,8 @@ def build_command(daidir, tops, json_out, slang, compat, uvm=None):
     ]
     for t in tops:
         argv += ["--ast-json-scope", t]
+    if deps_out:
+        argv += ["--Mall", deps_out]
     return argv, compile_dir(daidir)
 
 
@@ -95,8 +149,7 @@ def build_command(daidir, tops, json_out, slang, compat, uvm=None):
 _SCOPES = ("Instance", "GenerateBlock", "InstanceArray", "GenerateBlockArray")
 _SIGNALS = ("Variable", "Net")
 # symbols whose variables are locals, not instance-level signals
-_LOCAL = ("StatementBlock", "Subroutine", "ProceduralBlock", "ClassType", "Package",
-          "GenericClassDef", "CovergroupType", "Checker")
+_SUB = ("Subroutine", "ClassType", "Package", "GenericClassDef", "CovergroupType", "Checker")
 _SEL = ("ElementSelect", "RangeSelect")
 _INC = ("Preincrement", "Postincrement", "Predecrement", "Postdecrement")
 
@@ -142,27 +195,41 @@ class Index(object):
         self._lds = {}
         self._ports = {}
         self._nb = set()
+        self._have = {}  # (table, name) -> rows already added (building only)
 
     # -- queries
-    def _through(self, tab, name, seen):
-        rows = []
+    def _through(self, tab, name, seen, rows, have):
         for r in tab.get(name, ()):
-            if r not in rows:
+            if r not in have:
+                have.add(r)
                 rows.append(r)
             if r[0] == "port":
                 o = base(r[3])
                 if o and o not in seen:
                     seen.add(o)
-                    rows += [x for x in self._through(tab, o, seen) if x not in rows]
+                    self._through(tab, o, seen, rows, have)
         return rows
 
-    def drivers(self, name):
+    def known(self, name):
+        """The indexed signal a query name stands for: itself without selects
+        (top.mem[1] -> top.mem), else its nearest indexed prefix (a struct
+        member, top.pr.hi -> top.pr); None when slang has no such signal."""
         n = base(name)
-        return [list(r) for r in self._through(self._drv, n, set([n]))]
+        while n:
+            if n in self.names:
+                return n
+            if "." not in n:
+                return None
+            n = base(n.rsplit(".", 1)[0])
+        return None
+
+    def drivers(self, name):
+        n = self.known(name) or base(name)
+        return [list(r) for r in self._through(self._drv, n, set([n]), [], set())]
 
     def loads(self, name):
-        n = base(name)
-        return [list(r) for r in self._through(self._lds, n, set([n]))]
+        n = self.known(name) or base(name)
+        return [list(r) for r in self._through(self._lds, n, set([n]), [], set())]
 
     def ports(self, inst):
         return dict(self._ports.get(inst, {}))
@@ -172,10 +239,12 @@ class Index(object):
 
     # -- building
     def _add(self, tab, name, row):
-        lst = tab.setdefault(name, [])
         row = tuple(row)
-        if row not in lst:
-            lst.append(row)
+        key = (id(tab), name)
+        have = self._have.setdefault(key, set())
+        if row not in have:
+            have.add(row)
+            tab.setdefault(name, []).append(row)
 
     def to_json(self):
         return {"version": 1, "names": sorted(self.names), "pruned": sorted(self.pruned),
@@ -202,7 +271,9 @@ class _Builder(object):
         self.cwd = cwd
         self.ix = Index()
         self.path = {}   # symbol addr -> full name
+        self.alias = {}  # modport port addr -> the interface signal's addr
         self.src = {}
+        self.inits = []  # (variable, initializer row): drivers only when nothing else drives it
 
     # -- source text and locations
     def _file(self, f):
@@ -222,24 +293,33 @@ class _Builder(object):
         p = self._file(f)
         if p not in self.src:
             try:
-                with open(p) as fh:
-                    self.src[p] = fh.read().split("\n")
-            except (IOError, OSError, UnicodeDecodeError):
+                with open(p, "rb") as fh:
+                    self.src[p] = fh.read().split(b"\n")
+            except (IOError, OSError):
                 self.src[p] = []
         lines = self.src[p]
         l0, l1 = e["source_line_start"], e["source_line_end"]
-        c0, c1 = e["source_column_start"], e["source_column_end"]
+        c0, c1 = e["source_column_start"], e["source_column_end"]  # byte columns
         if l0 > len(lines):
             return ""
         if l0 == l1:
-            return lines[l0 - 1][c0 - 1:c1 - 1]
-        return lines[l0 - 1][c0 - 1:].rstrip() + " ..."
+            b = lines[l0 - 1][c0 - 1:c1 - 1]
+            more = ""
+        else:
+            b = lines[l0 - 1][c0 - 1:].rstrip()
+            more = " ..."
+        t = b.decode("utf-8", "replace").encode("ascii", "backslashreplace").decode("ascii")
+        return t + more
 
     # -- pass 1: names
-    def names(self, n, scope, local=False, parent=None, idx=None):
+    def names(self, n, scope, local=False, parent=None, idx=None, sub=False):
+        """Full names of every symbol (addr -> name) and the instance-level
+        signals. local: inside a process outside any named block; sub: in a
+        task, function, class or package. Variables of a named block are
+        signals under the block's name (top.blk.tmp), as in the FSDB."""
         if isinstance(n, list):
             for v in n:
-                self.names(v, scope, local, parent)
+                self.names(v, scope, local, parent, None, sub)
             return
         if not isinstance(n, dict):
             return
@@ -253,19 +333,29 @@ class _Builder(object):
                 here = "%s[%s]" % (scope, idx)
             elif nm:
                 here = scope + "." + nm if scope else nm
-        if k in _LOCAL:
+        elif k == "StatementBlock":
+            here = "%s.%s" % (scope, nm or "$unnamed")
+            local = not nm
+        elif k in _SUB:
+            sub = True
+            if nm:
+                here = scope + "." + nm if scope else nm
+        elif k == "ProceduralBlock":
             local = True
-        if "addr" in n and nm and (k in _SIGNALS or k in _SCOPES or k in ("Port", "Parameter")):
+        if k == "ModportPort" and "addr" in n and n.get("internalSymbol"):
+            self.alias[str(n["addr"])] = n["internalSymbol"].split(" ", 1)[0]
+        if "addr" in n and nm and (k in _SIGNALS or k in _SCOPES):
             full = here or (scope + "." + nm if scope else nm)
-            if k not in ("Port", "Parameter"):
-                self.path.setdefault(str(n["addr"]), full)
-            if k in _SIGNALS and not local and scope:
+            self.path.setdefault(str(n["addr"]), full)
+            if k in _SIGNALS and not local and not sub and scope:
                 self.ix.names.add(full)
-        sub = here if here is not None else scope
+        nxt = here if here is not None else scope
         if k == "InstanceArray":
             low = _range_lower(n.get("range"))
-            for i, m in enumerate(x for x in n.get("members", []) if isinstance(x, dict) and x.get("kind") == "Instance"):
-                self.names(m, sub, local, k, low + i)
+            elems = [x for x in n.get("members", []) if isinstance(x, dict)
+                     and x.get("kind") in ("Instance", "InstanceArray")]
+            for i, m in enumerate(elems):
+                self.names(m, nxt, local, k, low + i, sub)
             return
         if k == "GenerateBlockArray":
             var = (n.get("loopVariable") or " ").split(" ", 1)[1]
@@ -275,17 +365,17 @@ class _Builder(object):
                     continue
                 val = next((x.get("value") for x in m.get("members", [])
                             if x.get("kind") == "Parameter" and x.get("name") == var), None)
-                self.names(m, sub, local, k, val if val is not None else m.get("constructIndex", pos))
+                self.names(m, nxt, local, k, val if val is not None else m.get("constructIndex", pos), sub)
                 pos += 1
             return
         for key, v in n.items():
-            if key in ("members", "body", "connections", "elements") or isinstance(v, (dict, list)):
-                self.names(v, sub, local, k)
+            if isinstance(v, (dict, list)):
+                self.names(v, nxt, local, k, None, sub)
 
     # -- expressions
     def sym(self, e):
         a = (e.get("symbol") or "").split(" ", 1)[0]
-        return self.path.get(a)
+        return self.path.get(self.alias.get(a, a))
 
     def reads(self, e, out, side):
         """Signals e reads, as KDB writes them (selects keep their source
@@ -308,9 +398,7 @@ class _Builder(object):
                 self.reads([b.get("selector"), b.get("left"), b.get("right")], side, side)
                 b = b.get("value")
             if isinstance(b, dict) and b.get("kind") in ("NamedValue", "HierarchicalValue") and self.sym(b):
-                t = self.text(e)
-                bt = self.text(b)
-                r = self.sym(b) + (t[len(bt):] if t.startswith(bt) else "")
+                r = self.sym(b) + self.selects(e)
                 if r not in out:
                     out.append(r)
                 return out
@@ -323,6 +411,29 @@ class _Builder(object):
             if isinstance(v, (dict, list)) and key != "type":
                 self.reads(v, out, side)
         return out
+
+    def selects(self, e):
+        """'[3:0]'/'[2]'/'[rd_ptr[1:0]]' of the selects on e, innermost first;
+        constant bounds as numbers (x[W-1:0] -> [3:0]), the rest as written."""
+        parts = []
+        while isinstance(e, dict) and e.get("kind") in _SEL:
+            if e.get("kind") == "ElementSelect":
+                v = _const_int(e.get("selector"))
+                parts.append("[%d]" % v if v is not None else "[%s]" % self.text(e.get("selector")))
+            else:
+                l, r = _const_int(e.get("left")), _const_int(e.get("right"))
+                kind = e.get("selectionKind", "Simple")
+                if l is not None and r is not None and kind in ("Simple", "IndexedUp", "IndexedDown"):
+                    if kind == "IndexedUp":
+                        l, r = l + r - 1, l
+                    elif kind == "IndexedDown":
+                        l, r = l, l - r + 1
+                    parts.append("[%d:%d]" % (l, r))
+                else:
+                    op = {"IndexedUp": "+:", "IndexedDown": "-:"}.get(kind, ":")
+                    parts.append("[%s%s%s]" % (self.text(e.get("left")), op, self.text(e.get("right"))))
+            e = e.get("value")
+        return "".join(reversed(parts))
 
     def targets(self, e, out, side):
         k = e.get("kind") if isinstance(e, dict) else None
@@ -410,6 +521,11 @@ class _Builder(object):
                 for x in rs + side:
                     self.ix._add(self.ix._lds, base(x), ("data", self.loc(s), self.text(s), ""))
             return
+        if k == "ProceduralAssign":  # force x = e; / assign x = e; in a process
+            a = s.get("assignment") or {}
+            if a.get("kind") == "Assignment":
+                self.assign(a.get("left"), a.get("right"), ctrl, ev, self.text(s), self.loc(s))
+            return
         if k == "Conditional":
             conds = s.get("conditions") or []
             cv = [c.get("expr", {}).get("constant") for c in conds]
@@ -471,13 +587,13 @@ class _Builder(object):
             a = n.get("assignment") or {}
             self.assign(a.get("left"), a.get("right"), [], [], "assign " + self.text(a), self.loc(a))
             return
-        if k == "Net" and isinstance(n.get("initializer"), dict):  # wire w = e; (a variable's
-            # initial value is not a driver: the KDB does not list it either)
-            t = self.path.get(str(n.get("addr")))
-            if t:
-                self.assign({"kind": "NamedValue", "symbol": "%s %s" % (n["addr"], n["name"])},
-                            n["initializer"], [], [],
-                            "%s = %s" % (n["name"], self.text(n["initializer"])), self.loc(n))
+        if k in _SIGNALS and isinstance(n.get("initializer"), dict) and self.path.get(str(n.get("addr"))):
+            args = ({"kind": "NamedValue", "symbol": "%s %s" % (n["addr"], n["name"])}, n["initializer"],
+                    [], [], "%s = %s" % (n["name"], self.text(n["initializer"])), self.loc(n))
+            if k == "Net":  # wire w = e; is a continuous assignment
+                self.assign(*args)
+            else:  # logic v = e;: the initial value, a driver only when nothing else drives v
+                self.inits.append((self.path[str(n["addr"])], args))
         if k == "ProceduralBlock":
             if n.get("procedureKind") != "Final":
                 self.stmt(n.get("body"), [], [])
@@ -513,12 +629,29 @@ class _Builder(object):
                     self.ix._add(self.ix._lds, inner, ("port", loc, name, o))
             elif d == "In":
                 side = []
-                for x in self.reads(e, [], side) + side:
+                xs = self.reads(e, [], side) + side
+                for x in xs:
                     self.ix._add(self.ix._drv, inner, ("port", loc, name, x))
                     self.ix._add(self.ix._lds, base(x), ("port", loc, name, inner))
+                if not xs:  # tied to a constant: a port row with nothing behind it
+                    self.ix._add(self.ix._drv, inner, ("port", loc, name, ""))
 
 
 _CONST = re.compile(r"^(\d*'[sS]?[bBdDhHoO])?[0-9a-fA-F_]+$")
+_INT = re.compile(r"^(?:\d*'[sS]?([bBdDhHoO]))?([0-9a-fA-F_]+)$")
+
+
+def _const_int(e):
+    """The integer value slang computed for expression e, or None."""
+    c = e.get("constant") if isinstance(e, dict) else None
+    m = _INT.match(c or "")
+    if not m:
+        return None
+    radix = {"b": 2, "o": 8, "d": 10, "h": 16}.get((m.group(1) or "d").lower(), 10)
+    try:
+        return int(m.group(2).replace("_", ""), radix)
+    except ValueError:
+        return None
 
 
 def _is_zero(c):
@@ -537,15 +670,20 @@ def index_from_ast(ast, cwd):
     b = _Builder(cwd)
     b.names(_roots(ast), "")
     b.walk(_roots(ast))
+    for t, args in b.inits:
+        if not any(r[0] == "data" for r in b.ix._drv.get(t, ())):
+            b.assign(*args)
     # ctrl rows carried their read list as a 5th field while building
     for tab in (b.ix._drv, b.ix._lds):
         for k, rows in tab.items():
-            out = []
+            out, have = [], set()
             for r in rows:
                 r = tuple(r[:4])
-                if r not in out:
+                if r not in have:
+                    have.add(r)
                     out.append(r)
             tab[k] = out
+    b.ix._have = {}
     return b.ix
 
 
@@ -572,8 +710,12 @@ def _slang_id(slang):
 
 
 def _changed_notes(ix, built):
-    return ["%s changed after the compile; file:line may not match the simulation" % f
-            for f in sorted(ix.files) if (_mtime(f) or 0) > built]
+    """One note naming how many sources changed after the compile."""
+    changed = [f for f in sorted(ix.files) if (_mtime(f) or 0) > built]
+    if not changed:
+        return []
+    return ["%d source(s) changed after the compile (first: %s): statements and file:line come "
+            "from the edited sources and may not match the simulation" % (len(changed), changed[0])]
 
 
 def load(daidir, tops):
@@ -597,9 +739,10 @@ def load(daidir, tops):
     key = hashlib.sha1("\0".join([os.path.realpath(daidir)] + list(tops) + [sid[0]]).encode()).hexdigest()
     cdir = _cache_dir()
     cfile = os.path.join(cdir, key + ".json")
-    stamp = {"rebuild": built, "slang": sid, "tops": list(tops)}
+    stamp = {"format": FORMAT, "rebuild": built, "slang": sid, "tops": list(tops),
+             "uvm": os.environ.get("FSDBQ_UVM", ""), "compat": _mtime(COMPAT)}
     try:
-        with open(cfile) as fh:
+        with open(cfile, encoding="utf-8") as fh:
             rec = json.load(fh)
         if rec.get("stamp") == stamp and all(_mtime(f) == t for f, t in rec["files"].items()):
             ix = Index.from_json(rec["index"])
@@ -609,12 +752,17 @@ def load(daidir, tops):
     except (IOError, OSError, ValueError, KeyError):
         pass
 
-    if not os.path.isdir(cdir):
-        os.makedirs(cdir)
-    fd, jpath = tempfile.mkstemp(prefix=key + ".", suffix=".ast", dir=cdir)
-    os.close(fd)
     try:
-        argv, cwd = build_command(daidir, tops, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"))
+        if not os.path.isdir(cdir):
+            os.makedirs(cdir)
+    except OSError:
+        pass  # another fsdbq made it, or the cache is unusable: then run uncached
+    usable = os.path.isdir(cdir) and os.access(cdir, os.W_OK)
+    fd, jpath = tempfile.mkstemp(prefix=key + ".", suffix=".ast", dir=cdir if usable else None)
+    os.close(fd)
+    dpath = jpath + ".deps"
+    try:
+        argv, cwd = build_command(daidir, tops, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"), dpath)
         if not os.path.isdir(cwd):
             raise SlangUnavailable("compile directory %s does not exist" % cwd)
         p = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -623,16 +771,27 @@ def load(daidir, tops):
         if os.path.getsize(jpath) == 0:
             last = [ln for ln in out.splitlines() if ln.strip()][-1:] or [""]
             raise SlangUnavailable("slang produced no AST (exit %d): %s" % (p.returncode, last[0].strip()))
-        with open(jpath) as fh:
+        with open(jpath, encoding="utf-8", errors="replace") as fh:
             ix = index_from_ast(json.load(fh), cwd)
+        try:  # every file slang read, include files too: the stamp and the notes watch them
+            with open(dpath, encoding="utf-8", errors="replace") as fh:
+                ix.files.update(os.path.realpath(os.path.join(cwd, ln.strip())) for ln in fh if ln.strip())
+        except (IOError, OSError):
+            pass
     finally:
-        os.remove(jpath)
+        for p in (jpath, dpath):
+            if os.path.exists(p):
+                os.remove(p)
     ix.errors = [ln.strip() for ln in out.splitlines() if ": error:" in ln]
     rec = {"stamp": stamp, "files": {f: _mtime(f) for f in ix.files},
            "errors": ix.errors, "index": ix.to_json()}
-    fd, tmp = tempfile.mkstemp(prefix=key + ".", suffix=".tmp", dir=cdir)
-    with os.fdopen(fd, "w") as fh:
-        json.dump(rec, fh)
-    os.rename(tmp, cfile)
+    if usable:
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=key + ".", suffix=".tmp", dir=cdir)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+            os.rename(tmp, cfile)
+        except OSError:
+            pass  # a full or read-only cache only costs the next run a rebuild
     ix.notes = _changed_notes(ix, built)
     return ix
