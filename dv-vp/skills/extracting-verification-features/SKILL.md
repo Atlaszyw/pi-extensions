@@ -418,11 +418,11 @@ Note what is *not* on this list: triviality. A short, obvious behavior can still
 
 Applying these while you scan is not enough, and that is not a comment on your discipline — see **Pass 9**, which is where the list gets audited as a list.
 
-**REQUIRED TOOL:** run the mechanical grep for Pass 2 with [vplan-tools]'s `scan-rtl` to get the candidate list in one pass: `python3 $VT/vplan.py scan-rtl <rtl.sv> [--kinds=fsm,fallback,param,error,uninit-q,timing,cdc]`. It only locates — you still read the code and reverse-look-up each spec origin; land the no-origin ones with `add-feature --rtl-only` (see the vPlan table section below).
+**REQUIRED TOOL:** run the Pass 2 scan with [vplan-tools]'s `scan-rtl` to get the candidate list in one pass (with slang installed, its fsm/param/uninit-q/cdc hits are slang's elaboration, not grep): `python3 $VT/vplan.py scan-rtl <rtl.sv> [--kinds=fsm,fallback,param,error,uninit-q,timing,cdc]`. It only locates — you still read the code and reverse-look-up each spec origin; land the no-origin ones with `add-feature --rtl-only` (see the vPlan table section below).
 
 > `$VT` is the `vplan-tools` skill directory (Python-based CLI). Load that skill; the directory it was loaded from **is** the path — Claude Code/OpenCode print it as `Base directory for this skill:`, pi lists it as the skill's `<location>` (take the parent of `SKILL.md`). No search needed.
 
-**Start from `scan-rtl` rather than retyping its seven classes** — that is what it is for, and it stays in sync with the CDC class the reference below does not cover. Once those seven are done, **grepping the RTL further is expected work**: signal fan-out, instantiation trees, parameter value ranges, anything the seven classes miss. Write whatever script that takes. The one thing that is off-limits is **landing the results by hand-editing the vPlan** — findings go in through `add-feature --rtl-only`.
+**Start from `scan-rtl` rather than retyping its seven classes** — that is what it is for, and it stays in sync with the CDC class the reference below does not cover. Once those seven are done, **querying the RTL further is expected work**: signal fan-out, instantiation trees, parameter value ranges, anything the seven classes miss. `$VT/rtlq/rtlq.py` answers most of these in one command (`tree`, `drivers`/`loads`, `depends`, `params`, `signals`; see `$VT/rtlq/rtlq.md`); write whatever script the rest takes. The one thing that is off-limits is **landing the results by hand-editing the vPlan** — findings go in through `add-feature --rtl-only`.
 
 ### Pass 3: ambiguity marking
 

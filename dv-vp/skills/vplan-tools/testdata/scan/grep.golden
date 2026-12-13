@@ -1,0 +1,33 @@
+testdata/scan/design.sv:1	cdc	// Two clock domains: a 2-flop synchronizer (inline and in a module), an
+testdata/scan/design.sv:6	uninit-q	  always_ff @(posedge clk or negedge rst_n)
+testdata/scan/design.sv:7	fallback	    if (!rst_n) begin
+testdata/scan/design.sv:17	fsm	  typedef enum logic [1:0] {S_IDLE, S_RUN, S_END} st_t;
+testdata/scan/design.sv:18	uninit-q	  st_t        st_q;
+testdata/scan/design.sv:19	uninit-q	  logic       a_q, a_w, r_nr, d_q;
+testdata/scan/design.sv:23	cdc	  logic       go_meta;  // cdc: false_path, go is a quasi-static strap
+testdata/scan/design.sv:25	cdc	  // clock domain A
+testdata/scan/design.sv:26	uninit-q	  always_ff @(posedge clk_a or negedge rst_n)
+testdata/scan/design.sv:27	fallback	    if (!rst_n) begin
+testdata/scan/design.sv:28	uninit-q	      a_q   <= 1'b0;
+testdata/scan/design.sv:31	uninit-q	      a_q   <= go;
+testdata/scan/design.sv:36	uninit-q	  always_ff @(posedge clk_a) d_q <= a_q;
+testdata/scan/design.sv:38	uninit-q	  always_ff @(posedge clk_a or negedge rst_n)
+testdata/scan/design.sv:39	fallback	    if (!rst_n) st_q <= S_IDLE;
+testdata/scan/design.sv:39	uninit-q	    if (!rst_n) st_q <= S_IDLE;
+testdata/scan/design.sv:40	uninit-q	    else case (st_q)
+testdata/scan/design.sv:41	fallback	      S_IDLE: if (go) st_q <= S_RUN;
+testdata/scan/design.sv:41	uninit-q	      S_IDLE: if (go) st_q <= S_RUN;
+testdata/scan/design.sv:42	uninit-q	      S_RUN:  st_q <= S_END;
+testdata/scan/design.sv:43	uninit-q	      S_END:  st_q <= S_IDLE;
+testdata/scan/design.sv:44	fallback	      default: st_q <= S_IDLE;
+testdata/scan/design.sv:44	uninit-q	      default: st_q <= S_IDLE;
+testdata/scan/design.sv:47	uninit-q	  assign a_w = a_q & en;
+testdata/scan/design.sv:49	cdc	  // clock domain B
+testdata/scan/design.sv:50	uninit-q	  always_ff @(posedge clk_b or negedge rst_n)
+testdata/scan/design.sv:51	fallback	    if (!rst_n) begin
+testdata/scan/design.sv:57	uninit-q	      b_s1  <= a_q;
+testdata/scan/design.sv:63	cdc	  always_ff @(posedge clk_b) go_meta <= go;
+testdata/scan/design.sv:65	uninit-q	  sync2 u_s (.clk(clk_b), .rst_n, .d(a_q), .q(b_w));
+testdata/scan/design.sv:75	uninit-q	  always_ff @(posedge clk or negedge rst_n)
+testdata/scan/design.sv:76	fallback	    if (!rst_n) cnt <= '0;
+testdata/scan/design.sv:77	fallback	    else if (push) cnt <= cnt + 1'b1;

@@ -1,14 +1,35 @@
 # scan-rtl — Pass-2 RTL Reverse-Scan (read-only suggester, Python-based)
 
 ```
-python3 $VT/vplan.py scan-rtl <rtl.sv...> [--kinds=fsm,fallback,param,error,uninit-q,timing,cdc]
+python3 $VT/vplan.py scan-rtl <sources...> [--kinds=fsm,fallback,param,error,uninit-q,timing,cdc] [--engine=auto|slang|grep]
 → one line per hit:  <file>:<line>  <kind>  <code snippet>
 ```
 
-Seven classes of mechanical grep: FSM, fallback branches, parameter space, error paths,
-post-reset uninitialised `_q`, timing comments, and **clock-domain crossings**. It only
-*locates* candidates — you still read the code and trace each one back to a spec origin.
-Anything with no origin gets recorded with `add-feature --rtl-only`.
+Sources: RTL files, directories (every `.v`/`.sv` under them), `-f files.f`, `+incdir+…`,
+`+define+…`. Seven classes: FSM, fallback branches, parameter space, error paths, registers
+without a reset value, timing comments, and **clock-domain crossings**. It only *locates*
+candidates — you still read the code and trace each one back to a spec origin. Anything with
+no origin gets recorded with `add-feature --rtl-only`.
+
+## Engines
+
+With the `slang` executable installed (`FSDBQ_SLANG`, `PATH` or `~/.local/bin`), the default
+engine (`auto`) takes four classes from slang's elaboration of the sources; their snippet starts
+with `[slang]` and says what slang found:
+
+| Class | slang hit |
+|---|---|
+| `fsm` | each state register's declaration (states, reset state, transitions, `closed`) and each transition statement |
+| `param` | each parameter / localparam declaration with its resolved value per instance |
+| `uninit-q` | each register never assigned in its process's reset branch (`not-reset`) or written by a clocked process with no reset event (`no-reset`) |
+| `cdc` | each statement where a register of one clock domain is read in another, with `2-flop synchronizer` or `no synchronizer`; CDC waiver comments are still found by grep |
+
+`fallback`, `error` and `timing` stay grep: they read text and comments. When slang cannot
+index the sources, `auto` says so on stderr and runs every class by grep (`--engine=grep` forces
+that; `--engine=slang` exits 3 instead). slang errors (a missing package) are noted on stderr:
+the slang classes then cover the parts that compiled. For questions beyond the seven classes —
+ports, widths, drivers and loads, combinational dependencies — use `rtlq/rtlq.py` in this skill's
+directory (`rtlq/rtlq.md`).
 
 ## CDC class
 
@@ -26,6 +47,7 @@ python3 $VT/vplan.py scan-rtl <rtl.sv...> --survey
 
 Produces structure (files, modules, clocks, parameters, unresolved includes, protocol
 families), an exhaustive `EXACT` inventory of modules/clocks/includes to use as a coverage
-checklist, a `PARTIAL` identifier list that is a starting point and **never** a checklist,
+checklist (with slang: the elaborated modules, each clock traced to its source with its register
+count, the resets, and every overridable parameter with its value), a `PARTIAL` identifier list that is a starting point and **never** a checklist,
 and lexical hints toward the archetype classification. It offers evidence; which archetypes
 apply is read off the spec — the survey missed two of four on a real design.

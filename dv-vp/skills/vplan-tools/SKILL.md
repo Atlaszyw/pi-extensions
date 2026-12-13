@@ -148,7 +148,7 @@ lint rejects through `add-feature`.
 ### Scripts you may freely write
 
 Nothing here is restricted by the Iron Law: parsing lint/URG/Verdi/compiler output;
-analysing RTL beyond `scan-rtl`'s seven grep classes; post-processing `query --json`
+analysing RTL beyond `scan-rtl`'s seven classes (try `rtlq` first); post-processing `query --json`
 output; reading a coverage export or a third-party testplan; generating `.sv` coverage code;
 maintaining `vplan-tools` itself. **The rule is about writing this one `.db`.**
 
@@ -178,7 +178,7 @@ See `reference/commands.md` for full flags.
 | `python3 $VT/vplan.py stats` | Canonical distribution summary + an 8-char digest |
 | `python3 $VT/vplan.py snapshot` | Freeze the `.db` under a tag at a gate; `--list` reads the tag set |
 | `python3 $VT/vplan.py merge` | Combine the per-worker `.db` files a Stage 1 fan-out produced |
-| `python3 $VT/vplan.py scan-rtl` | Pass-2 RTL reverse-scan — seven classes of mechanical grep |
+| `python3 $VT/vplan.py scan-rtl` | Pass-2 RTL reverse-scan — seven classes (fsm/param/uninit-q/cdc from slang when installed, the rest grep) |
 | `python3 $VT/vplan.py gen-cov` | vPlan → covergroup/SVA `.sv` skeleton generator |
 | `python3 $VT/vplan.py export-csv` | Export the review CSV from a `.db` (a clean `validate` does this automatically) |
 | `python3 $VT/vplan.py import-csv` | Build a `.db` from a legacy CSV; the header must be exactly the schema |
@@ -220,7 +220,11 @@ gate, re-run `stats` and compare the digest. Equal means every number is still t
 
 `scan-rtl` locates FSM, fallback, param, error, uninit-q, timing, and CDC candidates —
 you still trace each back to a spec origin. Anything with no origin gets recorded with
-`add-feature --rtl-only`. See `reference/scan-rtl.md`.
+`add-feature --rtl-only`. With slang installed, fsm, param, uninit-q and cdc come from slang's
+elaboration (state registers and their transitions, resolved parameters, registers with no
+reset value, real clock-domain crossings, marked `[slang]`); the rest stays grep. For any other
+structural question (ports, signal widths, drivers, "does X depend on Y") use `rtlq/rtlq.py`
+in this skill's directory (`rtlq/rtlq.md`). See `reference/scan-rtl.md`.
 
 `validate` runs every category listed in `reference/lint-categories.md`. Two behaviours:
 `--covergroups=<f>` and `--spec-hash=<h>` are optional, and four checks go silently quiet

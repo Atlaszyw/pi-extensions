@@ -1,9 +1,14 @@
-"""RTL reverse-scan — grep-class hits and structural survey.
+"""RTL reverse-scan — pattern-class hits and structural survey.
 
 Replaces scan_rtl.sh. Two modes:
-  Default (scan): scan files for seven pattern classes, one hit per line.
-  Survey: concatenate all files, extract module/clock/reset/param inventories,
-    and report archetype hints.
+  Default (scan): hits for seven classes, one per line.
+  Survey: module/clock/reset/param inventories and archetype hints.
+
+Engines (--engine=auto|slang|grep, default auto): with slang (the rtlq copy in
+../rtlq), the fsm, param, uninit-q and cdc classes and the survey's EXACT
+inventory come from slang's elaboration of the design; fallback, error and
+timing (text and comments) and CDC waiver comments stay grep. auto falls back
+to grep with a note on stderr when slang cannot index the sources.
 """
 
 import os
@@ -113,8 +118,9 @@ def _scan_files(files, kinds):
                         print("%s:%d\t%s\t%s" % (fpath, lineno, kind, line))
 
 
-def _survey_files(files):
-    """Survey mode: concatenate all files and extract structural info."""
+def _survey_files(files, ix=None):
+    """Survey mode: concatenate all files and extract structural info; ix
+    (a slang index) supplies the modules, clocks, resets and parameters."""
     text_parts = []
     total_lines = 0
     for fpath in files:
@@ -145,18 +151,11 @@ def _survey_files(files):
             instances += 1
 
     # ── clocks ──
-    clocks = sorted(set(
-        c for c in re.findall(
-            r"@\s*\(\s*(posedge|negedge)\s+(\w+)", code
-        )
-        if isinstance(c, tuple) and c[1] and not re.search(r"rst|reset", c[1], re.I)
-    ))
-    # Actually the pattern captures both groups; we want the signal name
     clock_list = sorted(set(
-        m[1] for m in re.finditer(
+        m.group(2) for m in re.finditer(
             r"@\s*\(\s*(posedge|negedge)\s+(\w+)", code
         )
-        if m[1] and not re.search(r"rst|reset", m[2], re.I)
+        if not re.search(r"rst|reset", m.group(2), re.I)
     ))
     clock_count = len(clock_list)
 
@@ -170,6 +169,21 @@ def _survey_files(files):
     # ── params ──
     overridable_params = len(re.findall(r"\bparameter\b", code))
     localparams = len(re.findall(r"\blocalparam\b", code))
+    param_list = []
+    clock_rows = []
+    if ix is not None:
+        rtlq = _rtlq()
+        modules = sorted(set(m for m, _ in ix.instances().values()))
+        module_count = len(modules)
+        clock_rows = rtlq.rows_clocks(ix)
+        clock_list = [c[0] for c in clock_rows]
+        clock_count = len(clock_list)
+        reset_list = sorted(set(x for c in clock_rows for x in c[3].split(",") if x))
+        reset_count = len(reset_list)
+        params = rtlq.rows_params(ix)
+        param_list = ["%s = %s" % (p[0], p[1]) for p in params if p[2] == "parameter"]
+        decls = lambda kind: len(set((p[3], p[0].rsplit(".", 1)[-1]) for p in params if p[2] == kind))  # noqa: E731
+        overridable_params, localparams = decls("parameter"), decls("localparam")
 
     # ── handshake signals ──
     handshake_sigs = _detect_handshakes(code)
@@ -231,15 +245,27 @@ def _survey_files(files):
 
     # ── EXACT targets ──
     print()
-    print("EXACT targets  (from unambiguous syntax; usable as a completeness gate)")
+    print("EXACT targets  (%s; usable as a completeness gate)"
+          % ("from slang's elaboration" if ix is not None else "from unambiguous syntax"))
     if modules:
         print("  %-24s[%s]" % ("modules", module_count))
         for m in modules:
             print("      %s" % m)
     if clock_list:
         print("  %-24s[%s]" % ("clocks", clock_count))
-        for c in clock_list:
-            print("      %s" % c)
+        for i, c in enumerate(clock_list):
+            if clock_rows:
+                print("      %s  (%s, %s registers)" % (c, clock_rows[i][1], clock_rows[i][2]))
+            else:
+                print("      %s" % c)
+    if ix is not None and reset_list:
+        print("  %-24s[%s]" % ("resets", reset_count))
+        for r in reset_list:
+            print("      %s" % r)
+    if ix is not None:
+        print("  %-24s[%s]" % ("parameters (overridable)", len(param_list)))
+        for p in param_list:
+            print("      %s" % p)
 
     # ── include closure ──
     if inc_list:
@@ -297,27 +323,183 @@ def _survey_files(files):
     return 0
 
 
+# ── slang engine ──
+
+_WAIVER_RE = re.compile(r"(//|/\*).*\b(cdc|false[\s_]?path|set_false_path|async_reg)\b", re.IGNORECASE)
+_SLANG_KINDS = ("fsm", "param", "uninit-q", "cdc")
+_HDL_UNIT = (".v", ".sv", ".vp", ".svp", ".vg", ".vo", ".verilog", ".vlog")
+
+
+def _rtlq():
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rtlq")
+    if d not in sys.path:
+        sys.path.insert(0, d)
+    import rtlq  # noqa: E402
+    return rtlq
+
+
+def _grep_files(src):
+    """The files grep reads for source args: plain files, the HDL files under
+    a directory, the HDL file lines of a -f/-F list."""
+    out, i = [], 0
+    while i < len(src):
+        a = src[i]
+        if a in ("-f", "-F") and i + 1 < len(src):
+            try:
+                with open(src[i + 1], "r", errors="replace") as fh:
+                    for ln in fh:
+                        w = ln.split("//", 1)[0].strip()
+                        if w.lower().endswith(_HDL_UNIT):
+                            out.append(w)
+            except (IOError, OSError):
+                print("WARNING: file not found: %s" % src[i + 1], file=sys.stderr)
+            i += 2
+            continue
+        if a in ("-y", "-v", "-top", "--top"):
+            i += 2
+            continue
+        if a.startswith(("+", "-")):
+            i += 1
+            continue
+        if os.path.isdir(a):
+            for d, subs, fs in os.walk(a):
+                subs[:] = sorted(x for x in subs if not x.startswith("."))
+                out += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(_HDL_UNIT)]
+        else:
+            out.append(a)
+        i += 1
+    return out
+
+
+def _slang_index(src):
+    """(index, None) or (None, why)."""
+    try:
+        rtlq = _rtlq()
+    except ImportError as e:
+        return None, "rtlq not found next to vplanlib (%s)" % e
+    try:
+        return rtlq.S.load_sources(src, os.getcwd()), None
+    except rtlq.S.SlangUnavailable as e:
+        return None, str(e)
+
+
+def _group(items):
+    """{loc: [texts]} in first-seen order -> [(loc, texts)]."""
+    out = {}
+    for loc, text in items:
+        out.setdefault(loc, [])
+        if text not in out[loc]:
+            out[loc].append(text)
+    return list(out.items())
+
+
+def _names(ns, limit=3):
+    return ", ".join(ns[:limit]) + (", +%d more" % (len(ns) - limit) if len(ns) > limit else "")
+
+
+def _slang_hits(ix, kinds):
+    """[(file:line, kind, snippet)] of the slang classes."""
+    rtlq = _rtlq()
+    hits = []
+    if "fsm" in kinds:
+        items = []
+        for reg, states, reset, ntrans, closed, loc in rtlq.rows_fsm(ix):
+            items.append((loc, "state register %s: states %s, reset %s, %s transitions, %s" % (
+                reg, states, reset, ntrans, "closed" if closed == "yes" else "not closed (writes outside the case)")))
+            for frm, to, cond, tloc in rtlq.rows_fsm_reg(ix, reg):
+                items.append((tloc, "%s: %s -> %s%s" % (reg, frm, to, " when " + cond if cond else "")))
+        hits += [(loc, "fsm", "; ".join(t)) for loc, t in _group(items) if loc]
+    if "param" in kinds:
+        by = {}
+        for name, value, kind, loc in rtlq.rows_params(ix):
+            inst, leaf = name.rsplit(".", 1)
+            by.setdefault((loc, kind, leaf), []).append("%s (%s)" % (value, inst))
+        for (loc, kind, leaf), vals in by.items():
+            hits.append((loc, "param", "%s %s = %s" % (kind, leaf, _names(vals))))
+    if "uninit-q" in kinds:
+        by = {}
+        for reg, clk, rst, status, loc in rtlq.rows_uninit(ix):
+            why = ("never assigned in the reset branch of %s" % rst if status == "not-reset"
+                   else "clocked by %s, no reset event" % clk)
+            by.setdefault((loc, status, why), []).append(reg)
+        for (loc, status, why), regs in by.items():
+            hits.append((loc, "uninit-q", "%s %s: %s" % (_names(regs), status, why)))
+    if "cdc" in kinds:
+        items = []
+        for sig, a, b, loc, sync in rtlq.rows_cdc(ix):
+            items.append((loc, "%s crosses %s -> %s, %s" % (
+                sig, a, b, "2-flop synchronizer" if sync == "2-flop" else "no synchronizer")))
+        hits += [(loc, "cdc", "; ".join(t)) for loc, t in _group(items) if loc]
+    return [(loc, kind, "[slang] " + text) for loc, kind, text in hits]
+
+
+def _scan_slang(files, kinds, ix):
+    """Default mode with slang: slang classes from ix, the rest (and CDC waiver
+    comments) by grep; one sorted list, printed like the grep engine."""
+    shown, order = {}, {}
+    for i, f in enumerate(files):
+        rp = os.path.realpath(f)
+        shown.setdefault(rp, f)
+        order.setdefault(rp, i)
+    rows = []
+    for loc, kind, text in _slang_hits(ix, [k for k in kinds if k in _SLANG_KINDS]):
+        f, _, ln = loc.rpartition(":")
+        rp = os.path.realpath(f)
+        name = shown.get(rp) or os.path.relpath(rp)
+        rows.append((order.get(rp, len(files)), name, int(ln), kinds.index(kind), "%s:%s\t%s\t%s" % (name, ln, kind, text)))
+    grep_kinds = [k for k in kinds if k not in _SLANG_KINDS]
+    for fpath in files:
+        if not os.path.isfile(fpath):
+            print("WARNING: file not found: %s" % fpath, file=sys.stderr)
+            continue
+        rp = os.path.realpath(fpath)
+        with open(fpath, "r", errors="replace") as fh:
+            for lineno, line in enumerate(fh, 1):
+                line = line.rstrip("\n")
+                for kind in kinds:
+                    hit = (KIND_RE[kind].search(line) if kind in grep_kinds
+                           else kind == "cdc" and _WAIVER_RE.search(line))
+                    if hit:
+                        rows.append((order[rp], fpath, lineno, kinds.index(kind),
+                                     "%s:%d\t%s\t%s" % (fpath, lineno, kind, line)))
+    for r in sorted(rows, key=lambda r: r[:4]):
+        print(r[4])
+
+
 def cmd_scan_rtl(argv, _sch=None):
     """Entry point from vplan.py dispatch."""
     survey = False
     kinds_raw = ""
-    files = []
+    engine = "auto"
+    src = []
+    usage = ("Usage: python3 vplan.py scan-rtl <file.sv|dir|-f list|+incdir+..|+define+..>... [--survey]"
+             " [--kinds=fsm,fallback,...] [--engine=auto|slang|grep]")
 
-    for arg in argv:
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
         if arg == "--survey":
             survey = True
         elif arg.startswith("--kinds="):
             kinds_raw = arg[len("--kinds="):]
+        elif arg.startswith("--engine="):
+            engine = arg[len("--engine="):]
+            if engine not in ("auto", "slang", "grep"):
+                print("ERROR: --engine must be auto, slang or grep", file=sys.stderr)
+                return 1
         elif arg in ("--help", "-h"):
-            print("Usage: python3 vplan.py scan-rtl <file.sv...> [--survey]"
-                  " [--kinds=fsm,fallback,...]")
+            print(usage)
             return 0
+        elif arg in ("-f", "-F", "-y", "-v", "-top", "--top") and i + 1 < len(argv):
+            src += [arg, argv[i + 1]]
+            i += 1
         else:
-            files.append(arg)
+            src.append(arg)
+        i += 1
 
+    files = _grep_files(src)
     if not files:
-        print("Usage: python3 vplan.py scan-rtl <file.sv...> [--survey]"
-              " [--kinds=fsm,fallback,...]")
+        print(usage)
         return 2
 
     # Parse and validate kinds
@@ -331,8 +513,22 @@ def cmd_scan_rtl(argv, _sch=None):
     else:
         enabled = list(VALID_KINDS)
 
+    ix = None
+    if engine != "grep":
+        ix, why = _slang_index(src)
+        if ix is None:
+            if engine == "slang":
+                print("ERROR: slang engine unavailable: %s" % why, file=sys.stderr)
+                return 3
+            print("NOTE: slang engine unavailable (%s); every class by grep" % why, file=sys.stderr)
+        elif ix.errors:
+            print("NOTE: slang reported %d error(s) (first: %s); slang classes cover what compiled"
+                  % (len(ix.errors), ix.errors[0]), file=sys.stderr)
+
     if survey:
-        return _survey_files(files)
-    else:
+        return _survey_files(files, ix)
+    if ix is None:
         _scan_files(files, enabled)
-        return 0
+    else:
+        _scan_slang(files, enabled, ix)
+    return 0
