@@ -1,0 +1,4 @@
+#!/bin/sh
+# objq from the dv-tools package this launcher belongs to (also when called through a link).
+d=$(dirname "$(readlink -f "$0")")
+exec "$d/../fsdb-class-objects/objq" "$@"

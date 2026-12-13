@@ -1,0 +1,4 @@
+#!/bin/sh
+# rtlq from the dv-tools package this launcher belongs to (also when called through a link).
+d=$(dirname "$(readlink -f "$0")")
+exec python3 "$d/../fsdb-tool/rtlq.py" "$@"

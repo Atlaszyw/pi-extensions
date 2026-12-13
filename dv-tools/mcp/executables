@@ -1,6 +1,11 @@
-# Programs the dv-debug MCP server runs directly (not through an interpreter).
-# install.sh makes them executable, together with the #! files in this folder.
+# Programs the dv-tools MCP server and the bin/ commands run directly (not through an
+# interpreter). install.sh makes them executable, together with the #! files in this folder.
 fsdb-tool/fsdbq
 vcs-coverage-tool/covq
 fsdb-rc/fsdbrc
 fsdb-class-objects/objq
+bin/fsdbq
+bin/covq
+bin/objq
+bin/fsdbrc
+bin/rtlq

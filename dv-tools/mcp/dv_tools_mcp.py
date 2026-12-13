@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dv-debug MCP server: fsdbq (FSDB waveforms), objq (class objects in an FSDB,
+"""dv-tools MCP server: fsdbq (FSDB waveforms), objq (class objects in an FSDB,
 no license), covq (VCS coverage) and fsdbrc (Verdi signal.rc) as MCP tools over
 stdio.
 
@@ -10,18 +10,18 @@ its background server (one Verdi license for fsdbq and covq, the FSDB and the
 design database kept loaded).
 
 The outputs fsdbrc reads (timeline, errors, value, sample, changes) and covq
-items tables are saved under DV_DEBUG_OUT: fsdb_rc uses them when its inputs
+items tables are saved under DV_TOOLS_OUT: fsdb_rc uses them when its inputs
 are not given and cov_delta compares two items tables, so nothing needs a
 `| tee` or `> file`.
 
 Standard library only; Python 3.6+ (Verdi's bundled Python works).
 
-Environment:
-  DV_DEBUG_TOOL_DIR  take fsdbq, objq, covq and fsdbrc from this directory (a
-                     flat install such as ~/Tools/fsdb_tool) instead of the skills
-  DV_DEBUG_OUT       where outputs are saved
+Environment (the old names DV_DEBUG_* are read when the DV_TOOLS_* one is unset):
+  DV_TOOLS_TOOL_DIR  take fsdbq, objq, covq and fsdbrc from this directory (a
+                     flat install such as ~/Tools/fsdb_tool) instead of this package
+  DV_TOOLS_OUT       where outputs are saved
                      (default ~/fsdbq_out/mcp-<date>-<time>-<pid>)
-  DV_DEBUG_PROGRESS  seconds between progress notifications (default 10)
+  DV_TOOLS_PROGRESS  seconds between progress notifications (default 10)
 """
 import argparse
 import importlib.util
@@ -114,8 +114,13 @@ READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 
 
+def env(name):
+    """DV_TOOLS_<name>, else the old DV_DEBUG_<name>, else None."""
+    return os.environ.get("DV_TOOLS_" + name) or os.environ.get("DV_DEBUG_" + name) or None
+
+
 def log(msg):
-    sys.stderr.write("dv-debug-mcp: %s\n" % msg)
+    sys.stderr.write("dv-tools-mcp: %s\n" % msg)
     sys.stderr.flush()
 
 
@@ -352,7 +357,7 @@ class Server(object):
         self.saved = []  # (fsdbrc option, path, cwd)
         self.seq = 0
         self.outdir = None
-        self.tick = float(os.environ.get("DV_DEBUG_PROGRESS") or 10)
+        self.tick = float(env("PROGRESS") or 10)
 
     # -- transport
     def send(self, msg):
@@ -403,7 +408,7 @@ class Server(object):
             self.reply(rid, OrderedDict([
                 ("protocolVersion", want if want in PROTOCOLS else PROTOCOLS[0]),
                 ("capabilities", {"tools": {"listChanged": False}}),
-                ("serverInfo", {"name": "dv-debug", "version": VERSION}),
+                ("serverInfo", {"name": "dv-tools", "version": VERSION}),
                 ("instructions", INSTRUCTIONS)]))
         elif method == "ping":
             self.reply(rid, {})
@@ -496,7 +501,7 @@ class Server(object):
     def save(self, tool, out, cwd):
         with self.lock:
             if self.outdir is None:
-                d = os.environ.get("DV_DEBUG_OUT") or "~/fsdbq_out/mcp-%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid())
+                d = env("OUT") or "~/fsdbq_out/mcp-%s-%d" % (time.strftime("%Y%m%d-%H%M%S"), os.getpid())
                 self.outdir = os.path.abspath(os.path.expanduser(d))
                 if not os.path.isdir(self.outdir):
                     os.makedirs(self.outdir)
@@ -529,7 +534,7 @@ class Server(object):
 
 
 def tool_path(family):
-    d = os.environ.get("DV_DEBUG_TOOL_DIR")
+    d = env("TOOL_DIR")
     return os.path.join(os.path.expanduser(d), family) if d else os.path.join(SRC[family], family)
 
 

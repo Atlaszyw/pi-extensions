@@ -58,9 +58,9 @@ print(json.dumps({"argv": args, "cwd": os.getcwd(), "prog": os.path.basename(sys
 
 
 class Client(object):
-    def __init__(self, env):
-        self.p = subprocess.Popen([sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, env=env)
+    def __init__(self, env, argv=None, cwd=None):
+        self.p = subprocess.Popen(argv or [sys.executable, SERVER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env, cwd=cwd)
         self.q = queue.Queue()
         self.next_id = 100
         t = threading.Thread(target=self._read)
@@ -144,7 +144,7 @@ class ServerTest(unittest.TestCase):
 
     def test_initialize(self):
         self.assertEqual(self.init["protocolVersion"], "2025-06-18")
-        self.assertEqual(self.init["serverInfo"]["name"], "dv-debug")
+        self.assertEqual(self.init["serverInfo"]["name"], "dv-tools")
         self.assertIn("tools", self.init["capabilities"])
         self.assertTrue(self.init["instructions"].startswith("FSDB waveform queries"))
         self.assertIn("obj_value = `objq value`", self.init["instructions"])
@@ -432,6 +432,65 @@ class RealParserTest(unittest.TestCase):
             "fsdb": "F", "signals": ["tb.a"], "at": "@2095000ps", "begin": "-20cyc", "end": "+5cyc"}))
         self.assertEqual((a.at, a.b, a.e), ("@2095000ps", "-20cyc", "+5cyc"))
         self.assertEqual(a.given, ["--at", "-b", "-e"])
+
+
+PKG = os.path.dirname(HERE)  # dv-tools
+REAL = {"fsdbq": [os.path.join(PKG, "fsdb-tool", "fsdbq")], "covq": [os.path.join(PKG, "vcs-coverage-tool", "covq")],
+        "objq": [os.path.join(PKG, "fsdb-class-objects", "objq")], "fsdbrc": [os.path.join(PKG, "fsdb-rc", "fsdbrc")],
+        "rtlq": [sys.executable, os.path.join(PKG, "fsdb-tool", "rtlq.py")]}
+
+
+def run(argv, **kw):
+    p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, **kw)
+    return p.returncode, p.stdout, p.stderr
+
+
+class TestPackaging(unittest.TestCase):
+    """dv-tools stands alone: bin/ commands, the MCP launcher from anywhere, the env names."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dvtools.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_bin_launchers(self):
+        for name, real in sorted(REAL.items()):
+            got = run([os.path.join(PKG, "bin", name)])
+            want = run(real)
+            self.assertEqual(got[0], want[0], name)
+            self.assertEqual(got[2].splitlines()[:1], want[2].splitlines()[:1], name)
+
+    def test_bin_through_symlink(self):
+        for name in ("rtlq", "fsdbq"):
+            link = os.path.join(self.tmp, name)
+            os.symlink(os.path.join(PKG, "bin", name), link)
+            self.assertEqual(run([link])[:1] + (run([link])[2].splitlines()[:1],),
+                             run(REAL[name])[:1] + (run(REAL[name])[2].splitlines()[:1],), name)
+
+    def test_launcher_through_symlink(self):
+        link = os.path.join(self.tmp, "srv")
+        os.symlink(os.path.join(HERE, "dv-tools-mcp"), link)
+        c = Client(dict(os.environ), argv=[link], cwd="/")
+        try:
+            init = c.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                            "clientInfo": {"name": "t", "version": "0"}})
+            self.assertEqual(init["result"]["serverInfo"]["name"], "dv-tools")
+            c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            tools = c.request("tools/list")["result"]["tools"]
+            self.assertEqual(len(tools), len(mcp.build_tools()))
+        finally:
+            c.close()
+
+    def test_old_env_names(self):
+        old, new = os.path.join(self.tmp, "old"), os.path.join(self.tmp, "new")
+        env = dict(os.environ)
+        for k in [k for k in env if k.startswith(("DV_TOOLS_", "DV_DEBUG_"))]:
+            del env[k]
+        env["DV_DEBUG_TOOL_DIR"] = old
+        code = "import dv_tools_mcp as m; print(m.tool_path('fsdbq'))"
+        out = lambda e: run([sys.executable, "-c", code], cwd=HERE, env=e)[1].strip()  # noqa: E731
+        self.assertEqual(out(env), os.path.join(old, "fsdbq"))
+        env["DV_TOOLS_TOOL_DIR"] = new
+        self.assertEqual(out(env), os.path.join(new, "fsdbq"))
 
 
 if __name__ == "__main__":
