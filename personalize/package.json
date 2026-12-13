@@ -2,7 +2,7 @@
   "name": "pi-personalize",
   "version": "0.2.0",
   "private": true,
-  "description": "Pi extension: personal customizations — compaction on a model of your choice.",
+  "description": "Pi extension: personal customizations — compaction on a model of your choice; /resume marks and refuses sessions open in another pi.",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
@@ -12,6 +12,7 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "test:integration": "node test/integration.mjs",
+    "test:resume": "node test/resume-marks.mjs",
     "test:real": "node test/real-deepseek.mjs",
     "setup:deepseek": "node scripts/setup-deepseek.mjs"
   }

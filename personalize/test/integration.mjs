@@ -407,7 +407,7 @@ test("opening a session that runs elsewhere warns at startup", async () => {
 		assert.ok(await until(() => existsSync(entryOf(a.pid))), "A registered its session");
 		c = startPi({ args: ["--session", sessionFile] });
 		const note = await c.waitFor(
-			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(`同时在 pid ${a.pid}`),
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(`同时在另一个 pi 里打开：pid ${a.pid}`),
 			10000,
 		);
 		assert.equal(note.notifyType, "warning");

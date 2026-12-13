@@ -4,6 +4,7 @@
  *
  *   - /resume (and anything else that switches to a stored session) is refused when the target is
  *     open in another running pi: two pi writing one session file interleave its entries.
+ *   - The /resume window marks such sessions with a dot and does not resume them (resume-marks.ts).
  *   - Starting on such a session (pi -c, pi -r, pi --session) cannot be refused, as pi picks the
  *     session before extensions load; it is warned about as soon as the session is open.
  *
@@ -12,6 +13,7 @@
 import { hostname } from "node:os";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { SessionSelectorComponent } from "@earendil-works/pi-coding-agent";
 
 import {
 	describeWhere,
@@ -25,6 +27,7 @@ import {
 	withTimeout,
 	writeEntry,
 } from "./open-registry.ts";
+import { installResumeMarks } from "./resume-marks.ts";
 
 const TAG = "[open-sessions]";
 /** How long a check may take before a resume goes ahead unchecked. */
@@ -55,6 +58,15 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 
 	pi.on("session_start", async (event, ctx) => {
 		stopHeartbeat();
+		if (ctx.mode === "tui") {
+			const ui = ctx.ui;
+			installResumeMarks(SessionSelectorComponent, {
+				scan: scanOthers,
+				selfHost: self.host,
+				mark: (s) => ui.theme.fg("success", s),
+				muted: (s) => ui.theme.fg("muted", s),
+			});
+		}
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		if (!sessionFile) {
 			await withTimeout(removeEntry(dir(), self), REMOVE_TIMEOUT_MS).catch(() => {});
@@ -82,7 +94,7 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 			const hit = findRunning((await scanOthers()) ?? [], sessionFile);
 			if (hit) {
 				ctx.ui.notify(
-					`${TAG} 这个会话同时在 ${describeWhere(hit, self.host)} 里打开。两个 pi 同时写一个会话文件会把它写乱，先退出其中一个。`,
+					`${TAG} 这个会话同时在另一个 pi 里打开：${describeWhere(hit, self.host)}。两个 pi 同时写一个会话文件会把它写乱，先退出其中一个。`,
 					"warning",
 				);
 			}
@@ -91,6 +103,7 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 
 	pi.on("session_shutdown", async () => {
 		stopHeartbeat();
+		installResumeMarks(SessionSelectorComponent, undefined);
 		await withTimeout(removeEntry(dir(), self), REMOVE_TIMEOUT_MS).catch(() => {});
 	});
 
@@ -104,7 +117,7 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 		const hit = findRunning(running, event.targetSessionFile);
 		if (!hit) return;
 		ctx.ui.notify(
-			`${TAG} 没有恢复：这个会话正在 ${describeWhere(hit, self.host)} 里打开。两个 pi 同时写一个会话文件会把它写乱，先退出那边再恢复。`,
+			`${TAG} 没有恢复：这个会话正在另一个 pi 里打开：${describeWhere(hit, self.host)}。两个 pi 同时写一个会话文件会把它写乱，先退出那边再恢复。`,
 			"error",
 		);
 		return { cancel: true };
