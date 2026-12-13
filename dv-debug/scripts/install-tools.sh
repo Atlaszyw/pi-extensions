@@ -10,7 +10,7 @@ pkg=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=${1:-$HOME/Tools/fsdb_tool}
 s=$pkg/skills
 mkdir -p "$dir"
-(cd "$s/fsdb-tool" && cp fsdb_tool.py fsdbq_core.py fsdbq verdi_env.sh fsdbq_client.py "$dir/")
+(cd "$s/fsdb-tool" && cp fsdb_tool.py fsdbq_core.py fsdbq verdi_env.sh fsdbq_client.py slang_db.py vcs-compat.f "$dir/")
 (cd "$s/fsdb-class-objects" && cp objq objq.py fsdbobj_client.py fsdbobj.cpp build_fsdbobj.sh "$dir/")
 (cd "$s/vcs-coverage-tool" && cp covq covq.py "$dir/")
 (cd "$s/fsdb-rc" && cp fsdbrc fsdbrc.py "$dir/")

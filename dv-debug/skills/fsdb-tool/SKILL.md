@@ -129,7 +129,7 @@ A UVM error stamped `@ 1234000` was sampled just before that edge, so query
 | 0 | ok, also when nothing matched | use the output |
 | 1 | the command is written wrong | fix it as stderr says; a `try:` line is the corrected command, run it as printed |
 | 2 | a name is not in the FSDB | use a `did you mean:` name; none close: the signal was not dumped (debugging-with-waveforms `preparing-dumps.md`) |
-| 3 | KDB is unavailable | `preparing-dumps.md` |
+| 3 | no design database (slang and the KDB both unavailable) | `preparing-dumps.md` |
 | 4 | license, FSDB file or tool failure | retry once; still failing: report it, do not change the command |
 
 stderr starts with `fsdbq <cmd>: error:`; `try:` lines are complete corrected commands.

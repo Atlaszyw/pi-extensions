@@ -5,6 +5,7 @@ Q=${1:?usage: test_fsdb_tool.sh <fsdbq> <fixture_dir>}
 FIX=${2:?usage: test_fsdb_tool.sh <fsdbq> <fixture_dir> [cases_dir]}
 CASES=${3:-}
 F=$FIX/fixture.fsdb
+export FSDBQ_CACHE=$(mktemp -d)   # slang index cache of this run
 case $FIX in "$HOME"/*) FIXR=${FIX#$HOME/} ;; *) FIXR=$FIX ;; esac   # R5: $FIX as the tests' cwd ($HOME) sees it
 NFAIL=0; NPASS=0
 fail() { echo "FAIL: $1"; NFAIL=$((NFAIL+1)); }
@@ -97,11 +98,26 @@ expect_exit "drivers unknown" 2 $Q drivers $F --kdb $K fixture.nope
 expect_row "value array elem"  $'fixture.arr[1]\t4\'h2'         $Q value $F 'fixture.arr[1]' @20ns
 out=$($Q xtrace $F --kdb $K fixture.arr_out @50ns 2>/dev/null)
 printf '%s\n' "$out" | tail -1 | grep -q "^SOURCE"$'\t'"fixture.arr\[1\]" && pass || { fail "xtrace through array read"; printf '%s\n' "$out" | sed 's/^/  got:  /'; }
-# interface member driven only through a port connection: no KDB driver
-# statement, so no confident SOURCE and a hint on stderr
-$Q drivers $F --kdb $K fixture.fif.v 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "drivers empty hint"
-$Q xtrace $F --kdb $K fixture.fif.v @50ns 2>/dev/null | tail -1 | grep -q "^SOURCE?" && pass || fail "xtrace no-driver is SOURCE?"
+# interface member driven only through a port connection: slang follows the
+# port; the KDB has no driver statement for it (no SOURCE, a hint)
+D=$($Q drivers $F --kdb $K fixture.fif.v 2>/dev/null)
+printf '%s\n' "$D" | grep -qP "^port\t\S*fixture.sv:\d+\ty\tfixture.u_sub2.y$" && pass || { fail "drivers interface member through port"; printf '%s\n' "$D" | sed 's/^/  got:  /'; }
+printf '%s\n' "$D" | grep -q "fixture.sv:$LY" && pass || fail "drivers interface member reaches assign y"
+$Q xtrace $F --kdb $K fixture.fif.v @50ns 2>/dev/null | tail -1 | grep -q "^SOURCE"$'\t'"fixture.u_sub2.a_q" && pass || fail "xtrace interface member to its source"
+FSDBQ_ENGINE=kdb $Q drivers $F --kdb $K fixture.fif.v 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "kdb: drivers empty hint"
+FSDBQ_ENGINE=kdb $Q xtrace $F --kdb $K fixture.fif.v @50ns 2>/dev/null | tail -1 | grep -q "^SOURCE?" && pass || fail "kdb: xtrace no-driver is SOURCE?"
 expect_row "xtrace on clean signal" "no X on fixture.cnt at 100000ps" $Q xtrace $F --kdb $K fixture.cnt @100ns
+
+# ---- slang design database (default), the KDB optional (FSDBQ_ENGINE)
+NK=$(mktemp -d); mkdir -p $NK/simv.daidir; cp $K/vcs_rebuild $K/.elabcomCmd $NK/simv.daidir/
+$Q drivers $F --kdb $NK/simv.daidir fixture.u_sub.y 2>/dev/null | grep -q "fixture.sv:$LY" && pass || fail "slang: vcs_rebuild alone is enough (no KDB)"
+expect_exit "kdb engine needs the KDB" 3 env FSDBQ_ENGINE=kdb $Q drivers $F --kdb $NK/simv.daidir fixture.u_sub.y
+rm -rf $NK
+$Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -qF "ms <= p1 + 8'h01;" && pass || fail "slang is the default (source text)"
+FSDBQ_ENGINE=kdb $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -qF "ms <= (p1 + 'h01);" && pass || fail "FSDBQ_ENGINE=kdb uses the KDB"
+FSDBQ_SLANG=/nonexistent/slang $Q drivers $F --kdb $K fixture.ms 2>/dev/null | grep -q "^# note: slang unavailable (slang not found: /nonexistent/slang); using the KDB" && pass || fail "fallback to the KDB is noted"
+E=$($Q drivers $F --kdb /nonexistent fixture.u_sub.y 2>&1 >/dev/null)
+printf '%s\n' "$E" | grep -q "slang: no vcs_rebuild" && printf '%s\n' "$E" | grep -q "KDB: " && pass || { fail "exit 3 names both reasons"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 
 # ---- timeline/path
 L3=$(grep -n "assign p3" $FIX/fixture.sv | cut -d: -f1)
@@ -116,7 +132,8 @@ $Q path $F --kdb $K fixture.p3 2>/dev/null | grep -qP "^0\tcomb\tfixture.p3\t.*f
 $Q path $F --kdb $K fixture.p3 2>/dev/null | grep -qP "^1\treg\tfixture.p2\t.*fixture.sv:$L2\t.*\tfixture.en2" && pass || fail "path p2 reg + ctrl en2"
 expect_row "path --to"    "total register stages to fixture.p0: 2"  $Q path $F --kdb $K fixture.p3 --to fixture.p0
 timeout 60 $Q timeline $F --kdb $K fixture.cnt @100ns --clk fixture.clk >/dev/null 2>&1 && pass || fail "timeline terminates on self-loop"
-$Q timeline $F --kdb $K fixture.fif.v @50ns --clk fixture.clk 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "timeline on interface signal"
+$Q timeline $F --kdb $K fixture.fif.v @50ns --clk fixture.clk 2>/dev/null | awk -F'\t' '$3=="fixture.u_sub2.a_q"' | grep -q . && pass || fail "timeline on interface signal follows the port"
+FSDBQ_ENGINE=kdb $Q timeline $F --kdb $K fixture.fif.v @50ns --clk fixture.clk 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "kdb: timeline on interface signal"
 expect_exit "timeline no kdb" 3 $Q timeline $F --kdb /nonexistent fixture.p3 @100ns --clk fixture.clk
 expect_row "timeline --follow ctrl" $'1\tsrc\tfixture.en2\t1\t52000ps\t-5cyc\t-\t-\t-\t'"$FIXR/fixture.sv:69"$'\t-' $TL --follow fixture.en2
 [ "$($TL --follow fixture.en2 2>/dev/null | awk -F'\t' '$3=="fixture.p1"' | wc -l)" -eq 0 ] && pass || fail "timeline --follow leaves default branch"
@@ -164,7 +181,8 @@ for s in fixture.idx 'fixture.arr\[0\]' 'fixture.arr\[1\]'; do
 done
 expect_row "fanin budget" "... drivers of fixture.wide truncated after 4 signals (raise --max)" $Q fanin $F --kdb $K fixture.wide --max 1
 $Q fanin $F --kdb $K fixture.cnt 2>/dev/null | awk -F'\t' '$2=="fixture.cnt" && $4!="target"' | grep -q . && fail "fanin self-read is not a driver row" || pass
-$Q fanin $F --kdb $K fixture.fif.v 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "fanin no-driver hint"
+$Q fanin $F --kdb $K fixture.fif.v 2>/dev/null | grep -qP "^\d+ps\tfixture.u_sub2.a_q\t\S+\tdata\t" && pass || fail "fanin interface member through port"
+FSDBQ_ENGINE=kdb $Q fanin $F --kdb $K fixture.fif.v 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "kdb: fanin no-driver hint"
 expect_exit "fanin unknown" 2 $Q fanin $F --kdb $K fixture.nope
 expect_exit "fanin no kdb"  3 $Q fanin $F --kdb /nonexistent fixture.p2
 
@@ -187,21 +205,21 @@ expect_row "errors timeformat us" $'3\t1500000ps\tUVM_FATAL\tTIMEOUT\tuvm_test_t
 $Q errors $TD/mismatch.log 2>/dev/null | grep -q 'not parsed' && fail "errors summary lines are not unparsed errors" || pass
 expect_err "M11 errors missing --fsdb" 1 "fsdbq errors: error: no such FSDB: /nonexistent.fsdb" $Q errors $TD/mismatch.log --fsdb /nonexistent.fsdb
 if [ -n "$CASES" ]; then
-  expect_row "errors map value" $'out_data\ttb_top.vif.out_data\ttb_top.dut.out_data\tvalue\tkdb' $Q errors $CASES/case_7a2/run.log
-  $Q errors $CASES/case_c19/run.log 2>/dev/null | grep -qP "^out_data\ttb_top.vif.out_data\ttb_top.dut.out_data\tsrc\tkdb$" && pass || fail "errors map src"
-  $Q errors $CASES/case_f06/run.log 2>/dev/null | grep -qP "^out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tkdb$" && pass || fail "errors map offending"
+  expect_row "errors map value" $'out_data\ttb_top.vif.out_data\ttb_top.dut.out_data\tvalue\tslang' $Q errors $CASES/case_7a2/run.log
+  $Q errors $CASES/case_c19/run.log 2>/dev/null | grep -qP "^out_data\ttb_top.vif.out_data\ttb_top.dut.out_data\tsrc\tslang$" && pass || fail "errors map src"
+  $Q errors $CASES/case_f06/run.log 2>/dev/null | grep -qP "^out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tslang$" && pass || fail "errors map offending"
   expect_row "errors offending dut name" $'-\ttb_top.dut.out_valid\ttb_top.dut.out_valid\tsrc\tname' $Q errors $TD/sva_dut.log --fsdb $CASES/case_f06/novas.fsdb
-  expect_row "errors offending vif name"  $'out_ready\ttb_top.vif.out_ready\ttb_top.dut.out_ready\tsrc\tkdb' $Q errors $TD/sva_dut.log --fsdb $CASES/case_f06/novas.fsdb
+  expect_row "errors offending vif name"  $'out_ready\ttb_top.vif.out_ready\ttb_top.dut.out_ready\tsrc\tslang' $Q errors $TD/sva_dut.log --fsdb $CASES/case_f06/novas.fsdb
   expect_row "errors bound checker out_valid" $'-\ttb_top.dut.g_lane[2].u_lane.out_valid\ttb_top.dut.g_lane[2].u_lane.out_valid\tsrc\tname' $Q errors $CASES/case_5c7/run.log
   expect_row "errors bound checker out_seq"   $'-\ttb_top.dut.g_lane[2].u_lane.out_seq\ttb_top.dut.g_lane[2].u_lane.out_seq\tsrc\tname' $Q errors $CASES/case_5c7/run.log
   expect_row "errors map name fallback" $'out_data\ttb_top.vif.out_data\ttb_top.dut.out_data\tvalue\tname' $Q errors $CASES/case_7a2/run.log --kdb /nonexistent
-  $Q errors $CASES/case_f06/run.log 2>/dev/null | grep -qP "^out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tkdb$" && pass || fail "errors map offending dut_via"
+  $Q errors $CASES/case_f06/run.log 2>/dev/null | grep -qP "^out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tslang$" && pass || fail "errors map offending dut_via"
   [ "$($Q errors $CASES/case_3e1/run.log 2>/dev/null | grep -cvP '^(row\t|id\t|vif_signal\t|\(none\)$|# )|^$')" -eq 0 ] && pass || fail "errors clean log"
   # m_vif.x / cfg.vif.x handles in checker source; --tb/--vif/--dut instead of tb_top
   V7=$CASES/case_7a2/novas.fsdb
-  expect_row "errors m_vif source" $'out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tkdb' $Q errors $TD/vifsrc/run.log --fsdb $V7
-  expect_row "errors cfg.vif source" $'in_ready\ttb_top.vif.in_ready\ttb_top.dut.in_ready\tsrc\tkdb' $Q errors $TD/vifsrc/run.log --fsdb $V7
-  expect_row "errors default tb names" $'in_tag\ttb_top.vif.in_tag\ttb_top.dut.in_tag\tname\tkdb' $Q errors $TD/tbnames.log --fsdb $V7
+  expect_row "errors m_vif source" $'out_valid\ttb_top.vif.out_valid\ttb_top.dut.out_valid\tsrc\tslang' $Q errors $TD/vifsrc/run.log --fsdb $V7
+  expect_row "errors cfg.vif source" $'in_ready\ttb_top.vif.in_ready\ttb_top.dut.in_ready\tsrc\tslang' $Q errors $TD/vifsrc/run.log --fsdb $V7
+  expect_row "errors default tb names" $'in_tag\ttb_top.vif.in_tag\ttb_top.dut.in_tag\tname\tslang' $Q errors $TD/tbnames.log --fsdb $V7
   expect_row "errors --vif/--dut" $'in_tag\ttb_top.dut.in_tag\ttb_top.dut.in_tag\tname\tname' $Q errors $TD/tbnames.log --fsdb $V7 --vif tb_top.dut --dut tb_top.dut
   [ "$($Q errors $TD/tbnames.log --fsdb $V7 --tb nosuch 2>/dev/null | sed -n '/^vif_signal/,$p' | wc -l)" -eq 2 ] && pass || fail "errors --tb names the vif/dut scopes"
 fi
@@ -480,7 +498,7 @@ if [ "${FSDBQ_DAEMON:-1}" != 0 ]; then
   cmp -s $OUT/srv.txt $OUT/dir.txt && pass || fail "server output == direct output"
   ST=$($Q daemon status)
   printf '%s\n' "$ST" | grep -qx "fsdb"$'\t'"$(readlink -f $F)" && pass || fail "server keeps the FSDB open"
-  printf '%s\n' "$ST" | grep -qx "kdb"$'\t'"$(readlink -f $FIX/simv.daidir)" && pass || fail "server keeps the KDB loaded"
+  printf '%s\n' "$ST" | grep -qx "slang"$'\t'"$(readlink -f $FIX/simv.daidir)" && pass || fail "server keeps the slang index"
   P=$(printf '%s\n' "$ST" | awk '$1=="pid"{print $2}')
   $Q info $F >/dev/null 2>&1
   [ "$($Q daemon status | awk '$1=="pid"{print $2}')" = "$P" ] && pass || fail "second call reuses the server"
@@ -503,5 +521,6 @@ for mode in 1 0; do
 done
 rm -rf $OUT
 
+rm -rf "$FSDBQ_CACHE"
 echo "pass=$NPASS fail=$NFAIL"
 [ $NFAIL -eq 0 ] && echo "ALL PASS" || { echo "FAIL $NFAIL"; exit 1; }

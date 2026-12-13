@@ -79,6 +79,10 @@ module top;
 
   assign hi_out = pr.hi;                               // L:hi
   assign y2 = x[5:2];                                  // L:sel_rd
+  logic [3:0] m;
+  assign m = en ? din : w0;                            // L:mux
+  wire [3:0] wn = din ^ 4'h1;                          // L:wn
+  logic [3:0] v0 = 4'h2;
 
   task automatic chk(input logic [7:0] v);
   endtask

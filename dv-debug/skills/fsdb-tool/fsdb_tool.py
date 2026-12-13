@@ -35,6 +35,7 @@ import sys
 import traceback
 
 import fsdbq_core as core
+import slang_db
 from fsdbq_core import (  # noqa: F401
     _UNIT_FS,
     EXIT_ENV,
@@ -666,12 +667,17 @@ def _kdb_stamp(kdb, names):
         return None
 
 
-def load_kdb(a, quiet=False):
+def _daidir(a):
+    """simv.daidir: --kdb, else next to the FSDB (relative to the caller's cwd)."""
     base = os.environ.get("FSDBQ_CWD", os.getcwd())
     kdb = a.kdb or os.path.join(
         os.path.dirname(os.path.join(base, a.fsdb)), "simv.daidir"
     )
-    kdb = os.path.join(base, kdb)
+    return os.path.join(base, kdb)
+
+
+def load_kdb(a, quiet=False):
+    kdb = _daidir(a)
     key = os.path.realpath(kdb)
     names, stamp = [], None
     if os.path.isdir(kdb):
@@ -715,10 +721,137 @@ def stmt_rows(stmts):
     return rows
 
 
+# ---------------------------------------------------------------- design database
+# The tracing commands read the design's static connectivity through one of
+# two databases with the same interface: slang's index (slang_db, built from
+# the daidir's vcs_rebuild; the default) or the Verdi KDB (compiled with -kdb).
+# FSDBQ_ENGINE=auto (slang, else the KDB with a note) | slang | kdb.
+
+
+class KdbDesign(object):
+    engine = "kdb"
+
+    def drivers(self, name):
+        return stmt_rows(lang.trace_driver2(name))
+
+    def loads(self, name):
+        return stmt_rows(lang.trace_load2(name))
+
+    def nonblocking(self, row):
+        return "<=" in row[2]
+
+    def ports(self, inst):
+        """HighConn FullName -> LowConn FullName for the ports of inst."""
+        out = {}
+        L = lang.lang_l0
+        h = L.handle_by_name(inst, None)
+        if not h:
+            return out
+        it = L.iterate(L.Port, h)
+        while True:
+            p = L.scan(it)
+            if not p:
+                break
+            hi = L.handle(L.HighConn, p)
+            lo = L.handle(L.LowConn, p)
+            if not hi or not lo:
+                continue
+            a, b = L.get_str(L.FullName, hi), L.get_str(L.FullName, lo)
+            if a and b:
+                out[a] = b
+        return out
+
+
+class SlangDesign(object):
+    engine = "slang"
+
+    def __init__(self, ix):
+        self.ix = ix
+
+    def drivers(self, name):
+        return self.ix.drivers(name)
+
+    def loads(self, name):
+        return self.ix.loads(name)
+
+    def nonblocking(self, row):
+        return self.ix.nonblocking(row[1])
+
+    def ports(self, inst):
+        return self.ix.ports(inst)
+
+
+# {"slang": (key, stamp, SlangDesign)} kept across --serve commands; "cur" is
+# the design the running command loaded.
+_DESIGN = {}
+
+
+def _slang_stamp(daidir, files):
+    def mt(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return None
+    return (mt(os.path.join(daidir, "vcs_rebuild")), tuple((f, mt(f)) for f in sorted(files)))
+
+
+def _slang_design(daidir, tops):
+    key = (os.path.realpath(daidir), tuple(tops)) + tuple(
+        os.environ.get(k, "") for k in ("FSDBQ_SLANG", "FSDBQ_UVM", "FSDBQ_CACHE"))
+    hit = _DESIGN.get("slang")
+    if hit and hit[0] == key and hit[1] == _slang_stamp(daidir, hit[2].ix.files):
+        return hit[2]
+    d = SlangDesign(slang_db.load(daidir, tops))
+    _DESIGN["slang"] = (key, _slang_stamp(daidir, d.ix.files), d)
+    return d
+
+
+def load_design(a, f):
+    """The design database of this command (see FSDBQ_ENGINE above); exit 3
+    when none is available."""
+    engine = os.environ.get("FSDBQ_ENGINE", "auto")
+    daidir = _daidir(a)
+    why = None
+    if engine != "kdb":
+        try:
+            tops = [s.full_name() for s in (f.top_scope_list() or [])]
+            d = _slang_design(daidir, tops)
+            for n in d.ix.notes:
+                core.note(n)
+            _DESIGN["cur"] = d
+            return d
+        except (slang_db.SlangUnavailable, ValueError, KeyError, TypeError, OSError) as e:
+            why = str(e) if isinstance(e, slang_db.SlangUnavailable) else \
+                "slang index failed (%s: %s)" % (type(e).__name__, e)
+            if engine == "slang":
+                raise QError(EXIT_NO_DEP, "design database unavailable at %s: slang: %s" % (daidir, why))
+    try:
+        load_kdb(a)
+    except QError as e:
+        if why is None:
+            raise
+        raise QError(EXIT_NO_DEP, "design database unavailable at %s: slang: %s; KDB: %s" % (daidir, why, e.msg))
+    if why is not None:
+        core.note("slang unavailable (%s); using the KDB" % why)
+    _DESIGN["cur"] = KdbDesign()
+    return _DESIGN["cur"]
+
+
+def _design():
+    return _DESIGN["cur"]
+
+
+def _missing_note(name):
+    """slang reported errors and name is not in its index: say so once."""
+    d = _DESIGN.get("cur")
+    if isinstance(d, SlangDesign) and d.ix.errors and slang_db.base(_vec_base(name)) not in d.ix.names:
+        core.note("slang reported %d errors (first: %s)" % (len(d.ix.errors), d.ix.errors[0]))
+
+
 NO_DRV_HINT = (
-    "no driver statements for %s in KDB. If it is an interface/TB "
-    "signal wired to a DUT port, query the DUT-side port instead "
-    "(find it with `sigs <scope> --grep`).\n"
+    "no driver statements for %s in the design: a signal driven only from "
+    "the testbench (a class through a virtual interface) has none; query the "
+    "DUT-side signal instead (find it with `sigs <scope> --grep`).\n"
 )
 
 
@@ -732,14 +865,16 @@ def _rel_rows(rows):
     return [[r[0], rel_loc(r[1], _cwd())] + list(r[2:]) for r in rows]
 
 
-def _stmt_cmd(f, a, trace, last, hint):
+def _stmt_cmd(f, a, which, last, hint):
     """drivers / loads of one or more SIGs; several add a leading signal column."""
     for n in a.sigs:
         open_sig(f, n)
-    load_kdb(a)
+    d = load_design(a, f)
     rows = []
     for n in a.sigs:
-        rs = _rel_rows(stmt_rows(trace(n)))
+        rs = _rel_rows(getattr(d, which)(n))
+        if not rs:
+            _missing_note(n)
         if not rs and hint:
             core.note((NO_DRV_HINT % n).strip())
         rows += [([n] if len(a.sigs) > 1 else []) + r for r in rs]
@@ -748,11 +883,11 @@ def _stmt_cmd(f, a, trace, last, hint):
 
 
 def cmd_drivers(f, clk, a):
-    _stmt_cmd(f, a, lang.trace_driver2, "reads", True)
+    _stmt_cmd(f, a, "drivers", "reads", True)
 
 
 def cmd_loads(f, clk, a):
-    _stmt_cmd(f, a, lang.trace_load2, "drives", False)
+    _stmt_cmd(f, a, "loads", "drives", False)
 
 
 _IDX = re.compile(r"^(.*?)\[(.+)\]$")
@@ -815,7 +950,7 @@ def cmd_xtrace(f, clk, a):
     if not has_x(value_at(root, t)):
         sys.stdout.write("no X on %s at %s\n" % (a.sig, clk.text_at(t)))
         return
-    load_kdb(a)
+    d = load_design(a, f)
     chain, sources, seen = [], [], set()
 
     def visit(name, t_probe, depth):
@@ -825,8 +960,9 @@ def cmd_xtrace(f, clk, a):
         tc = last_change(resolve_sig(f, name), t_probe)
         probes = [tc] + ([tc - 1] if tc > 0 else [])
         best_loc, nxt = "", []
-        stmts = stmt_rows(lang.trace_driver2(name))
+        stmts = d.drivers(name)
         if not stmts:
+            _missing_note(name)
             core.note((NO_DRV_HINT % name).strip())
         for kind, loc, text, reads in stmts:
             if kind == "port":
@@ -871,9 +1007,8 @@ def _drv_info(name):
     statement is the first data statement with reads (else the first); the
     reads are the union over every data statement (a flop with reset + load +
     shift reads all of them); port crossings are not rows."""
-    stmts = [
-        r for r in stmt_rows(lang.trace_driver2(_vec_base(name))) if r[0] != "port"
-    ]
+    d = _design()
+    stmts = [r for r in d.drivers(_vec_base(name)) if r[0] != "port"]
     data = [r for r in stmts if r[0] == "data"]
     main = next((r for r in data if r[3]), data[0] if data else None)
     reads, ctrl = [], []
@@ -886,7 +1021,7 @@ def _drv_info(name):
             for n in _split_reads(r[3]):
                 if n not in ctrl:
                     ctrl.append(n)
-    is_reg = any("<=" in r[2] for r in data)
+    is_reg = any(d.nonblocking(r) for r in data)
     return main, reads, is_reg, ctrl, bool(stmts), data
 
 
@@ -950,9 +1085,7 @@ def _through_ports(f, name, seen):
     """A port-connected name -> the net that actually drives it (the deepest
     port crossing's source), so rows are named after real drivers."""
     while True:
-        ports = [
-            r for r in stmt_rows(lang.trace_driver2(_vec_base(name))) if r[0] == "port"
-        ]
+        ports = [r for r in _design().drivers(_vec_base(name)) if r[0] == "port"]
         via = _split_reads(ports[-1][3])[0] if ports and ports[-1][3] else None
         via = _qualify(f, via, name) if via else None
         if via is None or via == name or via in seen:
@@ -1176,7 +1309,7 @@ def _budget(a):
 
 def cmd_path(f, clk, a):
     open_sig(f, a.sig)
-    load_kdb(a)
+    load_design(a, f)
     trunc = []
     rows = walk_upstream(f, a.sig, None, a.max_stages, budget=_budget(a), trunc=trunc)
     emit(
@@ -1208,7 +1341,7 @@ def cmd_timeline(f, clk, a):
     fsdb_comment(f, clk, os.path.join(_cwd(), a.fsdb))
     core.anchor_comment(clk, t, a, " period %s" % clk.fmt(_clock_period(f, edges)))
     seen_reads = set()
-    load_kdb(a)
+    load_design(a, f)
     trunc = []
     rows = walk_upstream(
         f,
@@ -1287,9 +1420,9 @@ def cmd_fanin(f, clk, a):
     cs = _edges(f, a)
     anchor, b, e = core.times(f, clk, a, cs)
     rel = core.window_rel(clk, a, anchor, cs, b, e)
-    load_kdb(a)
+    load_design(a, f)
     net = _through_ports(f, a.sig, set())
-    stmts = [r for r in stmt_rows(lang.trace_driver2(_vec_base(net))) if r[0] != "port"]
+    stmts = [r for r in _design().drivers(_vec_base(net)) if r[0] != "port"]
     if not stmts:
         core.note((NO_DRV_HINT % net).strip())
     own = set([_vec_base(a.sig), _vec_base(net)])
@@ -1487,30 +1620,14 @@ def parse_log(lines, clk=None, unparsed=None):
 
 
 def _dut_map(f, a):
-    """HighConn FullName -> LowConn FullName for the ports of tb_top.dut, from
-    the KDB (S1). {} when the KDB or the instance is unavailable."""
+    """(HighConn FullName -> LowConn FullName for the ports of tb_top.dut,
+    the engine that gave it) from the design database (S1); ({}, None) when
+    no database or no such instance."""
     try:
-        load_kdb(a)
+        d = load_design(a, f)
     except QError:
-        return {}
-    out = {}
-    L = lang.lang_l0
-    inst = L.handle_by_name(_tb_names(a)[1], None)
-    if not inst:
-        return out
-    it = L.iterate(L.Port, inst)
-    while True:
-        p = L.scan(it)
-        if not p:
-            break
-        hi = L.handle(L.HighConn, p)
-        lo = L.handle(L.LowConn, p)
-        if not hi or not lo:
-            continue
-        h, l_ = L.get_str(L.FullName, hi), L.get_str(L.FullName, lo)
-        if h and l_:
-            out[h] = l_
-    return out
+        return {}, None
+    return d.ports(_tb_names(a)[1]), d.engine
 
 
 def _map_signals(f, clk, a, err, logdir):
@@ -1569,10 +1686,10 @@ def _map_signals(f, clk, a, err, logdir):
             v = to_int(value_at(s, max(t, 0)))
             if v is not None and v == want:
                 found[s.name] = (s.name[len(_VIF) :], "value")
-    dmap = _dut_map(f, a)
+    dmap, engine = _dut_map(f, a)
     rows = []
     for path, (vif, via) in found.items():
-        dut, dvia = dmap.get(path), "kdb"
+        dut, dvia = dmap.get(path), engine
         if dut is None:
             dut, dvia = None, "name"
             if path in scope_only:
@@ -1748,6 +1865,7 @@ class Session(object):
             waveform.close(f)
         self.fsdbs.clear()
         _KDB.clear()
+        _DESIGN.clear()
         if self.up:
             npisys.end()
             self.up = False
@@ -2089,6 +2207,7 @@ def serve(sock_path, idle, stamp):
                             "quiet_s": int(now - last),
                             "fsdbs": list(sess.fsdbs),
                             "kdb": _KDB.get("dir"),
+                            "slang": (_DESIGN.get("slang") or [[None]])[0][0],
                         },
                     )
                 elif op == "stop":

@@ -189,7 +189,10 @@ class TestIndex(unittest.TestCase):
     def test_memory(self):
         wr = self.rows("drivers", "top.mem", "data")
         self.assertEqual([r[1] for r in wr], [mark("mem_wr")])
-        self.assertEqual(set(wr[0][3].split(",")), set(["top.din", "top.wp"]))  # left index is a read
+        self.assertEqual(wr[0][3], "top.din")
+        # the written element's index is a control read of the write
+        self.assertIn(["ctrl", mark("mem_wr"), "mem[wp] <= din;", "top.wp"], self.rows("drivers", "top.mem"))
+        self.assertIn(["ctrl", mark("mem_wr"), "mem[wp] <= din;", "top.mem"], self.rows("loads", "top.wp"))
         rd = self.rows("drivers", "top.mo", "data")
         self.assertEqual(rd[0][3], "top.mem[rp]")
         self.assertIn(mark("mem_rd"), [r[1] for r in self.rows("loads", "top.mem")])
@@ -243,6 +246,13 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(j.names, self.ix.names)
         self.assertEqual(j.pruned, self.ix.pruned)
         self.assertTrue(j.nonblocking(mark("cnt_inc")))
+
+    def test_conditional_operator_reads_data_first(self):
+        self.assertEqual(self.rows("drivers", "top.m", "data")[0][3], "top.din,top.w0,top.en")
+
+    def test_initializers(self):
+        self.assertEqual([r[1] for r in self.rows("drivers", "top.wn", "data")], [mark("wn")])
+        self.assertEqual(self.rows("drivers", "top.v0"), [])  # a variable's initial value is not a driver
 
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))

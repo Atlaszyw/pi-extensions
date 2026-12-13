@@ -280,7 +280,8 @@ def daemon_cmd(args):
             ["idle", dur(quiet)],
             ["exits_in", dur(max(0, rep["idle_s"] - quiet)),
              "after %s idle; 'fsdbq daemon stop' frees the license now" % dur(rep["idle_s"])],
-            ["kdb", rep["kdb"] or "-"]]
+            ["kdb", rep["kdb"] or "-"],
+            ["slang", rep.get("slang") or "-"]]
     rows += [["fsdb", f] for f in rep["fsdbs"]] or [["fsdb", "-"]]
     for r in rows:
         print("\t".join(str(c) for c in r))

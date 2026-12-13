@@ -317,6 +317,8 @@ class _Builder(object):
             return self.reads(b, out, side)
         if k == "MemberAccess":
             return self.reads(e.get("value"), out, side)
+        if k == "ConditionalOp":  # as the KDB lists them: both data arms, then the condition
+            return self.reads([e.get("left"), e.get("right"), e.get("conditions")], out, side)
         for key, v in e.items():
             if isinstance(v, (dict, list)) and key != "type":
                 self.reads(v, out, side)
@@ -347,7 +349,8 @@ class _Builder(object):
         rs = self.reads(right, [], side)
         if compound:
             rs = ts + [r for r in rs if r not in ts]
-        rs += [x for x in lsel if x not in rs]   # the written element's index is a read
+        if lsel:  # the written element's index: a control read of this write
+            ctrl = ctrl + [("ctrl", loc, text, ",".join(lsel), tuple(lsel))]
         if nb:
             self.ix._nb.add(loc)
         csv = ",".join(rs)
@@ -467,7 +470,8 @@ class _Builder(object):
             a = n.get("assignment") or {}
             self.assign(a.get("left"), a.get("right"), [], [], "assign " + self.text(a), self.loc(a))
             return
-        if k in _SIGNALS and isinstance(n.get("initializer"), dict):
+        if k == "Net" and isinstance(n.get("initializer"), dict):  # wire w = e; (a variable's
+            # initial value is not a driver: the KDB does not list it either)
             t = self.path.get(str(n.get("addr")))
             if t:
                 self.assign({"kind": "NamedValue", "symbol": "%s %s" % (n["addr"], n["name"])},

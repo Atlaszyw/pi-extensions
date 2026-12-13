@@ -20,7 +20,7 @@ import traceback
 EXIT_OK = 0  # success, also when nothing matched
 EXIT_USAGE = 1  # the command is written wrong: fix it as stderr says
 EXIT_NOT_FOUND = 2  # a name is not in the FSDB
-EXIT_NO_DEP = 3  # KDB unavailable (objq: the fsdbobj helper)
+EXIT_NO_DEP = 3  # no design database: slang and the KDB (objq: the fsdbobj helper)
 EXIT_ENV = 4  # license, FSDB file, server or internal failure
 EXIT_UNRESOLVED = 5  # rc_verify only: names Verdi could not resolve
 
@@ -37,7 +37,7 @@ EXIT_DOC = [
         "use a `did you mean:` name; none close: the signal was not dumped "
         "(debugging-with-waveforms `preparing-dumps.md`)",
     ),
-    (3, "KDB is unavailable", "`preparing-dumps.md`"),
+    (3, "no design database (slang and the KDB both unavailable)", "`preparing-dumps.md`"),
     (
         4,
         "license, FSDB file or tool failure",
