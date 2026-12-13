@@ -79,16 +79,16 @@ dv-tools/
 
 - **名字**：server 名 `dv-tools`，启动脚本 `dv-tools-mcp`。
 - **环境变量**：`DV_TOOLS_OUT`、`DV_TOOLS_TOOL_DIR`、`DV_TOOLS_PROGRESS`、`DV_TOOLS_PYTHON`、`DV_TOOLS_MCP=0` 替代原来的 `DV_DEBUG_*`。旧名仍然认：新名没设时读旧名，这样已有配置不会坏。
-- **mcp.json 覆盖**：pi 本身就让 mcp.json 里同名（`dv-tools`）的条目覆盖扩展注册的 server，例如经 ssh 在别的机器上跑 server。扩展不解析 mcp.json，不处理旧名 `dv-debug`。已有的 `dv-debug` 条目指向的 `dv-debug/mcp/dv-debug-mcp` 会被删掉，所以 `docs/deploy.md` 和 README 写一段迁移说明：把条目改名为 `dv-tools`，路径改为 `dv-tools/mcp/dv-tools-mcp`。（是否保留一个转发用的旧启动脚本，见文末"待用户决定"。）
+- **mcp.json 覆盖**：pi 本身就让 mcp.json 里同名（`dv-tools`）的条目覆盖扩展注册的 server，例如经 ssh 在别的机器上跑 server。扩展不解析 mcp.json，不处理旧名 `dv-debug`。已有的 `dv-debug` 条目指向的 `dv-debug/mcp/dv-debug-mcp` 会被删掉，所以 `docs/deploy.md` 和 README 写一段迁移说明：把条目改名为 `dv-tools`，路径改为 `dv-tools/mcp/dv-tools-mcp`。不保留转发用的旧启动脚本（用户确认没有这样的配置）。
 - **新增 `rtl_*` 工具**：每个 rtlq 命令一个，共 12 个，即 `rtl_tree`、`rtl_ports`、`rtl_params`、`rtl_signals`、`rtl_procs`、`rtl_drivers`、`rtl_loads`、`rtl_depends`、`rtl_fsm`、`rtl_clocks`、`rtl_cdc`、`rtl_uninit`。
   - 参数为 `cwd`、`sources`（源参数列表）、`cmd`（整条编译命令）、命令自己的名字参数和选项。
   - 参数从 rtlq 的命令行定义生成，和现有工具一样。rtlq 要补一个 argparse 风格的参数描述，或者由 MCP 侧按 `rtlq.USAGE` 和 `_ARITY` 生成，由实现者决定。
-  - 工具总数从 38 增加到 50。
+  - 工具总数从 39 增加到 51（39 个里包含 covq-stale-waivers 带来的 `cov_remap`）。
 - **说明要自足**：
   - server 的 `instructions` 和每个工具的说明都只用工具自己的概念：FSDB、信号名写法、时间写法、`@T`、`--clk`、退出码、`# note:` 行。
   - 最常用的规则写进 server 说明：时间带单位；名字用全层次名；输出是 TSV，开头可能有 `# note:` 行；退出码 2 表示名字不对，3 表示没有设计库或许可证。
   - 不再要求"先读 skill"。改成一句：在 pi 里装了 dv-debug skill 时，那里有调试流程。
-- **测试**：`test_dv_tools_mcp.py` 由 `test_dv_debug_mcp.py` 搬来，期望 50 个工具；新增 rtl 工具的调用测试，对比结果和命令行一致。另加一个测试：server 说明和工具说明里不出现 "skill"，那一句指路的话除外。
+- **测试**：`test_dv_tools_mcp.py` 由 `test_dv_debug_mcp.py` 搬来，期望 51 个工具；新增 rtl 工具的调用测试，对比结果和命令行一致。另加一个测试：server 说明和工具说明里不出现 "skill"，那一句指路的话除外。
 
 ### 4. skill 怎么找到工具
 
@@ -133,7 +133,7 @@ dv-tools/
 - 本机：所有搬过去的测试在新位置通过，包括 slang_db、rtlq、fsdbq_core、MCP、objq、covq、fsdbrc 的单元测试；dv-debug 的文档测试从新位置读工具源码也通过；chkgen、vplan-tools、scan-rtl、dvmas、stimplan、rampup 套件和搬家前结果相同（原有的 test_schema、test_rampup 失败数不变）。
 - THU：fsdbq 403 条加一致性对比、covq 160 条、objq 163 条，在新目录结构下通过。
 - MCP 独立可用：
-  - 在一个只有 dv-tools 的临时 pi 环境里，或者直接用 stdio 测试，启动 server、列出 50 个工具、调用 `rtl_tree` 和 `fsdb_info` 都成功；
+  - 在一个只有 dv-tools 的临时 pi 环境里，或者直接用 stdio 测试，启动 server、列出 51 个工具、调用 `rtl_tree` 和 `fsdb_info` 都成功；
   - 在 Claude Code 里运行 `setup-claude.sh` 后，做一次手工验收并记录结果：通过 MCP 调用一次 `rtl_tree`；在 bash 里经链接的 skill 用命令行跑一次，例如 `fsdbq info` 和 `rtlq tree`。
 - 搬家前后对比 `git ls-files`：每个文件要么在新位置，要么是有意删除（MCP 和扩展的旧位置、rtlq 副本、sync-rtlq.sh），没有文件丢失。
 
@@ -144,10 +144,7 @@ dv-tools/
 - bin/ 里的启动脚本是符号链接还是小 shell 脚本：考虑 Windows 和 git 的符号链接处理，倾向小 shell 脚本。
 - 每次搬家提交的拆分方式：先 `git mv`，再改路径，以便 git 跟踪文件历史。
 
-## 待用户决定
+## 用户的决定
 
-1. **以哪个分支为基础。** `worktree-objq-split`（PR #4）比 main 多 54 个提交，main 也已经有它没有的 7 个提交（personalize）。`worktree-covq-stale-waivers` 有 10 个提交没进任何地方，内容是新增 `cov_remap`，工具数变成 51，几乎改到了这次要搬的每个 covq 和 MCP 文件。三种顺序：
-   - 先把 PR #4 和 covq-stale-waivers 都并进 main，再从 main 拆分（推荐，搬家只做一次，不用跨 `git mv` 变基）；
-   - 在当前分支上直接拆分，covq-stale-waivers 以后再跨搬家变基；
-   - 其他顺序。
-2. **Mac 或服务器上是否有名为 `dv-debug` 的 MCP 配置。** 有的话，是保留一个转发用的 `dv-debug/mcp/dv-debug-mcp`（dv-debug 包里多留一个小文件），还是只写迁移说明、到时候手动改。
+1. **先合进 main，再拆分**：PR #4 和 covq-stale-waivers 都并进 main 以后，从 main 开始拆。这样搬家只做一次；工具数从 39 开始算（38 个加上 `cov_remap`），加上 12 个 `rtl_*`，一共 51 个。`cov_remap` 的说明也要改成不读 skill 也能用对。
+2. **Mac 和服务器上都没有名为 `dv-debug` 的 MCP 配置**：不保留转发用的旧启动脚本，只写迁移说明。
