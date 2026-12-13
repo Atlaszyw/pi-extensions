@@ -36,14 +36,16 @@ $RQ tree $SRC       # the tops and every instance under them
 Sources are files, directories (every `.v`/`.sv` under them), `-f` lists, `+incdir+`,
 `+define+`, or a whole compile command (`--cmd`). Names are full hierarchical names
 (`foo_arb.u_fifo.wr_ptr`); a name that is unique under a top also works without it. The index is
-cached, so the second question costs nothing. `# note: N slang error(s) (first: …)` means part of
-the design did not compile — usually a package or include not in the sources: add it, the rest of
-the answers stay right meanwhile.
+cached, so the second question costs nothing. Read the `# note:` lines: `slang error(s)` means a
+package, include or macro is missing from the sources (statements using it are kept, what it
+stands for is unknown), `modules not in the sources` means those instances are empty (signals
+wired to them show writer `?`). Add the missing files before trusting a "never written" or a
+missing state machine.
 
 ## Ports, parameters, hierarchy (Phase 1 §1, §2)
 
 ```bash
-$RQ tree <top> $SRC              # instance, module, file:line — generate blocks show as g[0]
+$RQ tree <top> $SRC              # instance, module, file:line — instances in generate blocks show as g[0].u
 $RQ ports <top> $SRC             # port, dir, width, type, connected (the parent's signal), file:line
 $RQ params <top> $SRC            # param, value (elaborated), parameter|localparam, file:line
 ```
@@ -55,14 +57,15 @@ unpacked array of 4 elements of 8 bits.
 ## Signal catalog (Phase 4 Pass 1)
 
 ```bash
-$RQ signals <inst> $SRC                   # every signal of the instance
+$RQ signals <inst> $SRC                   # every signal of the instance, its generate blocks included
 $RQ signals <inst> --match 'ptr|cnt' $SRC # a subset by name
 ```
 
 The `writer` column classifies each signal: `ff@posedge clk` (a register), `comb`, `assign`,
 `latch`, `init` (only an initial value), `port` (driven only through a port), `multi` (written by
-more than one process — a multi-driver candidate), `-` (never written — a DEAD or tie-off
-candidate). Width `?` means slang could not size the type; read the declaration.
+more than one process — a multi-driver candidate), `?` (wired to a module not in the sources),
+`-` (never written — a DEAD or tie-off candidate, once no module is missing). Width `?` means
+slang could not size the type; read the declaration.
 
 ## always blocks, state machines (Phase 1 §4/§6, Phase 4 Pass 2)
 
@@ -82,7 +85,7 @@ not appear; find those with `grep -n 'case\s*('`.
 ```bash
 $RQ clocks $SRC           # each clock traced to its source net, edges, register count, resets
 $RQ cdc $SRC              # register of one domain read in another: read_at, sync = 2-flop or -
-$RQ uninit $SRC           # registers with no reset value: not-reset / no-reset
+$RQ uninit $SRC           # registers with no reset value: not-reset / no-reset / unknown (read it)
 ```
 
 ## Data flow and dependencies (Phase 3 handshakes, Phase 4 Pass 3f)
@@ -111,6 +114,6 @@ or read the `params` value they are built from.
 | Ramp-up phase | rtlq output feeds |
 |---|---|
 | Phase 1 (structural topology) | `tree`, `ports`, `params`, `procs`, `fsm`, `clocks` |
-| Phase 2 (patterns) | `cdc` (synchronizer chains), `uninit`, `fsm` (encodings, closed or not) |
+| Phase 2 (patterns) | `cdc` (synchronizer chains), `uninit`, `fsm` (states, closed or not) |
 | Phase 3 (behavior) | `depends`, `drivers`, `loads` for handshake and backpressure claims |
 | Phase 4 (audit) | Pass 1 `signals` (COVERED/GAP/DEAD), Pass 2 `procs`, Pass 3f `depends` |

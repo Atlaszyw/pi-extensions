@@ -26,8 +26,9 @@ with `[slang]` and says what slang found:
 
 `fallback`, `error` and `timing` stay grep: they read text and comments. When slang cannot
 index the sources, `auto` says so on stderr and runs every class by grep (`--engine=grep` forces
-that; `--engine=slang` exits 3 instead). slang errors (a missing package) are noted on stderr:
-the slang classes then cover the parts that compiled. For questions beyond the seven classes —
+that; `--engine=slang` exits 3 instead). slang errors (a missing package, include or macro) are
+noted on stderr: statements that use the missing name are still scanned, but add the missing
+files before trusting what the slang classes leave out. For questions beyond the seven classes —
 ports, widths, drivers and loads, combinational dependencies — use `rtlq/rtlq.py` in this skill's
 directory (`rtlq/rtlq.md`).
 

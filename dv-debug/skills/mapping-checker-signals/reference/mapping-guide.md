@@ -219,7 +219,7 @@ $W pending --dir=$D --as-stage=2 --chk=<Chk_ID> --ref='<Spec_Ref>' --question='"
 | `s2/no-signal` | ERROR | `dut_path.Scope.Signal` 不在 slang 按 `build.compile` 编出的设计里 | 消息给出同名信号所在的 Scope：按它改 Scope，或换成真实信号名（`rtlq signals`） |
 | `s2/width` | ERROR | Width 与 RTL 声明不符：位切片按切片宽度，unpacked 数组按 `元素位宽x个数` | 照消息里的位宽改 |
 | `s2/evidence-unrelated` | WARN | Evidence 那一行既不声明、驱动、读取，也不连接这个信号 | 换成驱动、读出或声明行（`rtlq drivers`/`loads`）；摊平行这类例外在报告中说明 |
-| `s2/slang-skipped` | WARN | 没能对照设计检查：没有 slang、env.toml 还没写好、或 `build.compile` 编不出 `dut_path` | 报告中写明原因；env.toml 写好后重跑 lint |
+| `s2/slang-skipped` | WARN | 没能对照设计检查：没有 slang、env.toml 还没写好、`build.compile` 编不出 `dut_path`、slang 在 RTL 文件里报错（常见是只在远程机器上存在的 include 目录）、编译命令里有 slang 不能套用的选项（`-pvalue+…`），或信号在一个 slang 没有源码的模块实例里 | 报告中写明原因；能补的（env.toml、缺的文件）补上后重跑 lint |
 | `s1/pending-missing` | ERROR | 行设了 `Status=pending` 却没有登记 | 运行 `pending` 子命令登记 |
 | `ext/external-write` | ERROR | 有 CSV 被命令以外的方式改过 | 你不能直接改 CSV；在报告中说明，不要自己 rehash |
 

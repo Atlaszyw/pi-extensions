@@ -122,6 +122,26 @@ class TestSlang(ScanCase):
         self.assertTrue(self.hits("--engine=slang", "--kinds=fsm", "-f", f))
         self.assertTrue(self.hits("--engine=slang", "--kinds=fsm", "testdata/scan"))
 
+    def test_statements_slang_could_not_fully_compile_are_kept(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        shutil.copy(os.path.join(HERE, "testdata", "scan", "err.sv.txt"), os.path.join(tmp, "err.sv"))
+        rc, out, err = scan("--engine=slang", "--kinds=uninit-q", os.path.join(tmp, "err.sv"))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("err.busy_q not-reset", out)    # in a process that also uses a missing package's name
+        self.assertIn("slang reported", err)
+
+    def test_symlinked_directories_are_followed(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real = os.path.join(tmp, "real")
+        os.makedirs(real)
+        shutil.copy(os.path.join(HERE, D), os.path.join(real, "design.sv"))
+        os.makedirs(os.path.join(tmp, "rtl"))
+        os.symlink(real, os.path.join(tmp, "rtl", "ip"))
+        for engine in ("slang", "grep"):
+            self.assertTrue(self.hits("--engine=" + engine, "--kinds=fsm", os.path.join(tmp, "rtl")), engine)
+
 
 if __name__ == "__main__":
     unittest.main()

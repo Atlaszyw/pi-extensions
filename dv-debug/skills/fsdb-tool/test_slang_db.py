@@ -841,5 +841,63 @@ class TestSources(TempDir):
         self.assertEqual(ix.drivers("top.u_core.rdy")[0][1].rsplit("/", 1)[-1], "core.sv:20")
 
 
+FIX = os.path.join(HERE, "testdata", "slang", "rtl_fix")
+ERR = os.path.join(HERE, "testdata", "slang", "rtl_err")
+
+
+@unittest.skipUnless(S.find_slang(), "slang not installed")
+class TestWave2ReviewFixes(TempDir):
+    def setUp(self):
+        TempDir.setUp(self)
+        os.environ["FSDBQ_CACHE"] = os.path.join(self.tmp, "cache")
+        self.ix = S.load_sources([FIX], HERE)
+
+    def test_typedef_array_widths(self):
+        d = self.ix.decl
+        self.assertEqual((d("fix.reqs")["width"], d("fix.reqs")["elem"]), (44, 11))     # req_t [3:0]
+        self.assertEqual((d("fix.w_q")["width"], d("fix.w_q")["elem"]), (32, 8))        # byte_t [3:0] via word_t
+        self.assertEqual((d("fix.mem_q")["width"], d("fix.mem_q")["unpacked"]), (8, "x4"))  # mem_t [4]
+        self.assertEqual((d("fix.ee")["width"], d("fix.ee")["elem"]), (4, 2))           # e_t [1:0]
+        self.assertEqual((d("fix.d")["width"], d("fix.d")["elem"]), (1, 1))
+        self.assertEqual(d("fix.arr")["elem"], 1)
+
+    def test_tb_force_keeps_the_dut_clock(self):
+        self.assertEqual(self.ix.clock("tbf.u_c.cnt_q"), ("posedge", "tbf.u_c.clk"))
+
+    def test_generate_block_signals_belong_to_the_instance(self):
+        self.assertIn("fix.g_lane[0].r", self.ix.declared("fix"))
+        self.assertIn("fix.g_lane[1]", self.ix.scopes())
+
+    def test_failed_statements_are_recovered(self):
+        ix = S.load_sources([ERR], HERE)
+        self.assertTrue(ix.errors)
+        self.assertEqual(ix.clock("err.busy_q"), ("posedge", "err.clk"))
+
+    def test_unknown_modules_are_recorded(self):
+        ix = S.load_sources([ERR], HERE)
+        self.assertEqual([u[:2] for u in ix.unknown_modules()], [("err.u_ip", "ip_core")])
+        self.assertIn("err.q", ix.unknown_connected())
+
+    def test_nested_filelist_change_invalidates(self):
+        a, b = os.path.join(self.tmp, "a.f"), os.path.join(self.tmp, "b.f")
+        x, y = os.path.join(self.tmp, "x.sv"), os.path.join(self.tmp, "y.sv")
+        write(x, "module x; endmodule\n")
+        write(y, "module y; endmodule\n")
+        write(a, "-f %s\n" % b)
+        write(b, "%s\n" % x)
+        self.assertEqual(S.load_sources(["-f", a], self.tmp).tops(), ["x"])
+        t = os.path.getmtime(b) + 10
+        write(b, "%s\n%s\n" % (x, y))
+        os.utime(b, (t, t))
+        self.assertEqual(S.load_sources(["-f", a], self.tmp).tops(), ["x", "y"])
+
+    def test_xrun_options_and_dropped_design_options(self):
+        cmd = "xrun -sv -incdir %s/inc -define FOO %s/pkg.sv %s/core.sv" % (RTL, RTL, RTL)
+        self.assertIn("+incdir+%s/inc" % RTL, S.source_args([cmd], HERE))
+        self.assertIn("+define+FOO", S.source_args([cmd], HERE))
+        self.assertEqual(S.design_options(["vcs -sverilog -pvalue+top.W=4 a.sv"], HERE), ["-pvalue+top.W=4"])
+        self.assertEqual(S.design_options([RTL], HERE), [])
+
+
 if __name__ == "__main__":
     unittest.main()

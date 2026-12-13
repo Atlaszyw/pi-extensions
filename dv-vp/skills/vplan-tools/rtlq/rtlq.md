@@ -33,10 +33,18 @@ under each top (`u_core.busy_q`), then as the one name ending with it; a `# note
 resolved to.
 
 **Output** is a header line and tab-separated rows; an empty cell is `-`, no row is `(none)`,
-rows past `--max` (default 200, `0` = all) become `... N more`. `# note:` lines come first:
-`# note: <N> slang error(s) (first: …)` means the design did not fully compile (a missing package
-or include): answers about the parts that compiled are still right. `file:line` is relative to
-the directory rtlq runs in.
+rows past `--max` (default 200, `0` = all) become `... N more`. `file:line` is relative to the
+directory rtlq runs in. `# note:` lines come first and say where the answers are incomplete:
+
+- `# note: <N> slang error(s) (first: …)`: something did not compile, usually a package, include
+  or macro missing from the sources. Statements that use such a name are kept, but what the name
+  stands for is unknown (a missing constant, a type with no width). Add the missing file.
+- `# note: <N> instance(s) of modules not in the sources (first: …)`: nothing inside those
+  instances is indexed; a signal wired to one of their ports shows writer `?` (it may be driven
+  there). Add the module's file.
+- `# note: slang cannot apply <options>: …`: an option of the compile command that changes the
+  design but that slang does not take (a `-pvalue+` parameter override); parameter values, and
+  widths built from them, may differ from the simulation.
 
 **Exit status:** 0 ok; 1 usage (unknown command, missing argument, no sources); 2 a name not in
 the design (stderr lists candidates with the same last part); 3 slang not found or no AST.
@@ -45,8 +53,9 @@ The examples below run in `dv-debug/skills/fsdb-tool` on its test designs.
 
 ## Structure
 
-`tree [INST] [--depth N]` — instances (generate blocks and instance arrays included), their
-module, where they are instantiated. `--depth 1` stops one instance level below INST (or the tops).
+`tree [INST] [--depth N]` — instances, including those inside generate blocks (`g_lane[0].u`)
+and instance arrays (`u_arr[1]`), their module, where they are instantiated. `--depth 1` stops one
+instance level below INST (or the tops).
 
 ```
 $ rtlq tree testdata/slang/rtl
@@ -82,11 +91,13 @@ W	8	parameter	testdata/slang/rtl/core.sv:6
 LW	3	localparam	testdata/slang/rtl/core.sv:6
 ```
 
-`signals INST [--match RE]` — every signal declared in the instance, with its kind
-(`in` `out` `inout` `var` `net`), width (`?` when the type cannot be sized), and **writer**:
-`ff@<edge> <clock>` (a clocked process), `comb` (always_comb / always @*), `assign`, `latch`,
-`init` (only an initial value or initial block), `task`, `port` (driven only through a port),
-`multi` (written by more than one process), `-` (never written).
+`signals INST [--match RE]` — every signal declared in the instance, its generate blocks
+included (`g_lane[0].r`; INST may also be a generate block), with its kind (`in` `out` `inout`
+`var` `net`), width (typedefs resolved; `8x4` = unpacked array of 4; `?` when the type cannot be
+sized), and **writer**: `ff@<edge> <clock>` (a clocked process), `comb` (always_comb / always @*),
+`assign`, `latch`, `init` (only an initial value or initial block), `task`, `port` (driven only
+through a port), `multi` (written by more than one process), `?` (wired to a module that is not
+in the sources), `-` (never written).
 
 ```
 $ rtlq signals top.u_core testdata/slang/rtl
@@ -166,8 +177,9 @@ S_END	S_IDLE	-	testdata/slang/rtl_cdc/cdc.sv:43
 default	S_IDLE	-	testdata/slang/rtl_cdc/cdc.sv:44
 ```
 
-`clocks [INST]` — clock domains: each clock traced up through ports and plain `assign c = clk;`
-to its source, its edges, how many registers it clocks, their resets, the first process.
+`clocks [INST]` — clock domains: each clock traced up through ports, buffers (`assign c = clk;`)
+and gates (`clk & en`, an ICG's `clk & en_l`: the one input named like a clock is followed) to its
+source, its edges, how many registers it clocks, their resets, the first process.
 
 ```
 $ rtlq clocks testdata/slang/rtl_cdc
@@ -177,7 +189,8 @@ top.clk_b	posedge	7	top.rst_n	testdata/slang/rtl_cdc/cdc.sv:6
 ```
 
 `cdc [INST]` — clock-domain crossings: a register of one domain read, directly or through
-combinational logic and ports, by a register of another domain. `signal` is what the reading
+combinational logic (assign, always_comb, conditions in them) and ports, by a register of another
+domain. `signal` is what the reading
 statement reads, `read_at` that statement. `sync` is `2-flop` when the reader copies it
 unchanged and is itself only copied by a register of its own domain; `-` otherwise (a bus read
 straight across, logic before the flop). Clock and reset reads are not crossings. A divided
@@ -195,7 +208,9 @@ top.u_s.d	top.clk_a	top.clk_b	testdata/slang/rtl_cdc/cdc.sv:11	2-flop
 
 `uninit [INST]` — registers with no reset value: `not-reset` (written in a process with a reset
 event, but never in its reset branch), `no-reset` (written by a clocked process without a reset
-event — often a datapath register on purpose).
+event — often a datapath register on purpose), `unknown` (the reset test is a form rtlq does not
+evaluate: read the process). The reset branch is found by evaluating the first `if` with the
+reset at its active level (`negedge` → 0): `!rst_n`, `~rst_n`, `rst_n == 0`, `!rst_n || clr`, …
 
 ```
 $ rtlq uninit testdata/slang/rtl_cdc

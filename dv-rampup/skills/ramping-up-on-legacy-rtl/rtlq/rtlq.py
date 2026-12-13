@@ -78,9 +78,10 @@ def resolve(ix, name, kinds=("signal", "instance")):
     indexed name ending in '.' + name. Raises NotFound with same-leaf
     candidates when there is none or more than one."""
     insts = ix.instances()
+    gens = ix.scopes()
 
     def hit(n):
-        if "instance" in kinds and n in insts:
+        if "instance" in kinds and (n in insts or n in gens):
             return n
         if "signal" in kinds:
             return ix.known(n) if n in ix.names or ix.known(n) else None
@@ -91,7 +92,7 @@ def resolve(ix, name, kinds=("signal", "instance")):
         return h
     hits = sorted(set(x for x in (hit(t + "." + name) for t in ix.tops()) if x))
     if not hits:
-        pool = (list(ix.names) if "signal" in kinds else []) + (list(insts) if "instance" in kinds else [])
+        pool = (list(ix.names) if "signal" in kinds else []) + (list(insts) + list(gens) if "instance" in kinds else [])
         hits = sorted(n for n in pool if n.endswith("." + name))
     if len(hits) == 1:
         return hits[0]
@@ -177,7 +178,8 @@ def rows_params(ix, inst=None):
 def writer(ix, n, inst):
     """How the signal n is written: ff@<edge> <clock>, ff, comb, latch,
     assign, init, task, port (only through a port), multi (by more than one
-    process), '-' (never written)."""
+    process), ? (wired to a module that is not in the sources, which may
+    drive it), '-' (never written)."""
     rows = ix.own_drivers(n)
     procs = []
     for r in rows:
@@ -188,6 +190,8 @@ def writer(ix, n, inst):
     if len(set(p[1] for p in procs)) > 1:
         return "multi"
     if not procs:
+        if n in ix.unknown_connected():
+            return "?"
         return "port" if any(r[0] == "port" for r in rows) else "-"
     k = procs[0][0]
     c = ix.clock(n)
@@ -218,13 +222,16 @@ def rows_procs(ix, inst):
             p = ix.proc(r[1]) if r[0] == "data" else None
             if not p:
                 continue
-            e = procs.setdefault(p[1], [p[0], ix.writer_scope(n), set()])
+            e = procs.setdefault(p[1], [p[0], [], set()])
+            e[1] += [x for x in ix.writer_scopes(n) if x not in e[1]]
             e[2].add(short(n, inst))
     out = []
     for pid in sorted(procs, key=_loc_key):
-        kind, scope, writes = procs[pid]
-        c = ix.proc_clock(scope, pid)
-        rst = ix.proc_reset(scope, pid)
+        kind, scopes, writes = procs[pid]
+        c = rst = None
+        for sc in scopes:
+            c = c or ix.proc_clock(sc, pid)
+            rst = rst or ix.proc_reset(sc, pid)
         out.append((pid, kind, "%s %s" % (c[0], short(c[1], inst)) if c else None,
                     short(rst, inst) if rst else None, ",".join(sorted(writes))))
     return out
@@ -305,13 +312,20 @@ def clock_source(ix, sig):
         ports = [r for r in rows if r[0] == "port" and r[3]]
         if not data and len(ports) == 1:
             n = S.base(ports[0][3])
-        elif (len(data) == 1 and not ports and (ix.proc(data[0][1]) or ("",))[0] == "assign"
-              and re.match(r"^assign\s+[\w.]+\s*=\s*[\w.]+\s*;?$", data[0][2])
-              and len([x for x in data[0][3].split(",") if x]) == 1):
-            n = S.base(data[0][3])
+        elif len(data) == 1 and not ports and (ix.proc(data[0][1]) or ("",))[0] in ("assign", "always_comb", "always"):
+            reads = [S.base(x) for x in data[0][3].split(",") if x]
+            # a buffer (assign c = clk;) or a gate (clk & en, an ICG's clk & en_latched): the one
+            # read named like a clock is the source; anything else ends the trace
+            clk = [x for x in reads if len(reads) == 1 or _CLOCKISH.search(x.rsplit(".", 1)[-1])]
+            if len(clk) != 1:
+                return n
+            n = clk[0]
         else:
             return n
     return n
+
+
+_CLOCKISH = re.compile(r"clk|clock", re.I)
 
 
 def registers(ix, inst=None):
@@ -396,7 +410,7 @@ def rows_cdc(ix, inst=None):
                 for t in [S.base(x) for x in r[3].split(",") if x]:
                     c = ix.clock(t)
                     if c is None:
-                        if r[0] in ("data", "port") and t not in visited:
+                        if r[0] in ("data", "port", "ctrl") and t not in visited:
                             visited.add(t)
                             todo.append(t)
                         continue
@@ -414,19 +428,50 @@ def rows_cdc(ix, inst=None):
     return sorted(out, key=lambda x: (x[0], _loc_key(x[3])))
 
 
-_NEG = re.compile(r"^\s*!\s*\((.*)\)\s*$")
+def _split_top(c, op):
+    """c split at op ('||' or '&&') outside parentheses."""
+    parts, depth, cur, i = [], 0, "", 0
+    while i < len(c):
+        ch = c[i]
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and c.startswith(op, i):
+            parts.append(cur)
+            cur, i = "", i + len(op)
+            continue
+        cur += ch
+        i += 1
+    return parts + [cur]
+
+
+def _wrapped(c):
+    """The inside of c when one pair of parentheses encloses all of it, else None."""
+    if not (c.startswith("(") and c.endswith(")")):
+        return None
+    depth = 0
+    for i, ch in enumerate(c):
+        depth += (ch == "(") - (ch == ")")
+        if depth == 0 and i < len(c) - 1:
+            return None
+    return c[1:-1].strip()
 
 
 def _holds(cond, leaf, active):
     """Whether cond is true when the reset leaf is at its active level
-    (0 or 1): forms x, !x, ~x, x == C, x != C, !( ... ); None otherwise."""
+    (0 or 1): forms x, !x, ~x, x == C, x != C, !( ... ), and || / && of
+    them (other terms unknown); None when it cannot be told."""
     c = cond.strip()
-    m = _NEG.match(c)
-    if m:
-        v = _holds(m.group(1), leaf, active)
+    while _wrapped(c) is not None:
+        c = _wrapped(c)
+    for op, anyv in (("||", True), ("&&", False)):
+        parts = _split_top(c, op)
+        if len(parts) > 1:
+            vs = [_holds(x, leaf, active) for x in parts]
+            if anyv in vs:
+                return anyv
+            return (not anyv) if all(v == (not anyv) for v in vs) else None
+    if c[:1] in ("!", "~") and _wrapped(c[1:].strip()) is not None:
+        v = _holds(c[1:].strip(), leaf, active)
         return None if v is None else not v
-    while c.startswith("(") and c.endswith(")"):
-        c = c[1:-1].strip()
     if c == leaf:
         return active == 1
     if re.match(r"^[!~]\s*%s$" % re.escape(leaf), c):
@@ -440,8 +485,10 @@ def _holds(cond, leaf, active):
 
 def rows_uninit(ix, inst=None):
     """Registers never given a value in their process's reset branch
-    (not-reset) or written by a clocked process with no reset event
-    (no-reset): [(register, clock, reset, status, first write)]."""
+    (not-reset), written by a clocked process with no reset event
+    (no-reset), or whose reset branch could not be told (unknown: the
+    reset test is a form it does not evaluate): [(register, clock, reset,
+    status, first write)]."""
     out = []
     for n in registers(ix, inst):
         rows = [r for r in ix.own_drivers(n) if r[0] == "data"]
@@ -453,8 +500,13 @@ def rows_uninit(ix, inst=None):
             continue
         active = 0 if ix.reset_edge(n) == "negedge" else 1
         leaf = rst.rsplit(".", 1)[-1]
-        if not any(ix.conditions(r[1]) and _holds(ix.conditions(r[1])[0], leaf, active) for r in rows):
-            out.append((n, clk, rst, "not-reset", first))
+        verdicts = []
+        for r in rows:
+            conds = ix.stmt_conditions(r[1], r[2])
+            verdicts.append(_holds(conds[0], leaf, active) if conds else False)
+        if True in verdicts:
+            continue
+        out.append((n, clk, rst, "unknown" if None in verdicts else "not-reset", first))
     return out
 
 
@@ -543,11 +595,20 @@ def emit(out, header, rows, max_rows, cwd, empty="(none)"):
         out.write(empty + "\n")
 
 
-def run(cmd, args, opt, ix, out):
+def run(cmd, args, opt, ix, out, dropped=()):
     notes = []
     if ix.errors:
-        notes.append("%d slang error(s) (first: %s): the design may be incomplete"
+        notes.append("%d slang error(s) (first: %s): what uses a name slang could not resolve "
+                     "(a missing package, include or macro) is missing or partial"
                      % (len(ix.errors), ix.errors[0]))
+    unk = ix.unknown_modules()
+    if unk:
+        notes.append("%d instance(s) of modules not in the sources (first: %s, module %s, %s): "
+                     "nothing inside them is indexed; signals wired to them show writer ?"
+                     % (len(unk), unk[0][0], unk[0][1], _rel(unk[0][2], opt["cwd"] or os.getcwd())))
+    if dropped:
+        notes.append("slang cannot apply %s: parameter values and what depends on them may differ "
+                     "from the simulation" % ", ".join(dropped))
     notes += ix.notes
     names = []
     for a in args:
@@ -616,7 +677,7 @@ def main(argv):
         sys.stderr.write("rtlq: %s\n" % e)
         return 3
     try:
-        run(cmd, args, opt, ix, sys.stdout)
+        run(cmd, args, opt, ix, sys.stdout, S.design_options(src, cwd))
     except NotFound as e:
         sys.stderr.write("rtlq: %s\n" % e)
         if e.candidates:

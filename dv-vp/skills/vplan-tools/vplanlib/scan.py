@@ -340,7 +340,7 @@ def _rtlq():
 
 def _grep_files(src):
     """The files grep reads for source args: plain files, the HDL files under
-    a directory, the HDL file lines of a -f/-F list."""
+    a directory (symbolic links followed), the HDL file lines of a -f/-F list."""
     out, i = [], 0
     while i < len(src):
         a = src[i]
@@ -362,7 +362,12 @@ def _grep_files(src):
             i += 1
             continue
         if os.path.isdir(a):
-            for d, subs, fs in os.walk(a):
+            seen = set()
+            for d, subs, fs in os.walk(a, followlinks=True):
+                if os.path.realpath(d) in seen:  # a link loop
+                    subs[:] = []
+                    continue
+                seen.add(os.path.realpath(d))
                 subs[:] = sorted(x for x in subs if not x.startswith("."))
                 out += [os.path.join(d, f) for f in sorted(fs) if f.lower().endswith(_HDL_UNIT)]
         else:

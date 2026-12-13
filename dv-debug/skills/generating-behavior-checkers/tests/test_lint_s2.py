@@ -132,9 +132,6 @@ class LintS2(S2Base):
         self.assertHas("ERROR", "s2/env-unprobed")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 HAVE_SLANG = os.path.isfile(_lint.find_slang())
 
@@ -192,3 +189,70 @@ class LintS2Design(S2Base):
         self.w.write_env(env__dut_path="tb_top.u_nope")
         self.assertIn(("WARN", "s2/slang-skipped"), self.w.codes(2))
 
+class WantWidth(unittest.TestCase):
+    """Width a Signal must have, from the declaration slang resolved (typedefs included)."""
+
+    def test_widths(self):
+        ww = _lint._want_width
+        word = dict(type="9 word_t", width=32, elem=8, unpacked="")     # byte_t [3:0]
+        self.assertEqual((ww(word, None), ww(word, ("2", None)), ww(word, ("3", "2"))), ("32", "8", "16"))
+        reqs = dict(type="9 req_t[3:0]", width=44, elem=11, unpacked="")
+        self.assertEqual((ww(reqs, None), ww(reqs, ("1", None))), ("44", "11"))
+        mem = dict(type="9 mem_t", width=8, elem=1, unpacked="x4")       # typedef logic [7:0] mem_t [4]
+        self.assertEqual((ww(mem, None), ww(mem, ("2", None)), ww(mem, ("2", "1"))), ("8x4", "8", None))
+        mm = dict(type="logic[7:0]$[0:1][0:3]", width=8, elem=1, unpacked="x2x4")
+        self.assertEqual((ww(mm, None), ww(mm, ("1", None))), ("8x2x4", None))
+        self.assertIsNone(ww(dict(type="9 cls", width=None, elem=None, unpacked=""), None))
+
+
+@unittest.skipUnless(HAVE_SLANG, "slang not installed")
+class LintS2DesignDoubt(S2Base):
+    """When slang's design may not be the simulator's, the design checks give way to a WARN."""
+
+    def rtl(self, name, text):
+        (self.w.root / "rtl" / name).write_text(text, encoding="utf-8")
+
+    def compile_with(self, extra_front="", extra_files=""):
+        self.w.write_env(build__compile=f"/home/main/Projects/slang/build/bin/slang --top tb_top {extra_front} "
+                                        f"{extra_files} rtl/mini_hub.sv tb/tb_top.sv {{CHK_F}}")
+
+    def s2(self):
+        return [(f["level"], f["code"]) for f in self.w.lint(2)[1]["findings"] if f["code"].startswith("s2/")]
+
+    def test_package_typedef_width_is_checked(self):
+        src = (self.w.root / "rtl" / "mini_hub.sv").read_text(encoding="utf-8")
+        assert "  logic [2:0] q_cnt;\n" in src
+        self.rtl("mini_hub.sv", src.replace("  logic [2:0] q_cnt;\n", "  hp::six_t q_six; logic [2:0] q_cnt;\n"))
+        self.rtl("hp.sv", "package hp; typedef logic [5:0] six_t; endpackage\n")
+        self.compile_with(extra_files="rtl/hp.sv")
+        Work.ok(self.w.add("signal_map", 2, Concept="q_six", Scope="", Signal="q_six", Width="5", Align="comb",
+                           Evidence="mini_hub.sv:14", Confidence="certain"))
+        self.assertIn(("ERROR", "s2/width"), self.s2())
+        Work.ok(self.w.set("signal_map", 2, {"Concept": "q_six"}, Width="6"))
+        self.assertNotIn(("ERROR", "s2/width"), self.s2())
+
+    def test_rtl_error_turns_checks_into_a_warning(self):
+        self.rtl("bad.sv", '`include "cfg_only_on_the_farm.svh"\nmodule bad; endmodule\n')
+        self.compile_with(extra_files="rtl/bad.sv")
+        Work.ok(self.w.set("signal_map", 2, {"Concept": "gnt"}, Width="3"))
+        got = self.s2()
+        self.assertIn(("WARN", "s2/slang-skipped"), got)
+        self.assertNotIn(("ERROR", "s2/width"), got)
+
+    def test_tb_only_errors_keep_the_checks(self):
+        (self.w.root / "tb" / "tb_pkg.sv").write_text("package tbp; import uvm_pkg::*; endpackage\n", encoding="utf-8")
+        self.w.write_env(build__compile="/home/main/Projects/slang/build/bin/slang --top tb_top tb/tb_pkg.sv "
+                                        "rtl/mini_hub.sv tb/tb_top.sv {CHK_F}")
+        Work.ok(self.w.set("signal_map", 2, {"Concept": "gnt"}, Width="3"))
+        self.assertIn(("ERROR", "s2/width"), self.s2())
+
+    def test_dropped_parameter_override_turns_checks_into_a_warning(self):
+        self.compile_with(extra_front="-pvalue+tb_top.u_dut.W=4")
+        Work.ok(self.w.set("signal_map", 2, {"Concept": "gnt"}, Width="3"))
+        got = self.s2()
+        self.assertIn(("WARN", "s2/slang-skipped"), got)
+        self.assertNotIn(("ERROR", "s2/width"), got)
+
+
+if __name__ == "__main__":
+    unittest.main()

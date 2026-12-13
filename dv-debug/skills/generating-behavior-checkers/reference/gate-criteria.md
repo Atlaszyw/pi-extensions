@@ -45,7 +45,7 @@
 | `s2/no-signal` | ERROR | `dut_path.Scope.Signal` 不在 slang 按 build.compile 编出的设计里 | 阶段 2 | 按消息给出的同名信号所在 Scope 改，或换成真实信号名 | 改 env.toml 或删概念让 lint 不查 |
 | `s2/width` | ERROR | Width 与 RTL 声明不符（位切片按切片宽，数组按 `元素位宽x个数`） | 阶段 2 | 照消息里的位宽改 | 改 Signal 去凑 Width |
 | `s2/evidence-unrelated` | WARN | Evidence 那一行既不声明、驱动、读取，也不连接这个信号 | 阶段 2 | 换成该信号的驱动、读出或声明行；摊平行等例外在报告中说明 | 随便换一行消 WARN |
-| `s2/slang-skipped` | WARN | Signal、Width、Evidence 没能对照设计检查（没有 slang、env.toml 未写好、build.compile 编不出 dut_path） | 阶段 2；你审报告 | 报告写明原因；env.toml 写好后重跑 lint | 当作检查通过 |
+| `s2/slang-skipped` | WARN | Signal、Width、Evidence 没能对照设计检查（没有 slang、env.toml 未写好、build.compile 编不出 dut_path、RTL 文件有 slang 错误、编译命令有 slang 不能套用的选项、信号在没有源码的模块里） | 阶段 2；你审报告 | 报告写明原因；能补的补上后重跑 lint | 当作检查通过 |
 
 ## 阶段 3
 

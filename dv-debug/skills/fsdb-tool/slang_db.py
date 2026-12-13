@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 12
+FORMAT = 13
 
 
 def find_slang():
@@ -95,15 +95,28 @@ def _compat_rules(compat):
     return rules
 
 
-def _filter_vcs(args, compat):
+# options that change what is elaborated but slang cannot take from a VCS/xrun command line
+_DESIGN_OPTS = ("-pvalue", "-parameters", "-defparam", "-gpg", "-gfile", "+defparam")
+_XRUN_ARG = {"-incdir": "+incdir+", "-define": "+define+"}
+
+
+def _filter_vcs(args, compat, dropped=None):
     """The vcs arguments slang needs: source files, -f/-F lists, -y/-v
-    libraries, +incdir+, +define+, +libext+, -timescale=, -top. Every other
-    option is dropped with the words it takes (vcs-compat.f's counts, else
-    none); a stray word that is not an HDL file is dropped too."""
+    libraries, +incdir+, +define+, +libext+, -timescale=, -top (xrun's
+    -incdir D and -define X too). Every other option is dropped with the
+    words it takes (vcs-compat.f's counts, else none); a stray word that is
+    not an HDL file is dropped too. dropped: a list that gets the dropped
+    options that change the elaborated design (-pvalue+..., -parameters ...)."""
     rules = _compat_rules(compat)
     out, i = [], 0
     while i < len(args):
         w = args[i]
+        if w.lower() in _XRUN_ARG and i + 1 < len(args):
+            out.append(_XRUN_ARG[w.lower()] + args[i + 1])
+            i += 2
+            continue
+        if dropped is not None and w.startswith(_DESIGN_OPTS):
+            dropped.append(w if "+" in w[1:] or "=" in w or i + 1 >= len(args) else "%s %s" % (w, args[i + 1]))
         if w in _KEEP_ARG and i + 1 < len(args):
             out += [w, args[i + 1]]
             i += 2
@@ -159,19 +172,32 @@ def _is_command(a, cwd):
     return len(w) > 1 and w[0][:1] not in ("-", "+") and not w[0].lower().endswith(_SRC_EXT)
 
 
-def source_args(args, cwd):
+def design_options(args, cwd):
+    """The options of args that change the elaborated design but are dropped
+    because slang cannot apply them (-pvalue+..., -parameters FILE, ...)."""
+    dropped = []
+    source_args(args, cwd, dropped)
+    return dropped
+
+
+def source_args(args, cwd, dropped=None):
     """The slang source arguments for args: HDL files, directories (every HDL
-    file under one, sorted; each directory holding include files also an
-    +incdir+), -f/-F lists, +incdir+, +define+, -y/-v, -timescale=, -top, or
-    a whole compile command (its program and {placeholders} dropped). Every
-    other option is filtered out as for vcs_rebuild."""
+    file under one, sorted, symbolic links followed; each directory holding
+    include files also an +incdir+), -f/-F lists, +incdir+, +define+, -y/-v,
+    -timescale=, -top, or a whole compile command (its program and
+    {placeholders} dropped). Every other option is filtered out as for
+    vcs_rebuild (dropped: see design_options)."""
     words = []
     for a in args:
         if _is_command(a, cwd):
             words += [w for w in shlex.split(a)[1:] if not (w.startswith("{") and w.endswith("}"))]
         elif os.path.isdir(os.path.join(cwd, a)):
-            units, incs = [], []
-            for d, subs, files in os.walk(os.path.join(cwd, a)):
+            units, incs, seen = [], [], set()
+            for d, subs, files in os.walk(os.path.join(cwd, a), followlinks=True):
+                if os.path.realpath(d) in seen:  # a link loop
+                    subs[:] = []
+                    continue
+                seen.add(os.path.realpath(d))
                 subs[:] = sorted(x for x in subs if not x.startswith("."))
                 rel = os.path.relpath(d, cwd)
                 if any(f.lower().endswith(_HDR_EXT) for f in files):
@@ -182,7 +208,28 @@ def source_args(args, cwd):
             words.append("-top")
         else:
             words.append(a)
-    return _filter_vcs(words, COMPAT)
+    return _filter_vcs(words, COMPAT, dropped)
+
+
+def _list_files(words, cwd, seen=None):
+    """Every -f/-F command file words read, nested ones included (-f paths
+    relative to cwd, -F ones to the list's directory)."""
+    seen = seen if seen is not None else []
+    for i, w in enumerate(words[:-1]):
+        if w not in ("-f", "-F"):
+            continue
+        p = os.path.normpath(os.path.join(cwd, words[i + 1]))
+        if p in seen:
+            continue
+        seen.append(p)
+        try:
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                inner = shlex.split(fh.read(), comments=False)
+        except (IOError, OSError, ValueError):
+            continue
+        inner = [x for x in inner if not x.startswith("//")]
+        _list_files(inner, cwd if w == "-f" else os.path.dirname(p), seen)
+    return seen
 
 
 def sources_command(args, cwd, scopes, json_out, slang, compat, uvm=None, deps_out=None):
@@ -248,7 +295,7 @@ class Index(object):
         self._proc = {}       # statement file:line -> (process kind, process file:line)
         self._clk = {}        # "instance|process file:line" -> (edge, clock)
         self._rst = {}        # "instance|process file:line" -> reset signal
-        self._wscope = {}     # signal -> the instance (scope) of the process that writes it
+        self._wscope = {}     # signal -> the instances (scopes) of the processes that write it
         self._rstedge = {}    # "instance|process file:line" -> edge of its reset event
         self._dims = {}       # signal -> [(lo, hi)] unpacked dimensions
         self._params = {}     # instance-level parameter -> value text
@@ -270,6 +317,10 @@ class Index(object):
         self._tops = []       # top instances (a deep scope counts as one)
         self._plist = {}      # instance -> [[parameter, value, parameter|localparam, file:line]]
         self._enum = {}       # enum literal -> its value
+        self._gen = set()     # generate blocks (top.u_core.g_lane[0]): scopes, not instances
+        self._unknown = []    # [instance, module, file:line] of modules slang did not have
+        self._unkconn = set() # signals connected to a port of such an instance
+        self._cstmt = {}      # "file:line|statement" -> its enclosing conditions
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -327,9 +378,10 @@ class Index(object):
         for r in self._drv.get(n, ()):
             if r[0] == "data":
                 p = self._proc.get(r[1])
-                key = "%s|%s" % (self._wscope.get(n, ""), p[1]) if p else None
-                if key in table:
-                    return table[key]
+                for sc in (self._wscope.get(n) or [""]) if p else ():
+                    key = "%s|%s" % (sc, p[1])
+                    if key in table:
+                        return table[key]
         return None
 
     def proc_clock(self, scope, pid):
@@ -350,9 +402,9 @@ class Index(object):
         """The state registers fsm() knows, sorted."""
         return sorted(self._fsm)
 
-    def writer_scope(self, name):
-        """The instance (or generate/named block) whose process writes name."""
-        return self._wscope.get(self.known(name) or base(name))
+    def writer_scopes(self, name):
+        """The instances (or generate/named blocks) whose processes write name."""
+        return list(self._wscope.get(self.known(name) or base(name)) or [])
 
     def clock(self, name):
         """(edge, clock) of the process that writes name; None for logic
@@ -366,11 +418,33 @@ class Index(object):
         return self._proc_of(name, self._rst)
 
     def decl(self, name):
-        """{type, width, unpacked, loc, kind} of a signal: width in bits (None
-        when the type cannot be sized), unpacked "x8" style or "", kind
-        in/out/inout/ref/var/net; None when name is not an indexed signal."""
+        """{type, width, unpacked, loc, kind, elem} of a signal: width in bits
+        of its packed part (None when the type cannot be sized), unpacked
+        "x8" / "x2x4" style or "" ("x?" for a dynamic size), kind
+        in/out/inout/ref/var/net, elem the bits one index of the packed part
+        selects (sig[i]: 8 for byte_t [3:0], 1 for logic [7:0]); None when
+        name is not an indexed signal."""
         v = self._decl.get(self.known(name) or base(name))
-        return dict(zip(("type", "width", "unpacked", "loc", "kind"), v)) if v else None
+        return dict(zip(("type", "width", "unpacked", "loc", "kind", "elem"), v)) if v else None
+
+    def scopes(self):
+        """Generate blocks: signals and processes in them belong to the enclosing instance."""
+        return set(self._gen)
+
+    def unknown_modules(self):
+        """[(instance, module, file:line)] of instances of modules not in the sources."""
+        return [tuple(u) for u in self._unknown]
+
+    def unknown_connected(self):
+        """Signals wired to a port of an instance of an unknown module (it may drive them)."""
+        return set(self._unkconn)
+
+    def stmt_conditions(self, loc, text):
+        """The enclosing conditions of the statement text at loc (exact even on a
+        line holding statements under different conditions); falls back to
+        conditions(loc)."""
+        v = self._cstmt.get("%s|%s" % (loc, text))
+        return list(v) if v is not None else self.conditions(loc)
 
     def instances(self):
         """{instance: (module, file:line of the instantiation)}."""
@@ -384,8 +458,17 @@ class Index(object):
         return [tuple(p) for p in self._plist.get(inst, [])]
 
     def declared(self, inst):
-        """signals_of(inst) in declaration order (ports first, as declared)."""
-        return [n for n in self._decl if n.rsplit(".", 1)[0] == inst]
+        """The signals of inst in declaration order (ports first, as
+        declared), those of its generate blocks included (not those of its
+        child instances); inst may be a generate block itself."""
+        out = []
+        for n in self._decl:
+            p = n.rsplit(".", 1)[0]
+            while p != inst and p in self._gen:
+                p = p.rsplit(".", 1)[0]
+            if p == inst:
+                out.append(n)
+        return out
 
     def own_loads(self, name):
         """loads() without following ports: the rows of name's own module."""
@@ -583,7 +666,9 @@ class Index(object):
                 "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
                 "opaque": sorted(self._opaque), "callargs": sorted(self._callargs),
                 "decl": self._decl, "inst": self._inst, "tops": self._tops, "plist": self._plist,
-                "enum": self._enum, "wscope": self._wscope, "rstedge": self._rstedge}
+                "enum": self._enum, "wscope": self._wscope, "rstedge": self._rstedge,
+                "gen": sorted(self._gen), "unknown": self._unknown, "unkconn": sorted(self._unkconn),
+                "cstmt": self._cstmt}
 
     @classmethod
     def from_json(cls, d):
@@ -619,6 +704,10 @@ class Index(object):
         ix._enum = d["enum"]
         ix._wscope = d["wscope"]
         ix._rstedge = d["rstedge"]
+        ix._gen = set(d["gen"])
+        ix._unknown = d["unknown"]
+        ix._unkconn = set(d["unkconn"])
+        ix._cstmt = d["cstmt"]
         return ix
 
 
@@ -641,6 +730,7 @@ class _Builder(object):
         self.lit = {}       # signal -> {file:line: text} of writes that read nothing (FSM reset values)
         self.aliases = {}   # typedef / enum addr -> its target type text (enum: its base type)
         self.pdir = {}      # port's internal symbol addr -> direction
+        self.unknown_ports = []  # UninstantiatedDef nodes: their port expressions, once names are known
 
     # -- source text and locations
     def _file(self, f):
@@ -711,6 +801,11 @@ class _Builder(object):
             local = True
         if here is not None and k in _SCOPES:
             self.scope_of[id(n)] = here
+            if k == "GenerateBlock":
+                self.ix._gen.add(here)
+        if k == "UninstantiatedDef" and nm and scope:
+            self.ix._unknown.append([scope + "." + nm, n.get("definitionName") or "", self.loc(n)])
+            self.unknown_ports.append(n)
         if k == "ClockingBlock" and n.get("isDefault") and isinstance(n.get("event"), dict):
             self.defaults.setdefault(scope, {})["clock"] = n["event"]
         if k == "defaultDisable" and isinstance(n.get("expr"), dict):
@@ -742,10 +837,8 @@ class _Builder(object):
                 if dims:
                     self.ix._dims[full] = dims
                 if full not in self.ix._decl:
-                    self.ix._decl[full] = [n.get("type") or "", None,
-                                           "".join("x%d" % (abs(h - l) + 1) for l, h in dims),
-                                           self.loc(n), "net" if k == "Net" else "var",
-                                           str(n["addr"])]
+                    self.ix._decl[full] = [n.get("type") or "", None, "", self.loc(n),
+                                           "net" if k == "Net" else "var", None, str(n["addr"])]
         nxt = here if here is not None else scope
         if k == "InstanceArray":
             low = _range_lower(n.get("range"))
@@ -876,7 +969,10 @@ class _Builder(object):
         if self.proc:
             self.ix._proc[loc] = self.proc
             for t in ts:
-                self.ix._wscope.setdefault(base(t), self.scope)
+                sc = self.ix._wscope.setdefault(base(t), [])
+                if self.scope not in sc:
+                    sc.append(self.scope)
+        self.ix._cstmt.setdefault("%s|%s" % (loc, text), list(self.conds))
         old = self.ix._conds.get(loc)
         if old is None and loc not in self.ix._amb:
             self.ix._conds[loc] = list(self.conds)
@@ -1332,6 +1428,68 @@ def _members(body):
     return out
 
 
+def _drop_invalid(n):
+    """n with every {"kind": "Invalid", "child": X} replaced by X: slang wraps
+    a statement or expression it could not fully compile (a name from a
+    missing package) that way, and the statement itself is still there."""
+    if isinstance(n, list):
+        return [_drop_invalid(v) for v in n]
+    if isinstance(n, dict):
+        while n.get("kind") == "Invalid" and isinstance(n.get("child"), dict):
+            n = n["child"]
+        for k, v in n.items():
+            if isinstance(v, (dict, list)):
+                n[k] = _drop_invalid(v)
+    return n
+
+
+_DIMS = re.compile(r"\[(-?\d+):(-?\d+)\]")
+
+
+def _sizes(text):
+    return [abs(int(h) - int(l)) + 1 for l, h in _DIMS.findall(text)]
+
+
+def type_info(t, aliases, _depth=0):
+    """(width, elem, unpacked) of a slang type text: width the bits of the
+    packed part, elem the bits one index of the packed part selects,
+    unpacked the sizes of the unpacked dimensions outermost first (None for
+    a dynamic one); typedefs and enums resolved through aliases (addr ->
+    target). (None, None, []) parts that cannot be told."""
+    if not t or _depth > 16:
+        return None, None, []
+    t = t.strip()
+    unp = []
+    cut = t.find("$[")
+    if cut >= 0:
+        unp = [None if not re.match(r"^\[-?\d+:-?\d+\]$", x) else _sizes(x)[0]
+               for x in re.findall(r"\[[^\]]*\]", t[cut + 1:])]
+        t = t[:cut]
+    if t.startswith(("struct packed{", "union packed{")):
+        w = width_of(t, aliases, _depth)
+        return w, (1 if w else None), unp
+    m = re.match(r"^(\d+) [^\[\s]+((?:\[-?\d+:-?\d+\])*)$", t)  # a typedef or enum by address, maybe [n:m]...
+    if m:
+        aw, ae, aunp = type_info(aliases.get(m.group(1)), aliases, _depth + 1)
+        dims = _sizes(m.group(2))
+        if not dims:
+            return aw, ae, unp + aunp
+        if aw is None:
+            return None, None, unp + aunp
+        w = aw
+        for x in dims:
+            w *= x
+        return w, w // dims[0], unp + aunp
+    m = _PACKED.match(t)
+    if not m or m.group(1) not in _BASE_W:
+        return None, None, unp
+    w = _BASE_W[m.group(1)]
+    dims = _sizes(m.group(2))
+    for x in dims:
+        w *= x
+    return w, (w // dims[0] if dims else 1), unp
+
+
 def width_of(t, aliases, _depth=0):
     """Bits in a slang type text (packed part only; the unpacked $[..]
     dimensions are apart): logic[7:0] 8, logic[2:0][3:0] 12, int 32, a
@@ -1353,10 +1511,10 @@ def width_of(t, aliases, _depth=0):
             ws = [width_of(m.rsplit(" ", 1)[0] if " " in m else None, aliases, _depth + 1)
                   for m in _members(t[len(kw):end])]
             return agg(ws) if ws and None not in ws else None
-    t = t.split("$", 1)[0]
-    m = re.match(r"^(\d+) \S+$", t)  # a typedef or enum, by address
-    if m:
-        return width_of(aliases.get(m.group(1)), aliases, _depth + 1)
+    if t.find("$[") >= 0:
+        t = t[:t.find("$[")]
+    if re.match(r"^\d+ ", t):  # a typedef or enum, by address
+        return type_info(t, aliases, _depth)[0]
     m = _PACKED.match(t)
     if not m or m.group(1) not in _BASE_W:
         return None
@@ -1423,7 +1581,7 @@ def index_from_ast(ast, cwd, scopes=()):
     values, in order: a deep one (top.u_core) names its root instance by the
     whole path, as slang names it by its last part."""
     b = _Builder(cwd)
-    vals = ast if isinstance(ast, list) else [ast]
+    vals = _drop_invalid(ast if isinstance(ast, list) else [ast])
     roots = []
     for i, v in enumerate(vals):
         parent = scopes[i].rsplit(".", 1)[0] if i < len(scopes) and "." in scopes[i] else ""
@@ -1433,8 +1591,12 @@ def index_from_ast(ast, cwd, scopes=()):
         b.names(v, parent)
     for parent, v in roots:
         b.walk(v, parent)
+    for u in b.unknown_ports:
+        for pc in u.get("ports") or []:
+            b.ix._unkconn.update(base(x) for x in b.reads(pc.get("expr"), [], []))
     for d in b.ix._decl.values():
-        d[1] = width_of(d[0], b.aliases)
+        w, elem, unp = type_info(d[0], b.aliases)
+        d[1], d[2], d[5] = w, "".join("x%s" % (u if u is not None else "?") for u in unp), elem
         d[4] = b.pdir.get(d.pop(), d[4])
     deep = [t for t in scopes if "." in t]
     b.ix._tops = sorted(set([i for i in b.ix._inst if "." not in i] + [t for t in deep if t in b.ix._inst]))
@@ -1669,11 +1831,10 @@ def load_sources(args, cwd, scopes=()):
     scopes = [t for t in scopes if not t.startswith("$")]
     slang = _find_slang_or_raise()
     words = source_args(args, cwd)
-    lists = [words[i + 1] for i, w in enumerate(words[:-1]) if w in ("-f", "-F")]
+    lists = _list_files(words, cwd)
     key = hashlib.sha1("\0".join(["sources", cwd] + list(args) + ["|"] + list(scopes)
                                   + [os.path.realpath(slang)]).encode()).hexdigest()
-    stamp = {"words": words, "lists": dict((f, _mtime(os.path.join(cwd, f))) for f in lists),
-             "scopes": list(scopes)}
+    stamp = {"words": words, "lists": dict((f, _mtime(f)) for f in lists), "scopes": list(scopes)}
 
     def command(jpath, dpath):
         return sources_command(args, cwd, scopes, jpath, slang, COMPAT, os.environ.get("FSDBQ_UVM"), dpath)

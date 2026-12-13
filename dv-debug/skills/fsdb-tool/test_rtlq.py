@@ -218,5 +218,54 @@ class TestDoc(RtlqCase):
             self.assertEqual(out, shown, "rtlq.md block %r is stale:\n%s" % (cmd, out))
 
 
+FIXR = "testdata/slang/rtl_fix"
+ERRR = "testdata/slang/rtl_err"
+
+
+class TestReviewFixes(RtlqCase):
+    def test_reset_styles(self):
+        st = dict((r["register"], r["status"]) for r in table(self.rtlq("uninit", "fix", FIXR)))
+        for reg in ("fix.a1", "fix.a2", "fix.arr", "fix.a3", "fix.a4"):
+            self.assertNotIn(reg, st, reg)
+        self.assertEqual(st.get("fix.a_q"), "not-reset")
+
+    def test_gated_clocks_are_their_source(self):
+        clocks = [r["clock"] for r in table(self.rtlq("clocks", "fix", FIXR))]
+        self.assertEqual(sorted(clocks), ["fix.clk_a", "fix.clk_b"])
+        rows = table(self.rtlq("cdc", "fix", FIXR))
+        self.assertEqual([(r["signal"], r["from_clock"], r["to_clock"]) for r in rows],
+                         [("fix.y", "fix.clk_a", "fix.clk_b")])   # through always_comb's if (a_q)
+
+    def test_generate_signals(self):
+        self.assertIn("g_lane[0].r", [r["signal"] for r in table(self.rtlq("signals", "fix", FIXR))])
+        self.assertEqual([r["signal"] for r in table(self.rtlq("signals", "fix.g_lane[1]", FIXR))], ["r"])
+        self.assertIn("g_lane[0].r", ",".join(r["writes"] for r in table(self.rtlq("procs", "fix", FIXR))))
+
+    def test_forced_register_is_still_a_register(self):
+        self.assertIn("(none)", self.rtlq("depends", "tbf.u_c.cnt_q", "tbf.u_c.d", FIXR))
+
+    def test_unknown_module_note_and_writer(self):
+        out = self.rtlq("signals", "err", ERRR)
+        self.assertIn("not in the sources", out)
+        self.assertEqual([r["writer"] for r in table(out) if r["signal"] == "q"], ["?"])
+
+    def test_dropped_design_option_note(self):
+        out = self.rtlq("tree", "--cmd", "vcs -sverilog -pvalue+top.u_core.W=4 %s/pkg.sv %s/core.sv +incdir+%s/inc" % (RTL, RTL, RTL))
+        self.assertIn("-pvalue+top.u_core.W=4", out)
+
+
+class TestHolds(unittest.TestCase):
+    def test_reset_branch_forms(self):
+        sys.path.insert(0, HERE)
+        import rtlq
+        h = rtlq._holds
+        cases = [("!rst_n", 0, True), ("!(!rst_n)", 0, False), ("rst_n", 0, False), ("rst", 1, True),
+                 ("rst_n == 1'b0", 0, True), ("rst_n != 0", 0, False), ("!rst_n || clr", 0, True),
+                 ("!rst_n && en", 0, None), ("rst_n && en", 0, False), ("!(rst_n) || (clr)", 0, True),
+                 ("!(!(rst_n) || (clr))", 1, None), ("!(rst_n || clr)", 1, False), ("cnt == 3", 0, None)]
+        for cond, active, want in cases:
+            self.assertIs(h(cond, "rst" if cond == "rst" else "rst_n", active), want, cond)
+
+
 if __name__ == "__main__":
     unittest.main()

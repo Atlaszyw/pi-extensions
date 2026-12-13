@@ -227,7 +227,8 @@ def _slang_db():
 
 def _design(ctx):
     """(index, dut_path) of the design slang builds from env.toml's build.compile in the env
-    directory, scoped to the tb top; (None, why) when it cannot be had. Built once per lint."""
+    directory (unscoped: package typedefs are needed for widths); (None, why) when it cannot be
+    had. Built once per lint."""
     if hasattr(ctx, "_design"):
         return ctx._design
     from . import envcfg
@@ -253,7 +254,7 @@ def _design(ctx):
     old = os.environ.get("FSDBQ_SLANG")
     os.environ["FSDBQ_SLANG"] = exe
     try:
-        ix = S.load_sources([comp], _env_root(ctx), scopes=[dut.split(".")[0]])
+        ix = S.load_sources([comp], _env_root(ctx))
     except S.SlangUnavailable as e:
         ctx._design = None, f"slang could not index build.compile: {e}"
         return ctx._design
@@ -266,6 +267,18 @@ def _design(ctx):
         first = f" (first slang error: {ix.errors[0]})" if ix.errors else ""
         ctx._design = None, f"env.dut_path {dut} is not an instance in the design built from build.compile{first}"
         return ctx._design
+    # slang's design may not be the simulator's: an error in an RTL file (a missing include or
+    # macro, often a path that exists only on the remote host), or an option it cannot apply
+    rtl = os.path.realpath(ctx.meta.get("rtl", "") or "/nonexistent")
+    for e in ix.errors:
+        f = e.split(":", 1)[0]
+        if not f or os.path.realpath(os.path.join(_env_root(ctx), f)).startswith(rtl + os.sep):
+            ctx._design = None, f"slang reported an error in the RTL: {e}"
+            return ctx._design
+    dropped = S.design_options([comp], _env_root(ctx))
+    if dropped:
+        ctx._design = None, f"slang cannot apply {', '.join(dropped)} from build.compile"
+        return ctx._design
     ctx._design = ix, dut
     return ctx._design
 
@@ -274,18 +287,19 @@ _SLICE_RE = re.compile(r"^(\w+)(?:\[(\d+)(?::(\d+))?\])?$")
 
 
 def _want_width(d, sl):
-    """The Width a Signal with slice sl ((hi, lo) or (i, None) or None) must have, or None
-    when the declaration does not tell (an unsized type, a slice of a multi-dimensional one)."""
+    """The Width a Signal with slice sl ((hi, lo), (i, None) or None) must have, from the
+    declaration slang resolved (typedefs included), or None when it does not tell (an unsized
+    type, a range of an unpacked array, an index into a multi-dimensional unpacked array)."""
     if d["width"] is None:
         return None
     if sl is None:
         return f"{d['width']}{d['unpacked']}"
-    packed_dims = len(re.findall(r"\[-?\d+:-?\d+\]", re.sub(r"^\d+ ", "", d["type"]).split("$", 1)[0]))
     if d["unpacked"]:
-        return str(d["width"]) if sl[1] is None and d["unpacked"].count("x") == 1 else None
-    if packed_dims > 1:
+        return str(d["width"]) if sl[1] is None and d["unpacked"].count("x") == 1 and "?" not in d["unpacked"] else None
+    if d.get("elem") is None:
         return None
-    return "1" if sl[1] is None else str(abs(int(sl[0]) - int(sl[1])) + 1)
+    n = 1 if sl[1] is None else abs(int(sl[0]) - int(sl[1])) + 1
+    return str(n * d["elem"])
 
 
 @check(2)
@@ -304,6 +318,11 @@ def s2_design(ctx):
         name = m.group(1)
         sl = (m.group(2), m.group(3)) if m.group(2) is not None else None
         full = ".".join(x for x in (dut, r["Scope"].strip(), name) if x)
+        under = [u for u in ix.unknown_modules() if full.startswith(u[0] + ".")]
+        if under:
+            out.append(W("s2/slang-skipped", w, f"{full} is inside {under[0][0]}, an instance of {under[0][1]}, "
+                                                 "a module not in build.compile's sources: not checked"))
+            continue
         if full not in ix.names:
             same = sorted(n[len(dut) + 1:] for n in ix.names
                           if n.startswith(dut + ".") and n.rsplit(".", 1)[-1] == name)
