@@ -34,7 +34,7 @@
 - 目录 `<agentDir>/open-sessions/`，每个 pi 进程一个文件 `<host>-<pid>.json`：`{ v, host, pid, sessionFile, cwd, startedAt, beat, zellij?: { session, pane } }`。
 - `session_start`（任何 reason）时写入当前会话文件路径；没有会话文件（`--no-session`）时不登记。所有模式都登记（RPC / print 的 pi 也在写会话文件），界面部分只在 TUI 模式。
 - 每 20 秒重写一次（`beat` 加一，写内容而不是 `utimes`，这样 mtime 由文件服务器给出），定时器 `unref`。
-- `session_shutdown` 时停心跳，异步删除自己的文件，不等待（NFS 卡住不能拖住退出）。没删掉的由存活判断兜底。
+- `session_shutdown` 时停心跳，删除自己的文件，最多等 1 秒（NFS 卡住不能拖住退出）。没删掉的由存活判断兜底。
 - 写入都是异步的：先写临时文件再 rename。
 
 ### 存活判断
