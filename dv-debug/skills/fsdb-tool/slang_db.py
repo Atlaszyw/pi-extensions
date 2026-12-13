@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 11
+FORMAT = 12
 
 
 def find_slang():
@@ -249,6 +249,7 @@ class Index(object):
         self._clk = {}        # "instance|process file:line" -> (edge, clock)
         self._rst = {}        # "instance|process file:line" -> reset signal
         self._wscope = {}     # signal -> the instance (scope) of the process that writes it
+        self._rstedge = {}    # "instance|process file:line" -> edge of its reset event
         self._dims = {}       # signal -> [(lo, hi)] unpacked dimensions
         self._params = {}     # instance-level parameter -> value text
         self._pruned_in = set()  # (instance, file:line) under a constant-false condition
@@ -339,6 +340,15 @@ class Index(object):
 
     def proc_reset(self, scope, pid):
         return self._rst.get("%s|%s" % (scope, pid))
+
+    def reset_edge(self, name):
+        """posedge / negedge of the reset event of the process that writes
+        name (negedge: active low), or None."""
+        return self._proc_of(name, self._rstedge)
+
+    def fsms(self):
+        """The state registers fsm() knows, sorted."""
+        return sorted(self._fsm)
 
     def writer_scope(self, name):
         """The instance (or generate/named block) whose process writes name."""
@@ -535,7 +545,7 @@ class Index(object):
             if r[0] != "data" or n not in [base(x) for x in r[3].split(",") if x]:
                 continue
             text = r[2]
-            rhs = re.split(r"<=|(?<![=!<>])=(?!=)", text, 1)[-1]
+            rhs = re.split(r"<=|(?<![=!<>])=(?!=)", text, maxsplit=1)[-1]
             if (re.search(r"\b%s\b(\s*\[[^\]]*\])*\s*[-+](?![-+=])" % leaf, rhs)
                     or re.search(r"\b%s\b\s*(\+\+|--|[-+]=)" % leaf, text)):
                 return "pointer" if self.is_index(n) else "counter"
@@ -573,7 +583,7 @@ class Index(object):
                 "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
                 "opaque": sorted(self._opaque), "callargs": sorted(self._callargs),
                 "decl": self._decl, "inst": self._inst, "tops": self._tops, "plist": self._plist,
-                "enum": self._enum, "wscope": self._wscope}
+                "enum": self._enum, "wscope": self._wscope, "rstedge": self._rstedge}
 
     @classmethod
     def from_json(cls, d):
@@ -608,6 +618,7 @@ class Index(object):
         ix._plist = d["plist"]
         ix._enum = d["enum"]
         ix._wscope = d["wscope"]
+        ix._rstedge = d["rstedge"]
         return ix
 
 
@@ -1251,6 +1262,7 @@ class _Builder(object):
         for edge, sig in sigs:
             if sig in tested and len(sigs) > 1:
                 self.ix._rst.setdefault(pid, sig)
+                self.ix._rstedge.setdefault(pid, edge)
             elif pid not in self.ix._clk:
                 self.ix._clk[pid] = (edge, sig)
 

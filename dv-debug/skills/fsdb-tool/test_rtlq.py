@@ -138,5 +138,50 @@ class TestBasic(RtlqCase):
         self.assertIn("... ", out)
 
 
+class TestAnalyses(RtlqCase):
+    def test_cdc(self):
+        rows = table(self.rtlq("cdc", CDC))
+        got = [(r["signal"], r["from_clock"], r["to_clock"], r["sync"]) for r in rows]
+        self.assertIn(("top.a_q", "top.clk_a", "top.clk_b", "2-flop"), got)
+        self.assertIn(("top.u_s.d", "top.clk_a", "top.clk_b", "2-flop"), got)   # the synchronizer module
+        self.assertIn(("top.a_cnt", "top.clk_a", "top.clk_b", "-"), got)
+        self.assertIn(("top.a_w", "top.clk_a", "top.clk_b", "-"), got)          # through assign a_w = a_q & en
+        sigs = [r["signal"] for r in rows]
+        self.assertNotIn("top.u_s.q1", sigs)   # u_s.clk is clk_b through the port: one domain
+        self.assertNotIn("top.b_s1", sigs)
+        self.assertFalse([r for r in rows if r["to_clock"] == r["from_clock"]])
+        r = [r for r in rows if r["signal"] == "top.a_cnt"][0]
+        self.assertEqual(r["read_at"], "testdata/slang/rtl_cdc/cdc.sv:60")
+
+    def test_uninit(self):
+        st = dict((r["register"], r["status"]) for r in table(self.rtlq("uninit", CDC)))
+        self.assertEqual(st.get("top.r_nr"), "not-reset")
+        self.assertEqual(st.get("top.d_q"), "no-reset")
+        self.assertEqual(st.get("top.go_meta"), "no-reset")
+        for reset in ("top.b_s1", "top.a_cnt", "top.st_q", "top.u_s.q1"):
+            self.assertNotIn(reset, st)
+
+    def test_clocks(self):
+        rows = table(self.rtlq("clocks", CDC))
+        self.assertEqual(sorted(r["clock"] for r in rows), ["top.clk_a", "top.clk_b"])
+        b = [r for r in rows if r["clock"] == "top.clk_b"][0]
+        self.assertEqual((b["edge"], b["resets"]), ("posedge", "top.rst_n"))
+        self.assertEqual(b["registers"], "7")   # b_s1 b_s2 b_y b_sum go_meta u_s.q1 u_s.q (b_w is a port's)
+
+    def test_fsm(self):
+        rows = table(self.rtlq("fsm", CDC))
+        self.assertEqual([r["register"] for r in rows], ["top.st_q"])
+        r = rows[0]
+        self.assertEqual((r["states"], r["reset"], r["transitions"], r["closed"]),
+                         ("S_IDLE,S_RUN,S_END", "S_IDLE", "4", "yes"))
+        tr = table(self.rtlq("fsm", "top.st_q", CDC))
+        self.assertIn(("S_IDLE", "S_RUN", "go"), [(t["from"], t["to"], t["cond"]) for t in tr])
+        self.assertEqual(table(self.rtlq("fsm", "top.u_s", CDC)), [])
+
+    def test_instance_filter(self):
+        rows = table(self.rtlq("uninit", "top.u_s", CDC))
+        self.assertEqual(rows, [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,11 @@ COLS = {
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "depends": ["step", "signal", "file:line", "statement"],
+    "fsm": ["register", "states", "reset", "transitions", "closed", "file:line"],
+    "fsm-reg": ["from", "to", "cond", "file:line"],
+    "clocks": ["clock", "edge", "registers", "resets", "file:line"],
+    "cdc": ["signal", "from_clock", "to_clock", "read_at", "sync"],
+    "uninit": ["register", "clock", "reset", "status", "file:line"],
 }
 
 USAGE = {
@@ -40,11 +45,16 @@ USAGE = {
     "drivers": "rtlq drivers SIG SOURCES",
     "loads": "rtlq loads SIG SOURCES",
     "depends": "rtlq depends SIG FROM [--through-regs] SOURCES",
+    "fsm": "rtlq fsm [INST|REG] SOURCES",
+    "clocks": "rtlq clocks [INST] SOURCES",
+    "cdc": "rtlq cdc [INST] SOURCES",
+    "uninit": "rtlq uninit [INST] SOURCES",
 }
 
 # (least, most) positional arguments of each command
 _ARITY = {"tree": (0, 1), "ports": (1, 1), "params": (0, 1), "signals": (1, 1), "procs": (1, 1),
-          "drivers": (1, 1), "loads": (1, 1), "depends": (2, 2)}
+          "drivers": (1, 1), "loads": (1, 1), "depends": (2, 2), "fsm": (0, 1), "clocks": (0, 1),
+          "cdc": (0, 1), "uninit": (0, 1)}
 
 _SRC_ARG = ("-f", "-F", "-y", "-v", "-top", "--top")
 _SRC_PREFIX = ("+incdir+", "+define+", "+libext+", "-timescale=")
@@ -279,6 +289,176 @@ def rows_depends(ix, sig, frm, through_regs=False):
             for i, (n, r) in enumerate(chain)]
 
 
+# ---------------------------------------------------------------- analyses
+
+def _under(n, inst):
+    return not inst or n == inst or n.startswith(inst + ".")
+
+
+def clock_source(ix, sig):
+    """The net a clock comes from: up through ports and plain assigns
+    (assign c = clk;) until something else drives it."""
+    seen, n = set(), sig
+    while n not in seen:
+        seen.add(n)
+        rows = ix.own_drivers(n)
+        data = [r for r in rows if r[0] == "data"]
+        ports = [r for r in rows if r[0] == "port" and r[3]]
+        if not data and len(ports) == 1:
+            n = S.base(ports[0][3])
+        elif (len(data) == 1 and not ports and (ix.proc(data[0][1]) or ("",))[0] == "assign"
+              and re.match(r"^assign\s+[\w.]+\s*=\s*[\w.]+\s*;?$", data[0][2])
+              and len([x for x in data[0][3].split(",") if x]) == 1):
+            n = S.base(data[0][3])
+        else:
+            return n
+    return n
+
+
+def registers(ix, inst=None):
+    """Signals under inst written by a clocked process, sorted."""
+    return sorted(n for n in ix.names if _under(n, inst) and ix.clock(n))
+
+
+def rows_fsm(ix, inst=None):
+    out = []
+    for reg in ix.fsms():
+        if not _under(reg, inst):
+            continue
+        f = ix.fsm(reg)
+        d = ix.decl(reg)
+        out.append((reg, ",".join(f["states"]), f["reset"], len(f["trans"]),
+                    "yes" if ix.fsm_closed(reg) else "no", d["loc"] if d else None))
+    return out
+
+
+def rows_fsm_reg(ix, reg):
+    return [(t[0], t[1], t[2], t[3]) for t in ix.fsm(reg)["trans"]]
+
+
+def rows_clocks(ix, inst=None):
+    """[(clock source, edges, registers, reset sources, first process)]."""
+    dom = {}
+    for n in registers(ix, inst):
+        edge, clk = ix.clock(n)
+        e = dom.setdefault(clock_source(ix, clk), [set(), 0, set(), []])
+        e[0].add(edge)
+        e[1] += 1
+        rst = ix.reset(n)
+        if rst:
+            e[2].add(clock_source(ix, rst))
+        e[3] += [r[1] for r in ix.own_drivers(n) if r[0] == "data"]
+    out = []
+    for c in sorted(dom):
+        edges, cnt, rsts, locs = dom[c]
+        first = sorted((ix.proc(l) or (None, l))[1] for l in locs)
+        out.append((c, ",".join(sorted(edges)), cnt, ",".join(sorted(rsts)),
+                    sorted(first, key=_loc_key)[0] if first else None))
+    return out
+
+
+def _copy_of(ix, reg, src):
+    """Every data write of reg copies src unchanged (r <= src;), constants aside."""
+    leaf = src.rsplit(".", 1)[-1]
+    rows = [r for r in ix.own_drivers(reg) if r[0] == "data"]
+    copies = 0
+    for r in rows:
+        reads = [S.base(x) for x in r[3].split(",") if x]
+        if not reads:
+            continue
+        rhs = re.split(r"<=|(?<![=!<>])=(?!=)", r[2], maxsplit=1)[-1].strip().rstrip(";").strip()
+        if reads != [src] or rhs != leaf:
+            return False
+        copies += 1
+    return copies > 0
+
+
+def _synchronizer(ix, r1, src, dom):
+    """r1 <= src; and r1 is read only by registers of domain dom that copy it."""
+    if not _copy_of(ix, r1, src):
+        return False
+    nxt = [r for r in ix.own_loads(r1) if r[0] in ("data", "ctrl")]
+    stages = set(t for r in nxt for t in r[3].split(",") if t)
+    return bool(stages) and all(ix.clock(t) and clock_source(ix, ix.clock(t)[1]) == dom
+                                and _copy_of(ix, t, r1) for t in stages)
+
+
+def rows_cdc(ix, inst=None):
+    """Reads in one clock domain of what a register of another domain wrote,
+    directly or through combinational logic and ports:
+    [(signal read, from clock, to clock, read file:line, 2-flop|-)]."""
+    out, seen = [], set()
+    for src in registers(ix):
+        a = clock_source(ix, ix.clock(src)[1])
+        todo, visited = [src], set([src])
+        while todo:
+            n = todo.pop()
+            for r in ix.own_loads(n):
+                for t in [S.base(x) for x in r[3].split(",") if x]:
+                    c = ix.clock(t)
+                    if c is None:
+                        if r[0] in ("data", "port") and t not in visited:
+                            visited.add(t)
+                            todo.append(t)
+                        continue
+                    if n in (c[1], ix.reset(t)):
+                        continue  # the clock or the reset of t: an event, not data
+                    b = clock_source(ix, c[1])
+                    if b == a or not (_under(t, inst) or _under(n, inst)):
+                        continue
+                    key = (n, r[1], b)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    sync = "2-flop" if r[0] == "data" and _synchronizer(ix, t, n, b) else None
+                    out.append((n, a, b, r[1], sync))
+    return sorted(out, key=lambda x: (x[0], _loc_key(x[3])))
+
+
+_NEG = re.compile(r"^\s*!\s*\((.*)\)\s*$")
+
+
+def _holds(cond, leaf, active):
+    """Whether cond is true when the reset leaf is at its active level
+    (0 or 1): forms x, !x, ~x, x == C, x != C, !( ... ); None otherwise."""
+    c = cond.strip()
+    m = _NEG.match(c)
+    if m:
+        v = _holds(m.group(1), leaf, active)
+        return None if v is None else not v
+    while c.startswith("(") and c.endswith(")"):
+        c = c[1:-1].strip()
+    if c == leaf:
+        return active == 1
+    if re.match(r"^[!~]\s*%s$" % re.escape(leaf), c):
+        return active == 0
+    m = re.match(r"^%s\s*(==|!=)\s*(?:\d*'[bBdDhH])?([01])$" % re.escape(leaf), c)
+    if m:
+        eq = int(m.group(2)) == active
+        return eq if m.group(1) == "==" else not eq
+    return None
+
+
+def rows_uninit(ix, inst=None):
+    """Registers never given a value in their process's reset branch
+    (not-reset) or written by a clocked process with no reset event
+    (no-reset): [(register, clock, reset, status, first write)]."""
+    out = []
+    for n in registers(ix, inst):
+        rows = [r for r in ix.own_drivers(n) if r[0] == "data"]
+        edge, clk = ix.clock(n)
+        rst = ix.reset(n)
+        first = sorted((r[1] for r in rows), key=_loc_key)[0] if rows else None
+        if not rst:
+            out.append((n, clk, None, "no-reset", first))
+            continue
+        active = 0 if ix.reset_edge(n) == "negedge" else 1
+        leaf = rst.rsplit(".", 1)[-1]
+        if not any(ix.conditions(r[1]) and _holds(ix.conditions(r[1])[0], leaf, active) for r in rows):
+            out.append((n, clk, rst, "not-reset", first))
+    return out
+
+
 # ---------------------------------------------------------------- command line
 
 def _rel(loc, cwd):
@@ -356,7 +536,7 @@ def emit(out, header, rows, max_rows, cwd, empty="(none)"):
             return
         cells = []
         for h, c in zip(header, r):
-            c = _rel(c, cwd) if h in ("file:line", "process") and c else c
+            c = _rel(c, cwd) if h in ("file:line", "process", "read_at") and c else c
             cells.append("-" if c is None or c == "" else str(c).replace("\t", " ").replace("\n", " "))
         out.write("\t".join(cells) + "\n")
         n += 1
@@ -372,7 +552,8 @@ def run(cmd, args, opt, ix, out):
     notes += ix.notes
     names = []
     for a in args:
-        kinds = ("instance",) if cmd in ("tree", "ports", "params", "signals", "procs") else ("signal",)
+        kinds = (("instance",) if cmd in ("tree", "ports", "params", "signals", "procs", "clocks", "cdc", "uninit")
+                 else ("instance", "signal") if cmd == "fsm" else ("signal",))
         r = resolve(ix, a, kinds)
         if r != a and r != S.base(a):
             notes.append("%s is %s" % (a, r))
@@ -397,6 +578,19 @@ def run(cmd, args, opt, ix, out):
             notes.append("%s does not depend on %s%s" % (
                 names[0], names[1], "" if opt["through"] else
                 " combinationally (--through-regs also follows registers)"))
+    elif cmd == "fsm":
+        if names and names[0] in ix.fsms():
+            cmd, rows = "fsm-reg", rows_fsm_reg(ix, names[0])
+        elif names and names[0] not in ix.instances():
+            raise NotFound("%s is not a state machine register (rtlq fsm lists them)" % names[0])
+        else:
+            rows = rows_fsm(ix, names[0] if names else None)
+    elif cmd == "clocks":
+        rows = rows_clocks(ix, names[0] if names else None)
+    elif cmd == "cdc":
+        rows = rows_cdc(ix, names[0] if names else None)
+    elif cmd == "uninit":
+        rows = rows_uninit(ix, names[0] if names else None)
     for n in notes:
         out.write(("# note: " + n).replace("\t", " ").replace("\n", " ") + "\n")
     emit(out, COLS[cmd], rows, opt["max"], opt["cwd"] or os.getcwd())
