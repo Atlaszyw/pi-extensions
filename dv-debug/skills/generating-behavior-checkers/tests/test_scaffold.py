@@ -1,10 +1,13 @@
 import os
+import sys
 import subprocess
 import unittest
 
 from helpers import Work, run
 
-SLANG = os.environ.get("CHKGEN_SLANG", "/home/main/Projects/slang/build/bin/slang")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chklib.lint import find_slang  # noqa: E402
+SLANG = find_slang()
 
 
 class Scaffold(unittest.TestCase):

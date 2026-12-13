@@ -185,5 +185,30 @@ class LintS3(unittest.TestCase):
         self.assertHas("WARN", "s3/slang-missing")
 
 
+class FindSlang(unittest.TestCase):
+    def test_find_slang_prefers_env_then_path(self):
+        import os
+        import shutil
+        import stat
+        import sys
+        import tempfile
+        from helpers import TOOL
+        sys.path.insert(0, str(TOOL.parent))
+        from chklib import lint
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        fake = os.path.join(d, "slang")
+        with open(fake, "w") as fh:
+            fh.write("#!/bin/sh\n")
+        os.chmod(fake, stat.S_IRWXU)
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        os.environ["CHKGEN_SLANG"] = "/opt/x/slang"
+        self.assertEqual(lint.find_slang(), "/opt/x/slang")
+        del os.environ["CHKGEN_SLANG"]
+        os.environ["PATH"] = d
+        self.assertEqual(lint.find_slang(), fake)
+
+
 if __name__ == "__main__":
     unittest.main()

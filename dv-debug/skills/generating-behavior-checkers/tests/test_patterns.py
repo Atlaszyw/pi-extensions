@@ -4,6 +4,7 @@ installed as a checker (labels a_/c_/chk_register, no raw [CHK: lines, no forbid
 conventions the gate cannot see (one module + its bind per file, reporting only through chk_pkg, chk_on() only
 called once and stored)."""
 import os
+import sys
 import pathlib
 import re
 import shutil
@@ -16,7 +17,9 @@ from helpers import TOOL, Work, run
 SKILLS = TOOL.parent.parent
 PATTERNS = SKILLS / "writing-behavior-checkers" / "reference" / "patterns"
 TEMPLATES = TOOL.parent / "chklib" / "templates"
-SLANG = os.environ.get("CHKGEN_SLANG", "/home/main/Projects/slang/build/bin/slang")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chklib.lint import find_slang  # noqa: E402
+SLANG = find_slang()
 UVM_SRC = os.environ.get("CHKGEN_UVM_SRC", "/home/main/Projects/uvm_learn/src")
 
 EXPECTED = {"ord_seq.sv", "lat_exact.sv", "disp_qualified.sv", "arb_prio.sv", "gate_never.sv", "cap_shadow.sv",

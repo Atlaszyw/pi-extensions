@@ -229,6 +229,22 @@ def s2_env(ctx):
 # ---- stage 3 ---------------------------------------------------------------
 
 SLANG_DEFAULT = "/home/main/Projects/slang/build/bin/slang"
+
+
+def find_slang():
+    """CHKGEN_SLANG, else slang on PATH, else ~/.local/bin/slang, else
+    SLANG_DEFAULT (returned even when missing: s3/slang-missing names it)."""
+    env = os.environ.get("CHKGEN_SLANG")
+    if env:
+        return env
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, "slang")
+        if d and os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    p = os.path.expanduser("~/.local/bin/slang")
+    if os.path.isfile(p) and os.access(p, os.X_OK):
+        return p
+    return SLANG_DEFAULT
 UVM_SRC_DEFAULT = "/home/main/Projects/uvm_learn/src"
 LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
@@ -357,7 +373,7 @@ def s3_slang(ctx):
     flist = os.path.join(scaffold.gen_dir(root), "checkers.f")
     if not os.path.isfile(flist):
         return [E("s3/no-filelist", "checkers.f", "checkers.f not found; run `chkgen.py scaffold`")]
-    exe = os.environ.get("CHKGEN_SLANG", SLANG_DEFAULT)
+    exe = find_slang()
     if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):
         return [W("s3/slang-missing", exe, "slang not found; set CHKGEN_SLANG; precheck skipped")]
     with open(flist, encoding="utf-8") as f:
