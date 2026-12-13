@@ -137,6 +137,11 @@ stays a usage error. A name that is not in the FSDB (exit 2) gets
 `# note: <name> is a parameter: <value>`. `sva`, `state` and the `cause` column need slang's
 index (with `FSDBQ_ENGINE=kdb`, `sva`/`state` exit 3 and `cause` is `-`).
 
+No FSDB yet, only RTL? `rtlq` (`python3 <this skill's directory>/rtlq.py`, see `rtlq.md`) asks
+slang the same driver/load questions, plus the instance tree, ports, parameters, signal widths,
+state machines, clock domains, crossings and registers without a reset, from RTL files, a
+directory, a filelist or a compile command.
+
 `timeline`: `produced` = when that stage's current value was written (its last change at or
 before the probe time); `produced_rel` = cycles from @T to that write; `inputs@produce` = the
 statement's reads just before that edge (`reg`) or at it (`comb`). It walks **one** chain — by default the input equal to the row's value, else the

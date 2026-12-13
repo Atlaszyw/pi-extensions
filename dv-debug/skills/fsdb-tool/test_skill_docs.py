@@ -33,7 +33,7 @@ sys.path.insert(0, OBJ_DIR)
 import objq  # noqa: E402
 
 DOC_DIRS = ("fsdb-tool", "debugging-with-waveforms", "fsdb-class-objects", "fsdb-rc")
-SOURCES = [os.path.join(HERE, "fsdbq_core.py"), os.path.join(HERE, "fsdb_tool.py"), os.path.join(HERE, "slang_db.py"),
+SOURCES = [os.path.join(HERE, "fsdbq_core.py"), os.path.join(HERE, "fsdb_tool.py"), os.path.join(HERE, "slang_db.py"), os.path.join(HERE, "rtlq.py"),
            os.path.join(RC_DIR, "fsdbrc.py"),
            os.path.join(OBJ_DIR, "objq.py"), os.path.join(OBJ_DIR, "fsdbobj_client.py")]
 
