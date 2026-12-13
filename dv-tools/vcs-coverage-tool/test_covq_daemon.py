@@ -3,7 +3,7 @@
 whose pynpi logs init/open/close, and copies of the real covq and fsdbq
 wrappers, client and server. Python 3.6+.
 
-    python3 skills/vcs-coverage-tool/test_covq_daemon.py
+    python3 dv-tools/vcs-coverage-tool/test_covq_daemon.py
 
 The same checks against the real Verdi and the covfix fixture are in
 test_covq.sh (daemon and direct agree).
@@ -69,8 +69,9 @@ def open(path):
 class CovqDaemonTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="covqd.")
-        # the skills layout: fsdb-tool/ and vcs-coverage-tool/ side by side
-        for d, files in (("fsdb-tool", ("fsdbq", "fsdbq_client.py", "fsdb_tool.py", "fsdbq_core.py", "verdi_env.sh")),
+        # the dv-tools layout: fsdb-tool/ and vcs-coverage-tool/ side by side (fsdb_tool imports slang_db)
+        for d, files in (("fsdb-tool", ("fsdbq", "fsdbq_client.py", "fsdb_tool.py", "fsdbq_core.py", "verdi_env.sh",
+                                       "slang_db.py", "vcs-compat.f")),
                          ("vcs-coverage-tool", ("covq", "covq.py"))):
             os.makedirs(os.path.join(self.tmp, "skills", d))
             for f in files:

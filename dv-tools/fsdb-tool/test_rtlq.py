@@ -184,7 +184,7 @@ class TestAnalyses(RtlqCase):
         self.assertEqual(rows, [])
 
 
-REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 BUNDLE = ("slang_db.py", "rtlq.py", "vcs-compat.f", "rtlq.md")
 COPIES = ("dv-vp/skills/vplan-tools/rtlq", "dv-rampup/skills/ramping-up-on-legacy-rtl/rtlq")
 

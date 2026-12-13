@@ -10,6 +10,6 @@ if [ -z "$py" ] && command -v python3 >/dev/null 2>&1 &&
 fi
 if [ -z "$py" ]; then
 	who=dv-debug-mcp
-	source "$here/../skills/fsdb-tool/verdi_env.sh" || exit 1
+	source "$here/../fsdb-tool/verdi_env.sh" || exit 1
 fi
-exec "$py" "$here/dv_debug_mcp.py" "$@"
+exec "$py" "$here/dv_tools_mcp.py" "$@"

@@ -8,7 +8,7 @@
 set -euo pipefail
 pkg=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 dir=${1:-$HOME/Tools/fsdb_tool}
-s=$pkg/skills
+s=$pkg
 mkdir -p "$dir"
 (cd "$s/fsdb-tool" && cp fsdb_tool.py fsdbq_core.py fsdbq verdi_env.sh fsdbq_client.py slang_db.py vcs-compat.f rtlq.py rtlq.md "$dir/")
 (cd "$s/fsdb-class-objects" && cp objq objq.py fsdbobj_client.py fsdbobj.cpp build_fsdbobj.sh "$dir/")

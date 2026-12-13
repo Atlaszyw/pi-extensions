@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The skill docs say exactly what the tools do (spec 10.2). Runs locally
-(no Verdi): python3 skills/fsdb-tool/test_skill_docs.py
+(no Verdi): python3 dv-debug/skills/fsdb-tool/test_skill_docs.py
+The tools are read from the dv-tools package next to dv-debug.
 
 1. every fsdbq / objq / fsdbrc command template in the docs parses with the
    real command-line definition (placeholders filled with sample values);
@@ -17,23 +18,26 @@ import shlex
 import sys
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
 SKILLS = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
+TOOLS = os.path.join(os.path.dirname(os.path.dirname(SKILLS)), "dv-tools")
+FSDBQ_DIR = os.path.join(TOOLS, "fsdb-tool")
+sys.path.insert(0, FSDBQ_DIR)
 import fsdbq_core as core  # noqa: E402
 
-RC_DIR = os.path.join(SKILLS, "fsdb-rc")
+RC_DIR = os.path.join(TOOLS, "fsdb-rc")
 fsdbrc = None
 if os.path.isfile(os.path.join(RC_DIR, "fsdbrc.py")):
     sys.path.insert(0, RC_DIR)
     import fsdbrc  # noqa: E402,F401
 
-OBJ_DIR = os.path.join(SKILLS, "fsdb-class-objects")
+OBJ_DIR = os.path.join(TOOLS, "fsdb-class-objects")
 sys.path.insert(0, OBJ_DIR)
 import objq  # noqa: E402
 
 DOC_DIRS = ("fsdb-tool", "debugging-with-waveforms", "fsdb-class-objects", "fsdb-rc")
-SOURCES = [os.path.join(HERE, "fsdbq_core.py"), os.path.join(HERE, "fsdb_tool.py"), os.path.join(HERE, "slang_db.py"), os.path.join(HERE, "rtlq.py"),
+SOURCES = [os.path.join(FSDBQ_DIR, "fsdbq_core.py"), os.path.join(FSDBQ_DIR, "fsdb_tool.py"), os.path.join(FSDBQ_DIR, "slang_db.py"),
+           os.path.join(FSDBQ_DIR, "rtlq.py"),
            os.path.join(RC_DIR, "fsdbrc.py"),
            os.path.join(OBJ_DIR, "objq.py"), os.path.join(OBJ_DIR, "fsdbobj_client.py")]
 
@@ -293,7 +297,7 @@ class TestValueExamples(unittest.TestCase):
 # `fsdb_value fsdb=F signals=[a, b] at=<T>-1ps` in the docs: the dv-debug MCP
 # tool exists, takes those parameters, and they become words the real command
 # line accepts (same placeholders as the command templates).
-MCP_PATH = os.path.join(os.path.dirname(SKILLS), "mcp", "dv_debug_mcp.py")
+MCP_PATH = os.path.join(TOOLS, "mcp", "dv_tools_mcp.py")
 CALL_HEAD = re.compile(r"^(fsdb|cov|obj)_[a-z_]+(\s|$)")
 CALL_DOC_DIRS = DOC_DIRS + ("vcs-coverage-tool",)
 NUM_PARAMS = ("max", "depth", "max_stages", "first")
@@ -369,11 +373,11 @@ def tool_calls(text):
 
 class TestToolCalls(unittest.TestCase):
     def test_calls_parse(self):
-        spec = __import__("importlib.util").util.spec_from_file_location("dv_debug_mcp", MCP_PATH)
+        spec = __import__("importlib.util").util.spec_from_file_location("dv_tools_mcp", MCP_PATH)
         mcp = __import__("importlib.util").util.module_from_spec(spec)
         spec.loader.exec_module(mcp)
         tools = mcp.build_tools()
-        covq = mcp.load("covq_docs", os.path.join(SKILLS, "vcs-coverage-tool", "covq.py"))
+        covq = mcp.load("covq_docs", os.path.join(TOOLS, "vcs-coverage-tool", "covq.py"))
         bad, seen = [], 0
         for d in CALL_DOC_DIRS:
             for path in sorted(glob.glob(os.path.join(SKILLS, d, "*.md"))):

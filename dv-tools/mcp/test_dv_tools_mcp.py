@@ -2,7 +2,7 @@
 """Tests for the dv-debug MCP server. No Verdi needed: fake fsdbq/covq/fsdbrc
 print the words they were given. Python 3.6+.
 
-    python3 dv-debug/mcp/test_dv_debug_mcp.py
+    python3 dv-tools/mcp/test_dv_tools_mcp.py
 """
 import importlib.util
 import json
@@ -17,8 +17,8 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER = os.path.join(HERE, "dv_debug_mcp.py")
-SKILLS = os.path.join(os.path.dirname(HERE), "skills")
+SERVER = os.path.join(HERE, "dv_tools_mcp.py")
+SKILLS = os.path.dirname(HERE)  # the tool directories (dv-tools)
 
 
 def load(name, path):
@@ -28,7 +28,7 @@ def load(name, path):
     return mod
 
 
-mcp = load("dv_debug_mcp", SERVER)
+mcp = load("dv_tools_mcp", SERVER)
 
 FAKE = r'''#!/usr/bin/env python3
 import json, os, signal, sys, time

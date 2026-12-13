@@ -7,9 +7,6 @@
   "pi": {
     "skills": [
       "./skills"
-    ],
-    "extensions": [
-      "./extensions"
     ]
   }
 }

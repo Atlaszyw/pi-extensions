@@ -236,7 +236,8 @@ def _s1_reextract(d, tool, w, chk):
 def _rtlq_path():
     """dv-debug's rtlq.py (fsdb-tool next to this skill), or the one beside chkgen in a flat install."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for p in (os.path.join(os.path.dirname(here), "fsdb-tool", "rtlq.py"), os.path.join(here, "rtlq.py")):
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(here))))
+    for p in (os.path.join(repo, "dv-tools", "fsdb-tool", "rtlq.py"), os.path.join(here, "rtlq.py")):
         if os.path.isfile(p):
             return p
     return None

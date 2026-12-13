@@ -39,12 +39,12 @@ VERSION = "0.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SKILLS = os.path.join(os.path.dirname(HERE), "skills")
+TOOLS = os.path.dirname(HERE)  # the dv-tools package: one directory per tool
 SRC = {
-    "fsdbq": os.path.join(SKILLS, "fsdb-tool"),
-    "covq": os.path.join(SKILLS, "vcs-coverage-tool"),
-    "fsdbrc": os.path.join(SKILLS, "fsdb-rc"),
-    "objq": os.path.join(SKILLS, "fsdb-class-objects"),
+    "fsdbq": os.path.join(TOOLS, "fsdb-tool"),
+    "covq": os.path.join(TOOLS, "vcs-coverage-tool"),
+    "fsdbrc": os.path.join(TOOLS, "fsdb-rc"),
+    "objq": os.path.join(TOOLS, "fsdb-class-objects"),
 }
 
 INSTRUCTIONS = """\

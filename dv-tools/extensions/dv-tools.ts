@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const launcher = join(dirname(fileURLToPath(import.meta.url)), "..", "mcp", "dv-debug-mcp");
+const launcher = join(dirname(fileURLToPath(import.meta.url)), "..", "mcp", "dv-tools-mcp");
 
 export default function (pi: ExtensionAPI) {
 	if (process.env.DV_DEBUG_MCP === "0") return;

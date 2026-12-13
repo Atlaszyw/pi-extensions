@@ -49,7 +49,7 @@ directory rtlq runs in. `# note:` lines come first and say where the answers are
 **Exit status:** 0 ok; 1 usage (unknown command, missing argument, no sources); 2 a name not in
 the design (stderr lists candidates with the same last part); 3 slang not found or no AST.
 
-The examples below run in `dv-debug/skills/fsdb-tool` on its test designs.
+The examples below run in `dv-tools/fsdb-tool` on its test designs.
 
 ## Structure
 

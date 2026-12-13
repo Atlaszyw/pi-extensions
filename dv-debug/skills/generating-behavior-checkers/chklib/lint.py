@@ -217,7 +217,8 @@ def _slang_db():
     """slang_db from dv-debug's fsdb-tool (this package), or next to chkgen in a flat install."""
     import importlib
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    for d in (os.path.join(os.path.dirname(here), "fsdb-tool"), here):
+    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(here))))
+    for d in (os.path.join(repo, "dv-tools", "fsdb-tool"), here):
         if os.path.isfile(os.path.join(d, "slang_db.py")):
             if d not in sys.path:
                 sys.path.insert(0, d)
@@ -245,7 +246,7 @@ def _design(ctx):
         return ctx._design
     S = _slang_db()
     if S is None:
-        ctx._design = None, "slang_db.py not found (dv-debug/skills/fsdb-tool)"
+        ctx._design = None, "slang_db.py not found (dv-tools/fsdb-tool)"
         return ctx._design
     exe = find_slang()
     if not (os.path.isfile(exe) and os.access(exe, os.X_OK)):

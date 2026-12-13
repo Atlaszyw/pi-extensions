@@ -1,0 +1,12 @@
+{
+  "name": "dv-tools",
+  "private": true,
+  "keywords": [
+    "pi-package"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions"
+    ]
+  }
+}
