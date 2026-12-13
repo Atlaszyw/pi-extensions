@@ -158,7 +158,7 @@ class TestIndex(unittest.TestCase):
         return [r for r in rs if kind is None or r[0] == kind]
 
     def test_names(self):
-        for n in ("top.cnt", "top.g_off[1].w", "top.g_off[2].w", "top.genblk2.t", "top.u_a.q",
+        for n in ("top.cnt", "top.g_off[1].w", "top.g_off[2].w", "top.genblk3.t", "top.u_a.q",
                   "top.u_a.r", "top.ifc.v", "top.u_a.u_mon.seen", "top.n"):
             self.assertIn(n, self.ix.names)
         self.assertIn("top.u_arr[1].r", self.ix.names)
@@ -305,6 +305,10 @@ class TestIndex(unittest.TestCase):
         self.assertEqual([r[1] for r in self.rows("drivers", "top.v0", "data")], [mark("v0_init")])
         self.assertEqual([r[1] for r in self.rows("drivers", "top.en_init", "data")], [mark("en_init")])
 
+    def test_conditional_tie(self):
+        self.assertEqual(self.rows("drivers", "top.gc[0].u.ld", "port"), [["port", mark("gc"), "ld", ""]])
+        self.assertEqual([r[3] for r in self.rows("drivers", "top.gc[1].u.ld", "port")], ["top.ld"])
+
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
         self.assertEqual(self.ix.drivers("top.nope"), [])
@@ -426,6 +430,14 @@ class TestLoad(TempDir):
         ix = S.load(dd, ["top"])
         self.assertEqual(len(ix.loads("top.clk")), 20000)
         self.assertLess(time.time() - t0, 10)
+
+    def test_two_tops(self):
+        dd = os.path.join(self.tmp, "two", "simv.daidir")
+        write(os.path.join(dd, "vcs_rebuild"), "vcs '%s' -o simv\n" % os.path.join(HERE, "testdata", "slang", "two_tops.sv"))
+        ix = S.load(dd, ["top1", "top2"])
+        self.assertIn("top1.a", ix.names)
+        self.assertIn("top2.c", ix.names)
+        self.assertEqual(ix.drivers("top2.c")[0][3], "top2.d")
 
     def test_errors_kept(self):
         with open(self.src, "a") as fh:

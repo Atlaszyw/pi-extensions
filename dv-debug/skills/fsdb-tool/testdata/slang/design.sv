@@ -117,6 +117,9 @@ module top;
 
   sub u2 [1:0][1:0] (.clk(clk), .ld(ld), .d(din), .q());
   sub u_tie (.clk(clk), .ld(1'b1), .d(din), .q());     // L:u_tie
+  for (genvar k = 0; k < 2; k++) begin : gc
+    sub u (.clk(clk), .ld(k == 1 ? ld : 1'b0), .d(din), .q());  // L:gc
+  end
 
   localparam int W = 4;
   logic [3:0] y3;

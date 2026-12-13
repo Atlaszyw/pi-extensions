@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 2
+FORMAT = 3
 
 
 def find_slang():
@@ -405,7 +405,13 @@ class _Builder(object):
             return self.reads(b, out, side)
         if k == "MemberAccess":
             return self.reads(e.get("value"), out, side)
-        if k == "ConditionalOp":  # as the KDB lists them: both data arms, then the condition
+        if k == "ConditionalOp":
+            cv = [c.get("expr", {}).get("constant") if isinstance(c, dict) else None
+                  for c in e.get("conditions") or []]
+            if len(cv) == 1 and cv[0] is not None and _CONST.match(cv[0]):
+                # constant in this instance (k == 1 ? b : 1'b0): only the live arm is read
+                return self.reads(e.get("right") if _is_zero(cv[0]) else e.get("left"), out, side)
+            # as the KDB lists them: both data arms, then the condition
             return self.reads([e.get("left"), e.get("right"), e.get("conditions")], out, side)
         for key, v in e.items():
             if isinstance(v, (dict, list)) and key != "type":
@@ -658,6 +664,22 @@ def _is_zero(c):
     return set(re.sub(r"^\d*'[sS]?[bBdDhHoO]", "", c).replace("_", "")) <= set("0")
 
 
+def _load_json_stream(path):
+    """slang --ast-json with several --ast-json-scope writes one JSON value per
+    scope, separated by commas and no enclosing [ ]: every value, in order."""
+    import json
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        text = fh.read()
+    dec, out, i, n = json.JSONDecoder(), [], 0, len(text)
+    while True:
+        while i < n and (text[i].isspace() or text[i] == ","):
+            i += 1
+        if i >= n:
+            return out
+        obj, i = dec.raw_decode(text, i)
+        out.append(obj)
+
+
 def _roots(ast):
     if isinstance(ast, dict) and "design" in ast:
         return ast["design"]
@@ -771,8 +793,7 @@ def load(daidir, tops):
         if os.path.getsize(jpath) == 0:
             last = [ln for ln in out.splitlines() if ln.strip()][-1:] or [""]
             raise SlangUnavailable("slang produced no AST (exit %d): %s" % (p.returncode, last[0].strip()))
-        with open(jpath, encoding="utf-8", errors="replace") as fh:
-            ix = index_from_ast(json.load(fh), cwd)
+        ix = index_from_ast(_load_json_stream(jpath), cwd)
         try:  # every file slang read, include files too: the stamp and the notes watch them
             with open(dpath, encoding="utf-8", errors="replace") as fh:
                 ix.files.update(os.path.realpath(os.path.join(cwd, ln.strip())) for ln in fh if ln.strip())
