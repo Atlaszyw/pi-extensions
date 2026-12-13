@@ -351,6 +351,38 @@ class TestIndex(unittest.TestCase):
         self.assertEqual(self.ix.conditions(mark("lut_def")), ["sel: default"])
         self.assertEqual(self.ix.conditions(mark("sub_q")), [])
 
+    def test_assertion(self):
+        a = self.ix.assertion("a_req")
+        self.assertEqual(a["name"], "top.a_req")
+        self.assertEqual(a["kind"], "assert")
+        self.assertEqual(tuple(a["clock"]), ("posedge", "top.clk"))
+        self.assertEqual(a["disable"], "!rst_n")
+        self.assertEqual(sorted(a["reads"]), ["top.req", "top.st"])
+        self.assertEqual(a["loc"], mark("a_req"))
+        self.assertIn("##[1:2]", a["property"])
+        self.assertEqual(self.ix.assertion("top.a_req"), a)
+        self.assertIsNone(self.ix.assertion("nope"))
+        self.assertIn("top.a_req", [x["name"] for x in self.ix.assertions()])
+
+    def test_coverpoint(self):
+        c = self.ix.coverpoint(mark("cp_mode"), "cp_mode")
+        self.assertEqual(c["expr"], "sel")
+        self.assertEqual(c["iff"], "en")
+        self.assertEqual(c["bins"]["hi"], "[2:3]")
+        self.assertEqual(c["bins"]["lo"], "0, 1")
+        self.assertIn("posedge clk", c["event"])
+        self.assertIsNone(self.ix.coverpoint(mark("cp_mode"), "nope"))
+
+    def test_fsm(self):
+        f = self.ix.fsm("top.st")
+        self.assertEqual(f["reset"], "IDLE")
+        self.assertEqual(sorted(f["states"]), ["BUSY", "DONE", "IDLE"])
+        trans = [tuple(t) for t in f["trans"]]
+        self.assertIn(("IDLE", "BUSY", "req", mark("fsm_idle")), trans)
+        self.assertIn(("BUSY", "DONE", "", mark("fsm_busy")), trans)
+        self.assertIsNone(self.ix.fsm("top.cnt"))
+        self.assertIsNone(self.ix.fsm("top.lut"))
+
     def test_query_with_select(self):
         self.assertEqual(self.ix.drivers("top.cnt[3:0]"), self.ix.drivers("top.cnt"))
         self.assertEqual(self.ix.drivers("top.nope"), [])

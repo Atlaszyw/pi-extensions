@@ -131,6 +131,22 @@ module top;
 
   initial force u_a.d = 4'h0;                          // L:force
 
+  typedef enum logic [1:0] {IDLE, BUSY, DONE} st_e;
+  st_e st;
+  logic req;
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) st <= IDLE;                            // L:fsm_rst
+    else case (st)
+      IDLE: if (req) st <= BUSY;                       // L:fsm_idle
+      BUSY: st <= DONE;                                // L:fsm_busy
+      DONE: st <= IDLE;                                // L:fsm_done
+    endcase
+  a_req: assert property (@(posedge clk) disable iff (!rst_n) req |-> ##[1:2] st == BUSY);  // L:a_req
+  covergroup cg @(posedge clk);
+    cp_mode: coverpoint sel iff (en) { bins lo = {0, 1}; bins hi = {[2:3]}; }  // L:cp_mode
+  endgroup
+  cg cg_i = new;
+
   /*注释*/ assign y5 = din[0];                          // L:utf8
   initial $display("完成 %b", y5);                     // L:utf8_str
 

@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 4
+FORMAT = 5
 
 
 def find_slang():
@@ -204,6 +204,9 @@ class Index(object):
         self._pruned_in = set()  # (instance, file:line) under a constant-false condition
         self._const = {}      # signal -> {file:line: constant it is driven with there}
         self._conds = {}      # statement file:line -> enclosing conditions, outermost first
+        self._asserts = []    # labeled concurrent assertions (dicts, see assertion())
+        self._cps = {}        # "file:line|name" -> coverpoint dict
+        self._fsm = {}        # state register -> {"reset", "states", "trans"}
 
     # -- queries
     def _through(self, tab, name, seen, rows, have):
@@ -305,6 +308,32 @@ class Index(object):
             vals.add(c)
         return vals.pop() if len(vals) == 1 else None
 
+    def assertions(self):
+        return [dict(a) for a in self._asserts]
+
+    def assertion(self, name):
+        """A labeled concurrent assertion by full name (top.u.a_req) or by a
+        unique suffix (a_req, u.a_req): {name, kind, loc, clock (edge, sig) or
+        None, disable, disable_reads, property, reads}; None when unknown or
+        ambiguous."""
+        hit = [a for a in self._asserts if a["name"] == name]
+        if not hit:
+            hit = [a for a in self._asserts if a["name"].endswith("." + name)]
+        return dict(hit[0]) if len(hit) == 1 else None
+
+    def coverpoint(self, loc, name):
+        """{name, expr, iff, event, bins: {bin: values}} of the coverpoint
+        declared at loc, or None."""
+        c = self._cps.get("%s|%s" % (loc, name))
+        return dict(c) if c else None
+
+    def fsm(self, name):
+        """A register a case statement selects on and assigns in its items:
+        {reset, states, trans: [(from, to, condition, file:line)]}, or None."""
+        f = self._fsm.get(self.known(name) or base(name))
+        return {"reset": f["reset"], "states": list(f["states"]),
+                "trans": [tuple(t) for t in f["trans"]]} if f else None
+
     def conditions(self, loc):
         """What must hold for the statement at loc to run: the enclosing
         conditions, outermost first ('!(c)' in an else, 'sel == L' in a case
@@ -328,7 +357,8 @@ class Index(object):
                 "ports": self._ports, "proc": self._proc, "clk": self._clk, "rst": self._rst,
                 "dims": self._dims, "params": self._params,
                 "pruned_in": sorted(list(x) for x in self._pruned_in),
-                "const": self._const, "conds": self._conds}
+                "const": self._const, "conds": self._conds,
+                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm}
 
     @classmethod
     def from_json(cls, d):
@@ -348,6 +378,9 @@ class Index(object):
         ix._pruned_in = set(tuple(x) for x in d["pruned_in"])
         ix._const = d["const"]
         ix._conds = d["conds"]
+        ix._asserts = [dict(a, clock=tuple(a["clock"]) if a["clock"] else None) for a in d["asserts"]]
+        ix._cps = d["cps"]
+        ix._fsm = d["fsm"]
         return ix
 
 
@@ -363,6 +396,7 @@ class _Builder(object):
         self.scope = ""     # the instance pass 2 is in
         self.proc = None    # (kind, process file:line) of the statements being walked
         self.conds = []     # enclosing condition texts of the statement being walked
+        self.fsm_ctx = []   # (selector register, item labels, conds depth) of enclosing case items
 
     # -- source text and locations
     def _file(self, f):
@@ -573,6 +607,13 @@ class _Builder(object):
             c = self.const_text(right)
             for t in ts:
                 self.ix._const.setdefault(t, {})[loc] = c
+        for reg, labels, depth in self.fsm_ctx:
+            if reg in ts:
+                to = self.const_text(right) if not rs else self.text(right)
+                cond = " && ".join(self.conds[depth:])
+                f = self.ix._fsm.setdefault(reg, {"reset": None, "states": [], "trans": []})
+                for lab in labels:
+                    f["trans"].append([lab, to, cond, loc])
         csv = ",".join(rs)
         for t in ts:
             self.ix._add(self.ix._drv, t, ("data", loc, text, csv))
@@ -617,6 +658,74 @@ class _Builder(object):
         # rows carry their reads twice: as the csv field and as a list (for loads)
         return ("ctrl", loc, text, ",".join(cs), tuple(cs + [y for y in side if y not in cs]))
 
+    def assertion(self, a, label):
+        ps = a.get("propertySpec") or {}
+        clock = None
+        if ps.get("kind") == "Clocking":
+            ev = ps.get("clocking") or {}
+            x = self.reads(ev.get("expr"), [], []) if ev.get("kind") == "SignalEvent" else []
+            if x:
+                clock = (_EDGE.get(ev.get("edge"), "edge"), base(x[0]))
+            ps = ps.get("expr") or {}
+        disable, dreads = "", []
+        if ps.get("kind") == "DisableIff":
+            disable = self.text(ps.get("condition"))
+            dreads = [base(x) for x in self.reads(ps.get("condition"), [], [])]
+            ps = ps.get("expr") or {}
+        side = []
+        reads = self.reads(ps, [], side)
+        self.ix._asserts.append({
+            "name": "%s.%s" % (self.scope, label) if self.scope else label,
+            "kind": str(a.get("assertionKind", "assert")).lower(), "loc": self.loc(a),
+            "clock": clock, "disable": disable, "disable_reads": sorted(set(dreads)),
+            "property": self.text(ps), "reads": sorted(set(base(x) for x in reads + side))})
+
+    def covergroup(self, cg):
+        """The coverpoints of a covergroup type: expression (from the source
+        line), iff, bins, the sampling event."""
+        found, events = [], []
+
+        def scan(n):
+            if isinstance(n, list):
+                for v in n:
+                    scan(v)
+            elif isinstance(n, dict):
+                if n.get("kind") == "Coverpoint":
+                    found.append(n)
+                    return
+                if isinstance(n.get("event"), dict):
+                    events.append(n["event"])
+                for key in ("members", "body"):
+                    scan(n.get(key))
+        scan(cg)
+        event = self.text(events[0]) if events else ""
+        for m in found:
+            loc = self.loc(m)
+            line = self.source_line(m)
+            mm = re.search(r"\bcoverpoint\s+(.+?)(?:\s+iff\b|\s*\{|\s*;|$)", line)
+            bins = {}
+            for b in m.get("members") or []:
+                if isinstance(b, dict) and b.get("kind") == "CoverageBin":
+                    bins[b.get("name")] = ", ".join(self.text(v) for v in b.get("values") or [])
+            self.ix._cps["%s|%s" % (loc, m.get("name"))] = {
+                "name": m.get("name"), "expr": mm.group(1).strip() if mm else "",
+                "iff": self.text(m.get("iff")) if isinstance(m.get("iff"), dict) else "",
+                "event": event, "bins": bins}
+
+    def source_line(self, sym):
+        """The source line a symbol is declared on (ASCII-safe)."""
+        f, ln = sym.get("source_file"), sym.get("source_line")
+        if not f or not ln:
+            return ""
+        p = self._file(f)
+        if p not in self.src:
+            self.text({"source_file_start": f, "source_line_start": ln, "source_line_end": ln,
+                       "source_column_start": 1, "source_column_end": 1})
+        lines = self.src.get(p) or []
+        if ln > len(lines):
+            return ""
+        return lines[ln - 1].decode("utf-8", "replace").encode("ascii", "backslashreplace").decode("ascii")
+
     def dead(self, s):
         """Record every statement under a constant-false branch as pruned."""
         if isinstance(s, list):
@@ -652,6 +761,9 @@ class _Builder(object):
                 for x in rs + side:
                     self.ix._add(self.ix._lds, base(x), ("data", self.loc(s), self.text(s), ""))
             return
+        if k == "Block" and (s.get("body") or {}).get("kind") == "ConcurrentAssertion" and s.get("block"):
+            self.assertion(s["body"], s["block"].split(" ", 1)[-1])
+            return
         if k == "ProceduralAssign":  # force x = e; / assign x = e; in a process
             a = s.get("assignment") or {}
             if a.get("kind") == "Assignment":
@@ -677,12 +789,21 @@ class _Builder(object):
             row = self.cond_row(s, [s.get("expr")] + [it.get("expressions") for it in items],
                                 "case (%s) ..." % self.text(s.get("expr")))
             sel = self.text(s.get("expr"))
+            reg = self.sym(s.get("expr")) if (s.get("expr") or {}).get("kind") == "NamedValue" else None
             for it in items:
                 labels = [self.text(x) for x in it.get("expressions") or []]
                 cond = ("%s == %s" % (sel, labels[0]) if len(labels) == 1
                         else "%s in {%s}" % (sel, ", ".join(labels)))
+                if reg:
+                    self.fsm_ctx.append((reg, labels, len(self.conds) + 1))
                 self.nested(it.get("stmt"), ctrl + [row], ev, cond)
+                if reg:
+                    self.fsm_ctx.pop()
+            if reg:
+                self.fsm_ctx.append((reg, ["default"], len(self.conds) + 1))
             self.nested(s.get("defaultCase"), ctrl + [row], ev, "%s: default" % sel)
+            if reg:
+                self.fsm_ctx.pop()
             return
         if k in ("WhileLoop", "DoWhileLoop"):
             row = self.cond_row(s, s.get("cond"), "while (%s) ..." % self.text(s.get("cond")))
@@ -717,7 +838,10 @@ class _Builder(object):
         k = n.get("kind")
         if k == "GenerateBlock" and n.get("isUninstantiated"):
             return
-        if k in ("ClassType", "Package", "GenericClassDef", "CovergroupType"):
+        if k in ("ClassType", "Package", "GenericClassDef"):
+            return
+        if k == "CovergroupType":
+            self.covergroup(n)
             return
         scope = self.scope_of.get(id(n), scope)
         self.scope = scope
@@ -879,6 +1003,20 @@ def index_from_ast(ast, cwd):
         if not any(r[0] == "data" for r in b.ix._drv.get(t, ())):
             b.proc, b.conds = proc, []
             b.assign(*args)
+    for reg, f in b.ix._fsm.items():
+        rst = b.ix.reset(reg)
+        inside = set(t[3] for t in f["trans"])
+        for loc, c in b.ix._const.get(reg, {}).items():
+            if loc in inside:
+                continue
+            conds = b.ix._conds.get(loc, [])
+            if f["reset"] is None and (not rst or any(rst.rsplit(".", 1)[-1] in x for x in conds)):
+                f["reset"] = c
+        states = []
+        for x in [f["reset"]] + [t[0] for t in f["trans"]] + [t[1] for t in f["trans"]]:
+            if x and x != "default" and x not in states:
+                states.append(x)
+        f["states"] = states
     # ctrl rows carried their read list as a 5th field while building
     for tab in (b.ix._drv, b.ix._lds):
         for k, rows in tab.items():
