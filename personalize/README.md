@@ -113,7 +113,13 @@ Markdown、纯文本、JSON、CSV 和认不出的扩展名都不检查。
 
 ### 模型看到什么
 
-- 拦截打开时，系统提示里有一句：`Do not add comments when writing or editing code: no new comment lines, docstrings or trailing comments. Rewording or removing existing comments is fine. An edit or write that adds comments to a code file is rejected.`
+- 拦截打开时，系统提示里有这段话：
+
+  ```
+  Do not add comments when writing or editing code: no new comment lines, docstrings or trailing comments. Rewording or removing existing comments is fine. Tool directives are not comments and are fine to write: a shebang, lint, type-checker and formatter pragmas (# noqa, // eslint-disable-next-line, // @ts-expect-error), synthesis and coverage directives (// synthesis translate_off, // coverage off). An edit or write that adds comments to a code file is rejected. If the user explicitly asks for a comment, say that comments are blocked in this session and that running /comments allow lifts the block.
+  ```
+
+  中间那句是因为实测时模型把 `// synthesis translate_off` 也当注释，自己不敢写；最后一句让模型在你明确要注释时直接告诉你用 `/comments allow`，而不是含糊地拒绝。
 - 被拒时，工具返回错误，例如：
 
 ```
@@ -198,6 +204,8 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 
 ## 当前状态（2026-12-13）
 
+- 注释拦截在 2026-12-13 用真实模型（deepseek-v4.1-flash）在 pi 里试过：正常写代码时它一行注释都没加，工具层拦截没被触发；正则 `/^\//`、括号里的 `dedent("""…""")`、heredoc 里的 `#` 都顺利写入，没被误拦。当时模型连 `// synthesis translate_off` 也不敢写，用户要注释时只说"配置里能关"，于是在系统提示里补了工具指令和 `/comments allow` 两句。
+
 - 以本地包形式安装：在 pi-extensions 仓库根目录执行 `pi install ./personalize`，写入 `~/.pi/agent/settings.json` 的 `packages`（原来的 `./compaction-model` 条目已用 `pi remove` 删掉）。pi 直接从这个目录加载，不复制文件，修改代码后重启 pi（或执行 `/reload`）即可生效。下面的 `npm run …` 都在 `personalize/` 目录里执行。部署到服务器见仓库的 `docs/deploy.md`。
 - 压缩模型目前没有设置：`~/.pi/agent/compaction-model.json` 自 12-05 起就是 `{}`，压缩跟随对话模型。
 - 胶囊标签（方括号标签画成彩色胶囊，`/capsule`）在 2026-12-13 删除。
@@ -229,7 +237,7 @@ npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash�
 - 用 `--session` 启动到别处正开着的会话时发出警告
 - `--no-session` 不登记
 - 心跳会重写登记
-- 加了注释的 edit 被拒、文件不变，系统提示里有那句话；`/comments allow` 之后同样的修改能写进去，系统提示里没有那句话
+- 加了注释的 edit 被拒、文件不变，系统提示里有那段话（含工具指令和 `/comments allow` 两句）；`/comments allow` 之后同样的修改能写进去，系统提示里没有那句话
 - write 新文件：不带注释能写，带注释被拒
 
 `test:resume` 从 pi 的安装目录（`~/.pi/agent/install/releases/<current-version>`）加载 pi-coding-agent 和 pi-tui，可用 `PI_PACKAGES_DIR` 指向别的 `node_modules`。

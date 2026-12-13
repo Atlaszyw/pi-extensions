@@ -21,7 +21,12 @@ const TAG = "[comments]";
 const MAX_LISTED = 5;
 const PROMPT =
 	"Do not add comments when writing or editing code: no new comment lines, docstrings or trailing comments. " +
-	"Rewording or removing existing comments is fine. An edit or write that adds comments to a code file is rejected.";
+	"Rewording or removing existing comments is fine. " +
+	"Tool directives are not comments and are fine to write: a shebang, lint, type-checker and formatter pragmas " +
+	"(# noqa, // eslint-disable-next-line, // @ts-expect-error), synthesis and coverage directives " +
+	"(// synthesis translate_off, // coverage off). " +
+	"An edit or write that adds comments to a code file is rejected. " +
+	"If the user explicitly asks for a comment, say that comments are blocked in this session and that running /comments allow lifts the block.";
 
 const MODE_LABEL: Record<CommentMode, string> = {
 	block: "block 拦截：加了注释的修改会被拒绝",

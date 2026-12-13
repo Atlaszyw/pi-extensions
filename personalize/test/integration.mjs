@@ -491,6 +491,9 @@ test("an edit that adds a comment is rejected and the file stays as it was", asy
 		assert.match(resultText(result), /L1: # set x/);
 		assert.equal(readFileSync(file, "utf8"), "x = 1\n");
 		assert.match(lastSystem, /Do not add comments/);
+		assert.match(lastSystem, /Tool directives are not comments/);
+		assert.match(lastSystem, /\/\/ synthesis translate_off/);
+		assert.match(lastSystem, /If the user explicitly asks for a comment, say that comments are blocked in this session and that running \/comments allow lifts the block\./);
 	} finally {
 		await pi.stop();
 	}
