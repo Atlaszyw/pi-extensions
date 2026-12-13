@@ -527,8 +527,17 @@ def _is_source(w, cwd):
     return os.path.isdir(p) or (w.lower().endswith(_HDL) and os.path.exists(p))
 
 
+_VALUE_OPTS = ("--max", "--depth", "--match", "--scope", "--cwd", "--cmd", "--top")
+
+
 def parse(argv):
-    """(command, positional args, options, source args)."""
+    """(command, positional args, options, source args). --opt=value is
+    --opt value (the MCP server writes options that way)."""
+    words = []
+    for w in argv:
+        name, eq, val = w.partition("=")
+        words += [name, val] if eq and name in _VALUE_OPTS else [w]
+    argv = words
     opt = {"max": 200, "depth": 0, "match": None, "through": False, "scope": [], "cwd": None}
     if "--cwd" in argv[:-1]:
         opt["cwd"] = argv[argv.index("--cwd") + 1]
@@ -576,6 +585,48 @@ def parse(argv):
     if not src:
         raise Usage("no sources (HDL files, a directory, -f LIST or --cmd '<compile command>')")
     return cmd, args, opt, src
+
+
+_POS = {"tree": [("instance", "?", "the instance to list below (default: every top)")],
+        "ports": [("instance", None, "the instance")],
+        "params": [("instance", "?", "the instance (default: every instance)")],
+        "signals": [("instance", None, "the instance or one of its generate blocks")],
+        "procs": [("instance", None, "the instance or one of its generate blocks")],
+        "drivers": [("signal", None, "the signal (full hierarchical name; a unique short name works)")],
+        "loads": [("signal", None, "the signal (full hierarchical name; a unique short name works)")],
+        "depends": [("signal", None, "the signal that may depend"), ("from_signal", None, "the signal it may read")],
+        "fsm": [("name", "?", "an instance to list the state machines under, or a state register for its transitions")],
+        "clocks": [("instance", "?", "the instance (default: the whole design)")],
+        "cdc": [("instance", "?", "the instance (default: the whole design)")],
+        "uninit": [("instance", "?", "the instance (default: the whole design)")]}
+
+
+def build_parser():
+    """The commands and their arguments as argparse, for tools that describe
+    rtlq's interface (the MCP server); main() parses with parse()."""
+    import argparse
+    p = argparse.ArgumentParser(prog="rtlq", description="RTL questions answered by slang, no simulation")
+    sub = p.add_subparsers(dest="command")
+    for cmd in COLS:
+        if cmd not in _ARITY:
+            continue
+        sp = sub.add_parser(cmd, help=USAGE[cmd])
+        for name, nargs, hlp in _POS[cmd]:
+            sp.add_argument(name, nargs=nargs, help=hlp)
+        sp.add_argument("sources", nargs="*",
+                        help="what to compile: RTL files, directories (every .v/.sv under them), -f lists, "
+                             "+incdir+DIR, +define+X (or give cmd)")
+        sp.add_argument("--cmd", help="a whole compile command (vcs/xrun/slang ...): its sources and options are used")
+        sp.add_argument("--top", action="append", help="top module(s), when slang should not pick them")
+        sp.add_argument("--scope", action="append", help="index only this hierarchy path (faster on a big testbench)")
+        sp.add_argument("--max", type=int, default=200, help="rows to print (0: all)")
+        if cmd == "tree":
+            sp.add_argument("--depth", type=int, help="instance levels below the instance (0: all)")
+        if cmd == "signals":
+            sp.add_argument("--match", help="only signals whose name matches this regular expression")
+        if cmd == "depends":
+            sp.add_argument("--through-regs", action="store_true", help="also follow registers (a multi-cycle dependency)")
+    return p
 
 
 def emit(out, header, rows, max_rows, cwd, empty="(none)"):

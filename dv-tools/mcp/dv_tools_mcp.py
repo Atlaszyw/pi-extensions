@@ -45,13 +45,16 @@ SRC = {
     "covq": os.path.join(TOOLS, "vcs-coverage-tool"),
     "fsdbrc": os.path.join(TOOLS, "fsdb-rc"),
     "objq": os.path.join(TOOLS, "fsdb-class-objects"),
+    "rtlq": os.path.join(TOOLS, "fsdb-tool"),
 }
 
 INSTRUCTIONS = """\
-FSDB waveform queries (fsdb_*), class-object queries (obj_*, no Verdi license), VCS coverage-database queries (cov_*) and Verdi signal.rc views (fsdb_rc) for simulation debug; read the fsdb-tool, fsdb-class-objects, vcs-coverage-tool and fsdb-rc skills before the first call.
-Each tool is the command-line tool of the same name (fsdb_value = `fsdbq value`, obj_value = `objq value`, cov_items = `covq items`, fsdb_rc = `fsdbrc`): positional words are the parameters fsdb/signals/signal/scope/vdb/log, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
-Output is TSV with a header, `#` lines are comments, `# note:` lines change how to read the result. A failed call starts with `exit N`; a `try:` line is the corrected call written as a command: map its words to parameters the same way.
-timeline, errors, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/errors/seen are not given, and cov_delta takes two saved items tables."""
+Simulation debug and RTL queries, each tool one command of a command-line tool: FSDB waveforms (fsdb_*, `fsdbq`: values, changes, clock-by-clock tables, handshakes, X sources, the RTL statements that drive a signal), class objects in an FSDB without a Verdi license (obj_*, `objq`), VCS coverage databases (cov_*, `covq`), Verdi signal.rc views (fsdb_rc, `fsdbrc`), and RTL structure and data flow from the sources alone, no simulation (rtl_*, `rtlq`, using slang).
+Calls: fsdb_value = `fsdbq value`, obj_value = `objq value`, cov_items = `covq items`, rtl_tree = `rtlq tree`, fsdb_rc = `fsdbrc`. Positional words are the parameters fsdb/signals/signal/scope/vdb/log/instance/sources, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
+Names are full hierarchical names (tb_top.dut.u_core.cnt_q); times carry a unit (1234ns, 1233999ps); fsdb_sigs, obj_list and rtl_tree find names. rtl_* take the RTL as sources (files, directories, -f lists) or cmd (a whole compile command); slang must be installed.
+Output is TSV with a header; `#` lines come first: `# note:` lines change how to read the result (an incomplete design, a name resolved to another). A failed call starts with `exit N` and its meaning: 2 = a name is not there (the message lists candidates), 3 = a missing database or tool (slang, Verdi, the KDB). A `try:` line is the corrected call written as a command: map its words to parameters the same way.
+timeline, errors, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/errors/seen are not given, and cov_delta takes two saved items tables.
+In pi, the dv-debug skills hold the debugging procedures."""
 
 # Tool descriptions: the question each one answers (the skills' question tables).
 DESCRIBE = {
@@ -92,6 +95,18 @@ DESCRIBE = {
     "obj_find": "First time (or every time with all) a class-object field equals a value (eq) or holds X/Z (x); no Verdi license needed.",
     "obj_sample": "Clock-by-clock table of class-object fields: the value just BEFORE each rising edge of clk (a 1-bit RTL clock); no Verdi license needed.",
     "obj_writers": "Where a class field changes: every class-method statement that writes it (assignments, ++/+=, queue methods), along the base classes, from the design's sources; no Verdi license needed.",
+    "rtl_tree": "Instance hierarchy of RTL compiled by slang (no simulation): instance, module, where it is instantiated; generate blocks and instance arrays included.",
+    "rtl_ports": "Ports of an RTL instance: direction, width (typedefs resolved; 8x4 = an unpacked array of 4), type, the parent signal connected.",
+    "rtl_params": "Resolved parameter values of an RTL instance ($clog2 and overrides applied), parameter or localparam, where declared.",
+    "rtl_signals": "Every signal of an RTL instance with kind, width and how it is written (ff@<edge> <clock>, comb, assign, latch, port, multi, ?, - never written); match filters by name.",
+    "rtl_procs": "always/assign processes that write an RTL instance's signals: kind, clock, reset, what each writes.",
+    "rtl_drivers": "Every RTL statement that writes a signal, followed through ports, from the sources (no simulation).",
+    "rtl_loads": "Every RTL statement that reads a signal, followed through ports, from the sources (no simulation).",
+    "rtl_depends": "Whether signal depends on from_signal in the same cycle (assign/always_comb/ports): the shortest chain of statements, or (none); through_regs also follows registers.",
+    "rtl_fsm": "State machines of RTL (states, reset state, transitions, closed), or with a state register as name, its transitions (from, to, condition, file:line).",
+    "rtl_clocks": "Clock domains of RTL: each clock traced through ports, buffers and gates to its source, edges, register count, resets.",
+    "rtl_cdc": "Clock-domain crossings in RTL: a register of one domain read by a register of another, directly or through logic; sync = 2-flop when two copying registers stand between.",
+    "rtl_uninit": "RTL registers with no reset value: not-reset (never assigned in the reset branch), no-reset (no reset event), unknown (a reset test not evaluated).",
     "cov_remap": "Waiver (.el) entries that no longer apply in this vdb, each matched to what it is now (matched, ambiguous, now_covered, gone, ...); draft writes the matched ones as an id<TAB>reason file for cov_exclude, every reason marked UNCONFIRMED until checked against the new RTL.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
@@ -109,6 +124,7 @@ EXIT_MEANING = {
              4: "FSDB file or tool failure"},
     "covq": {1: "usage", 2: "not found (vdb, test, scope or id)", 3: "Verdi/pynpi unavailable"},
     "fsdbrc": {1: "an input or option is wrong", 4: "fsdbrc failed"},
+    "rtlq": {1: "the call is written wrong", 2: "a name is not in the design", 3: "slang unavailable or no AST"},
 }
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 WRITES = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
@@ -253,6 +269,10 @@ def build_tools():
     for cmd, (sp, hlp) in subparsers(objq.build_parser()).items():
         name = "obj_" + cmd
         add(Tool(name, "objq", [cmd], params_of(sp, None, {"obj": "object"}), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
+    rtlq = load("rtlq", os.path.join(SRC["rtlq"], "rtlq.py"))
+    for cmd, (sp, hlp) in subparsers(rtlq.build_parser()).items():
+        name = "rtl_" + cmd
+        add(Tool(name, "rtlq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
     rc_params = params_of(fsdbrc.build_parser())
     for p in rc_params:
         if p.name in ("timeline", "errors", "seen", "out"):
@@ -452,8 +472,9 @@ class Server(object):
             head = self.rc_defaults(args, cwd)
         argv = to_argv(tool, args)
         exe = tool_path(tool.family)
+        prog = [sys.executable, exe] if exe.endswith(".py") else [exe]
         env = dict(os.environ)
-        proc = subprocess.Popen([exe] + argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen(prog + argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         with self.lock:
             self.running[rid] = proc
@@ -534,8 +555,10 @@ class Server(object):
 
 
 def tool_path(family):
+    """The program of a tool family; rtlq is a Python file (run by this interpreter)."""
     d = env("TOOL_DIR")
-    return os.path.join(os.path.expanduser(d), family) if d else os.path.join(SRC[family], family)
+    name = family + ".py" if family == "rtlq" else family
+    return os.path.join(os.path.expanduser(d), name) if d else os.path.join(SRC[family], name)
 
 
 def short_paths(text):

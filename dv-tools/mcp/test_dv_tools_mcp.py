@@ -146,14 +146,14 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.init["protocolVersion"], "2025-06-18")
         self.assertEqual(self.init["serverInfo"]["name"], "dv-tools")
         self.assertIn("tools", self.init["capabilities"])
-        self.assertTrue(self.init["instructions"].startswith("FSDB waveform queries"))
+        self.assertTrue(self.init["instructions"].startswith("Simulation debug and RTL queries"))
         self.assertIn("obj_value = `objq value`", self.init["instructions"])
         other = self.c.request("initialize", {"protocolVersion": "1999-01-01", "capabilities": {}})
         self.assertEqual(other["result"]["protocolVersion"], mcp.PROTOCOLS[0])
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 39)
+        self.assertEqual(len(tools), 51)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
         # fsdbq's exit meanings are fsdbq_core's (2-4; 1 says "call" for a tool call)
         core = load("fsdbq_core", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
@@ -367,11 +367,14 @@ class RealParserTest(unittest.TestCase):
         cls.covq = load("covq_t", os.path.join(SKILLS, "vcs-coverage-tool", "covq.py"))
         cls.fsdbrc = load("fsdbrc_t", os.path.join(SKILLS, "fsdb-rc", "fsdbrc.py"))
         cls.objq = load("objq_t", os.path.join(SKILLS, "fsdb-class-objects", "objq.py"))
+        cls.rtlq = load("rtlq_t", os.path.join(SKILLS, "fsdb-tool", "rtlq.py"))
 
     SAMPLE = {"at": "100ns", "begin": "-2cyc", "end": "+3cyc", "when": "tb.v && tb.r", "eq": "16'h97d1",
               "fsdb": "novas.fsdb", "log": "run.log", "vdb": "simv.vdb", "tests": "t1,t2", "metric": "line,branch"}
 
     def sample(self, p):
+        if p.name == "sources":  # rtlq tells sources from names by what exists on disk
+            return [os.path.join(SKILLS, "fsdb-tool", "testdata", "slang", "rtl")]
         s = p.schema
         if "enum" in s:
             return s["enum"][0]
@@ -392,6 +395,9 @@ class RealParserTest(unittest.TestCase):
             return self.objq.parse_argv(argv)
         if tool.family == "covq":
             return self.covq.build_parser().parse_args(argv)
+        if tool.family == "rtlq":  # the real parse (rtlq.main uses it), then argparse for the dests
+            self.rtlq.parse(argv)
+            return self.rtlq.build_parser().parse_args(argv)
         return self.fsdbrc.build_parser().parse_args(argv)
 
     def test_every_parameter(self):
@@ -400,6 +406,8 @@ class RealParserTest(unittest.TestCase):
             if tool.name == "fsdb_daemon":  # handled by fsdbq_client before parsing
                 continue
             required = dict((p.name, self.sample(p)) for p in tool.params if p.required)
+            if tool.family == "rtlq":  # sources or cmd is required; the schema cannot say "one of"
+                required["sources"] = self.sample([q for q in tool.params if q.name == "sources"][0])
             for p in [None] + [q for q in tool.params if not q.required]:
                 args = dict(required)
                 if p is not None:
@@ -423,6 +431,8 @@ class RealParserTest(unittest.TestCase):
             p = self.objq.build_parser()
         elif tool.family == "covq":
             p = self.covq.build_parser()
+        elif tool.family == "rtlq":
+            p = self.rtlq.build_parser()
         else:
             return self.fsdbrc.build_parser()._actions
         return mcp.subparsers(p)[tool.words[0]][0]._actions
@@ -491,6 +501,69 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(out(env), os.path.join(old, "fsdbq"))
         env["DV_TOOLS_TOOL_DIR"] = new
         self.assertEqual(out(env), os.path.join(new, "fsdbq"))
+
+
+RTL_CMDS = ("tree", "ports", "params", "signals", "procs", "drivers", "loads", "depends", "fsm", "clocks", "cdc", "uninit")
+FSDBQ_DIR = os.path.join(PKG, "fsdb-tool")
+
+
+def have_slang():
+    sys.path.insert(0, FSDBQ_DIR)
+    import slang_db
+    return bool(slang_db.find_slang())
+
+
+class TestRtlTools(unittest.TestCase):
+    """rtl_*: rtlq's commands as MCP tools, and descriptions that stand alone."""
+
+    def test_tool_count(self):
+        tools = mcp.build_tools()
+        self.assertEqual(len(tools), 51)
+        self.assertEqual(sorted(n for n in tools if n.startswith("rtl_")), sorted("rtl_" + c for c in RTL_CMDS))
+        self.assertEqual(tools["rtl_depends"].spec()["inputSchema"]["required"], ["signal", "from_signal"])
+
+    def test_descriptions_stand_alone(self):
+        pointer = "In pi, the dv-debug skills hold the debugging procedures."
+        self.assertIn(pointer, mcp.INSTRUCTIONS)
+        self.assertNotIn("skill", mcp.INSTRUCTIONS.replace(pointer, "").lower())
+        for name, t in mcp.build_tools().items():
+            self.assertTrue(t.description.strip(), name)
+            self.assertNotIn("skill", t.description.lower(), name)
+        self.assertIn("rtl_", mcp.INSTRUCTIONS)
+
+    @unittest.skipUnless(have_slang(), "slang not installed")
+    def test_rtl_calls_match_cli(self):
+        env = dict(os.environ, FSDBQ_CACHE=tempfile.mkdtemp(prefix="dvtools-cache."))
+        for k in ("DV_TOOLS_TOOL_DIR", "DV_DEBUG_TOOL_DIR"):
+            env.pop(k, None)
+        tmp = tempfile.mkdtemp(prefix="dvtools-rtl.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.addCleanup(shutil.rmtree, env["FSDBQ_CACHE"], True)
+        flist = os.path.join(tmp, "files.f")
+        with open(flist, "w") as f:
+            f.write("%s/testdata/slang/rtl/pkg.sv\n%s/testdata/slang/rtl/core.sv\n+incdir+%s/testdata/slang/rtl/inc\n"
+                    % (FSDBQ_DIR, FSDBQ_DIR, FSDBQ_DIR))
+        c = Client(env)
+        try:
+            c.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "t", "version": "0"}})
+            c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            cases = [
+                ({"sources": ["testdata/slang/rtl"]}, "rtl_tree", ["tree", "testdata/slang/rtl"]),
+                ({"signal": "top.rdy", "from_signal": "top.vld", "sources": ["testdata/slang/rtl"]}, "rtl_depends",
+                 ["depends", "top.rdy", "top.vld", "testdata/slang/rtl"]),
+                ({"instance": "top.u_core", "sources": ["-f", flist], "match": "st_|rdy"}, "rtl_signals",
+                 ["signals", "top.u_core", "-f", flist, "--match", "st_|rdy"]),
+                ({"sources": ["testdata/slang/rtl"], "max": 1, "depth": 1}, "rtl_tree",
+                 ["tree", "testdata/slang/rtl", "--max", "1", "--depth", "1"]),
+            ]
+            for args, name, cli in cases:
+                args = dict(args, cwd=FSDBQ_DIR)
+                got = text(c.call(name, args, timeout=60))
+                want = run([sys.executable, os.path.join(FSDBQ_DIR, "rtlq.py")] + cli, cwd=FSDBQ_DIR, env=env)[1]
+                self.assertEqual(got.strip(), want.strip(), name)
+        finally:
+            c.close()
 
 
 if __name__ == "__main__":

@@ -231,7 +231,7 @@ class TestSkillDocs(unittest.TestCase):
             self.assertIn(phrase, read(os.path.join(SKILLS, doc)), doc)
 
     def test_fsdbrc_exit_codes(self):
-        path = os.path.join(RC_DIR, "SKILL.md")
+        path = os.path.join(SKILLS, "fsdb-rc", "SKILL.md")  # the docs are dv-debug's, the tool dv-tools'
         if not os.path.isfile(path):
             self.skipTest("no fsdb-rc skill yet")
         text = read(path)
