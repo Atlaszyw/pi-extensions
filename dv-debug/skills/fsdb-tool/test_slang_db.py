@@ -800,6 +800,11 @@ class TestSources(TempDir):
         self.assertIn("top.u_core.busy_q", self.ix.signals_of("top.u_core"))
         self.assertNotIn("top.u_core.gl[0].u.q", self.ix.signals_of("top.u_core"))
 
+    def test_each_instance_has_its_own_clock(self):
+        # one source process, two instances: each reports its own clock and reset
+        self.assertEqual(self.ix.clock("top.u_core.gl[1].u.q"), ("posedge", "top.u_core.gl[1].u.clk"))
+        self.assertEqual(self.ix.clock("top.u_core.gl[0].u.q"), ("posedge", "top.u_core.gl[0].u.clk"))
+
     def test_enum_values(self):
         self.assertEqual(self.ix.enum_value("RUN"), "2'b1")
 

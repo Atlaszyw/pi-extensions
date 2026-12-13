@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 10
+FORMAT = 11
 
 
 def find_slang():
@@ -246,8 +246,9 @@ class Index(object):
         self._nb = set()
         self._have = {}  # (table, name) -> rows already added (building only)
         self._proc = {}       # statement file:line -> (process kind, process file:line)
-        self._clk = {}        # process file:line -> (edge, clock)
-        self._rst = {}        # process file:line -> reset signal
+        self._clk = {}        # "instance|process file:line" -> (edge, clock)
+        self._rst = {}        # "instance|process file:line" -> reset signal
+        self._wscope = {}     # signal -> the instance (scope) of the process that writes it
         self._dims = {}       # signal -> [(lo, hi)] unpacked dimensions
         self._params = {}     # instance-level parameter -> value text
         self._pruned_in = set()  # (instance, file:line) under a constant-false condition
@@ -321,12 +322,27 @@ class Index(object):
         return tuple(v) if v else None
 
     def _proc_of(self, name, table):
-        for r in self._drv.get(self.known(name) or base(name), ()):
+        n = self.known(name) or base(name)
+        for r in self._drv.get(n, ()):
             if r[0] == "data":
                 p = self._proc.get(r[1])
-                if p and p[1] in table:
-                    return table[p[1]]
+                key = "%s|%s" % (self._wscope.get(n, ""), p[1]) if p else None
+                if key in table:
+                    return table[key]
         return None
+
+    def proc_clock(self, scope, pid):
+        """(edge, clock) of the process starting at pid, as run in scope
+        (one source process is one process per instance of its module)."""
+        v = self._clk.get("%s|%s" % (scope, pid))
+        return tuple(v) if v else None
+
+    def proc_reset(self, scope, pid):
+        return self._rst.get("%s|%s" % (scope, pid))
+
+    def writer_scope(self, name):
+        """The instance (or generate/named block) whose process writes name."""
+        return self._wscope.get(self.known(name) or base(name))
 
     def clock(self, name):
         """(edge, clock) of the process that writes name; None for logic
@@ -356,6 +372,14 @@ class Index(object):
     def params_of(self, inst):
         """[(name, value, parameter|localparam, file:line)] of the instance."""
         return [tuple(p) for p in self._plist.get(inst, [])]
+
+    def declared(self, inst):
+        """signals_of(inst) in declaration order (ports first, as declared)."""
+        return [n for n in self._decl if n.rsplit(".", 1)[0] == inst]
+
+    def own_loads(self, name):
+        """loads() without following ports: the rows of name's own module."""
+        return [list(r) for r in self._lds.get(self.known(name) or base(name), ())]
 
     def signals_of(self, inst):
         """The signals declared in the instance itself (not in its children;
@@ -549,7 +573,7 @@ class Index(object):
                 "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
                 "opaque": sorted(self._opaque), "callargs": sorted(self._callargs),
                 "decl": self._decl, "inst": self._inst, "tops": self._tops, "plist": self._plist,
-                "enum": self._enum}
+                "enum": self._enum, "wscope": self._wscope}
 
     @classmethod
     def from_json(cls, d):
@@ -583,6 +607,7 @@ class Index(object):
         ix._tops = d["tops"]
         ix._plist = d["plist"]
         ix._enum = d["enum"]
+        ix._wscope = d["wscope"]
         return ix
 
 
@@ -839,6 +864,8 @@ class _Builder(object):
             self.ix._nb.add(loc)
         if self.proc:
             self.ix._proc[loc] = self.proc
+            for t in ts:
+                self.ix._wscope.setdefault(base(t), self.scope)
         old = self.ix._conds.get(loc)
         if old is None and loc not in self.ix._amb:
             self.ix._conds[loc] = list(self.conds)
@@ -1218,7 +1245,7 @@ class _Builder(object):
         tested = set()
         if isinstance(first, dict) and first.get("kind") == "Conditional":
             tested = set(base(x) for x in self.reads([c.get("expr") for c in first.get("conditions") or []], [], []))
-        pid = self.proc[1]
+        pid = "%s|%s" % (self.scope, self.proc[1])
         if len(sigs) > 1 and not tested & set(x[1] for x in sigs):
             return  # several edges and none tested first: which one is the clock is a guess
         for edge, sig in sigs:

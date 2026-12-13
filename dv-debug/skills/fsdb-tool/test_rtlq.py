@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Tests for rtlq (RTL queries with slang, no simulation): python3 -m unittest -v test_rtlq
+They run the real slang (find_slang()); without it they are skipped. Python 3.6 compatible."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import slang_db as S  # noqa: E402
+
+RTL = "testdata/slang/rtl"          # relative to HERE, where rtlq runs
+CDC = "testdata/slang/rtl_cdc"
+
+
+def run(*args, **kw):
+    env = dict(os.environ)
+    env.update(kw.get("env") or {})
+    p = subprocess.run([sys.executable, os.path.join(HERE, "rtlq.py")] + list(args), cwd=HERE, env=env,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    return p.returncode, p.stdout, p.stderr
+
+
+def table(out):
+    """The rows of a rtlq table as dicts (header line first; # lines skipped)."""
+    lines = [ln for ln in out.splitlines() if not ln.startswith("#")]
+    head = lines[0].split("\t")
+    return [dict(zip(head, ln.split("\t"))) for ln in lines[1:] if "\t" in ln]
+
+
+@unittest.skipUnless(S.find_slang(), "slang not installed")
+class RtlqCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cache = tempfile.mkdtemp(prefix="rtlq_test.")
+        os.environ["FSDBQ_CACHE"] = cls.cache
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.cache, True)
+
+    def rtlq(self, *args, **kw):
+        rc, out, err = run(*args, **kw)
+        self.assertEqual(rc, 0, err)
+        return out
+
+
+class TestBasic(RtlqCase):
+    def test_tree(self):
+        rows = table(self.rtlq("tree", RTL))
+        self.assertIn(("top.u_core", "core"), [(r["instance"], r["module"]) for r in rows])
+        self.assertIn("top.u_core.gl[1].u", [r["instance"] for r in rows])
+        r = [r for r in rows if r["instance"] == "top.u_core"][0]
+        self.assertEqual(r["file:line"], "testdata/slang/rtl/core.sv:54")
+        top1 = table(self.rtlq("tree", "--depth", "1", RTL))
+        self.assertEqual([r["instance"] for r in top1], ["top", "top.u_core"])
+
+    def test_ports(self):
+        rows = {r["port"]: r for r in table(self.rtlq("ports", "top.u_core", RTL))}
+        self.assertEqual([rows["clk"][c] for c in ("dir", "width", "type", "connected")], ["in", "1", "logic", "top.clk"])
+        self.assertEqual([rows["cnt"][c] for c in ("dir", "width", "connected")], ["out", "4", "top.cnt"])
+        self.assertEqual(rows["din"]["width"], "8")
+
+    def test_params(self):
+        rows = {r["param"]: r for r in table(self.rtlq("params", "top.u_core", RTL))}
+        self.assertEqual((rows["W"]["value"], rows["W"]["kind"]), ("8", "parameter"))
+        self.assertEqual((rows["LW"]["value"], rows["LW"]["kind"]), ("3", "localparam"))
+
+    def test_signals_match(self):
+        rows = {r["signal"]: r for r in table(self.rtlq("signals", "top.u_core", "--match", "st_|^m$|rdy|q0", RTL))}
+        self.assertEqual([rows["st_q"][c] for c in ("kind", "width", "writer")], ["var", "2", "ff@posedge clk"])
+        self.assertEqual(rows["m"]["width"], "8x8")
+        self.assertEqual((rows["rdy"]["kind"], rows["rdy"]["writer"]), ("out", "assign"))
+        self.assertEqual(rows["q0"]["writer"], "port")
+
+    def test_generated_instance_has_its_own_clock(self):
+        rows = table(self.rtlq("signals", "top.u_core.gl[1].u", RTL))
+        self.assertEqual([r["writer"] for r in rows if r["signal"] == "q"], ["ff@posedge clk"])
+        self.assertEqual(table(self.rtlq("procs", "top.u_core.gl[1].u", RTL))[0]["clock"], "posedge clk")
+
+    def test_procs(self):
+        rows = table(self.rtlq("procs", "top.u_core", RTL))
+        ff = [r for r in rows if "busy_q" in r["writes"].split(",")][0]
+        self.assertEqual((ff["kind"], ff["clock"], ff["reset"]), ("always_ff", "posedge clk", "rst_n"))
+        self.assertEqual(ff["writes"], "busy_q,cnt,st_q")
+        self.assertIn(("assign", "rdy"), [(r["kind"], r["writes"]) for r in rows])
+
+    def test_drivers_and_loads(self):
+        rows = table(self.rtlq("drivers", "top.u_core.busy_q", RTL))
+        self.assertIn("busy_q <= vld;", [r["statement"] for r in rows])
+        self.assertTrue(all(r["file:line"].startswith("testdata/slang/rtl/core.sv:") for r in rows))
+        self.assertIn("assign rdy = ~busy_q & vld", [r["statement"] for r in table(self.rtlq("loads", "top.u_core.busy_q", RTL))])
+
+    def test_depends_comb(self):
+        rows = table(self.rtlq("depends", "top.u_core.rdy", "top.u_core.vld", RTL))
+        self.assertEqual([r["signal"] for r in rows], ["top.u_core.rdy"])
+        self.assertIn("(none)", self.rtlq("depends", "top.u_core.busy_q", "top.u_core.vld", RTL))
+        rows = table(self.rtlq("depends", "top.u_core.busy_q", "top.u_core.vld", "--through-regs", RTL))
+        self.assertEqual(rows[0]["statement"], "busy_q <= vld;")
+        # through the port: top.rdy is driven by u_core's rdy, which reads top.vld via the vld port
+        self.assertNotIn("(none)", self.rtlq("depends", "top.rdy", "top.vld", RTL))
+
+    def test_short_names(self):
+        self.assertIn("busy_q <= vld", self.rtlq("drivers", "u_core.busy_q", RTL))
+        rc, out, err = run("drivers", "q", RTL)  # many instances have a q
+        self.assertEqual(rc, 2)
+
+    def test_unknown_name_exit2(self):
+        rc, out, err = run("drivers", "top.u_core.busyq", RTL)
+        self.assertEqual(rc, 2)
+        self.assertIn("not in the design", err)
+
+    def test_no_slang_exit3(self):
+        rc, out, err = run("tree", RTL, env={"FSDBQ_SLANG": "/nonexistent/slang"})
+        self.assertEqual(rc, 3)
+        self.assertIn("slang", err)
+
+    def test_usage_exit1(self):
+        self.assertEqual(run("bogus", RTL)[0], 1)
+        self.assertEqual(run("drivers", RTL)[0], 1)   # no signal
+        self.assertEqual(run("tree")[0], 1)          # no sources
+
+    def test_errors_are_noted(self):
+        out = self.rtlq("tree", RTL + "/core.sv", "+incdir+" + RTL + "/inc")  # cpkg is in pkg.sv: missing
+        self.assertIn("# note:", out)
+        self.assertIn("slang error", out)
+        self.assertIn("top.u_core", out)
+
+    def test_compile_command(self):
+        cmd = "vcs -sverilog %s/pkg.sv %s/core.sv +incdir+%s/inc -o simv" % (RTL, RTL, RTL)
+        self.assertIn("top.u_core", self.rtlq("tree", "--cmd", cmd))
+
+    def test_max(self):
+        out = self.rtlq("tree", "--max", "2", RTL)
+        self.assertIn("... ", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
