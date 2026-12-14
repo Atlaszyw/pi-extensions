@@ -5,8 +5,8 @@
  *   tool `bash`      pi's bash, but a command still running after PI_BG_PROCESS_AUTO_BG
  *                    seconds (default 60) moves to the background instead of blocking
  *   monitor          widget above the editor with the live output of running processes
- *   bar              under the editor: [后台进程] opens the panel, [转到后台] moves running bash
- *                    commands and process waits to the background
+ *   bar              under the editor: [Processes] opens the panel, [Move to background]
+ *                    moves running bash commands and process waits to the background
  *   panel            floats over the session: list, live output, logs, stop, clear, the monitor
  *                    and periodic checks. The bar, the monitor and the panel are driven by the
  *                    mouse only (ui.ts): there are no keys and no commands.
@@ -222,7 +222,7 @@ function checkHint(by: Set<"user" | "agent">): string {
 const CHECKS_OFF_NOTE = "Periodic checks are turned off by the user, so checkEvery was ignored.";
 
 const MONITOR_KEY = "bg-process-monitor";
-/** The bar under the editor: [后台进程], [转到后台]. */
+/** The bar under the editor: [Processes], [Move to background]. */
 const BAR_KEY = "bg-process-bar";
 /** Whether the monitor starts on; it only shows while there is a process to show. */
 const MONITOR_DEFAULT = !/^(0|off|false|no)$/i.test(process.env.PI_BG_PROCESS_MONITOR?.trim() ?? "");
@@ -249,7 +249,7 @@ function keepsRunning(ctx: ExtensionContext): boolean {
 /** Thrown through pi's bash tool when the command was handed over to the background. */
 class MovedToBackground extends Error {
 	readonly proc: Proc;
-	/** auto: the threshold was reached; user: the user asked ([转到后台]). */
+	/** auto: the threshold was reached; user: the user asked ([Move to background]). */
 	readonly by: "auto" | "user";
 	constructor(proc: Proc, by: "auto" | "user") {
 		super("bg-process: moved to the background");
@@ -746,7 +746,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		return n;
 	}
 
-	/** The user's "to the background" ([转到后台]): running bash commands move, waits end. */
+	/** The user's "to the background" ([Move to background]): running bash commands move, waits end. */
 	function moveToBackground(): string {
 		const moved: string[] = [];
 		for (const run of [...foreground]) if (run.moveNow?.() && run.proc) moved.push(run.proc.id);
@@ -783,19 +783,10 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		syncMonitor();
 		syncBar();
 		if (!ui) return;
-		const all = manager?.list() ?? [];
-		const running = all.filter((p) => p.alive).length;
-		const failed = all.filter((p) => p.status === "failed").length;
-		if (!all.length && !blocking()) {
-			ui.setStatus(NAME, undefined);
-			return;
-		}
-		const t = ui.theme;
-		const parts: string[] = [];
-		if (all.length) parts.push(running ? t.fg("accent", `⚙ ${running} running`) : t.fg("dim", `⚙ ${all.length} finished`));
-		if (failed) parts.push(t.fg("error", `${failed} failed`));
-		if (autoPaused && running) parts.push(t.fg("warning", "checks paused"));
-		ui.setStatus(NAME, parts.join(t.fg("dim", " · ")));
+		// The bar under the editor counts what runs and what failed; the status line only says
+		// that periodic checks wait for the user.
+		const paused = autoPaused !== undefined && (manager?.list().some((p) => p.alive) ?? false);
+		ui.setStatus(NAME, paused ? ui.theme.fg("warning", "checks paused") : undefined);
 	}
 
 	// ------------------------------------------------------------ notifications
@@ -1579,7 +1570,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	// ------------------------------------------------------------ the panel
 
 	/**
-	 * The panel over the session, from the bar's [后台进程] or a process in the monitor; on this
+	 * The panel over the session, from the bar's [Processes] or a process in the monitor; on this
 	 * process's log when given. Only reachable with the mouse, so only in fullscreen mode.
 	 */
 	function openPanel(focus?: Proc) {
@@ -1609,7 +1600,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 						setPolicy: (policy) => setPolicy(policy),
 						setCheck: (p, seconds) => {
 							setCheck(p, seconds, "user");
-							return `${p.id} 的定时检查：${seconds > 0 ? `每 ${formatInterval(p.checkEveryMs / 1000)}` : "关"}`;
+							return `Checks of ${p.id}: ${seconds > 0 ? `every ${formatInterval(p.checkEveryMs / 1000)}` : "off"}`;
 						},
 						close,
 						// Focus leaves the open panel only when the session underneath needs the user (an
@@ -1620,7 +1611,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 							setTimeout(() => {
 								if (closing) return;
 								close();
-								u.notify("后台进程面板已关闭：这个会话在等你回应", "info");
+								u.notify("Process panel closed: this session is waiting for your answer", "info");
 							}, 0),
 						// pi disposes the panel after done(), and also on reload or a session switch.
 						onDispose: () => {
@@ -1646,12 +1637,12 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		const running = manager?.running() ?? [];
 		if (policy.mode === "auto") {
 			checkPolicy = policy;
-			return `定时检查：自动（agent 给要跑很久的任务定间隔）${running.length ? "；在跑的进程保持原样" : ""}`;
+			return `Periodic checks: auto (the agent sets an interval for long jobs)${running.length ? "; running processes keep theirs" : ""}`;
 		}
 		const seconds = policy.mode === "every" ? policy.seconds : 0;
 		checkPolicy = seconds > 0 ? { mode: "every", seconds: Math.max(seconds, CHECK_MIN_S) } : { mode: "off" };
 		for (const p of running) setCheck(p, seconds, "user");
-		const what = checkPolicy.mode === "every" ? `每 ${formatInterval(checkPolicy.seconds)}` : "关";
-		return `定时检查：${what}（新的后台进程${running.length ? `，以及 ${running.map((p) => p.id).join("、")}` : ""}）`;
+		const what = checkPolicy.mode === "every" ? `every ${formatInterval(checkPolicy.seconds)}` : "off";
+		return `Periodic checks: ${what} (new background processes${running.length ? `, and ${running.map((p) => p.id).join(", ")}` : ""})`;
 	}
 }

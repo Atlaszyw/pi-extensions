@@ -98,7 +98,7 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 			const hit = findRunning((await scanOthers()) ?? [], sessionFile);
 			if (hit) {
 				ctx.ui.notify(
-					`${TAG} 这个会话同时在另一个 pi 里打开：${describeWhere(hit, self.host)}。两个 pi 同时写一个会话文件会把它写乱，先退出其中一个。`,
+					`${TAG} this session is also open in another pi: ${describeWhere(hit, self.host)}. Two pi writing one session file garble it; quit one of them.`,
 					"warning",
 				);
 			}
@@ -115,13 +115,13 @@ export function registerOpenSessions(pi: ExtensionAPI, dir: () => string) {
 		if (event.reason !== "resume" || !event.targetSessionFile) return;
 		const running = await scanOthers();
 		if (!running) {
-			ctx.ui.notify(`${TAG} 2 秒内没读完登记目录，没检查这个会话是否在别的 pi 里打开`, "warning");
+			ctx.ui.notify(`${TAG} the registry did not load within 2 s; did not check whether this session is open in another pi`, "warning");
 			return;
 		}
 		const hit = findRunning(running, event.targetSessionFile);
 		if (!hit) return;
 		ctx.ui.notify(
-			`${TAG} 没有恢复：这个会话正在另一个 pi 里打开：${describeWhere(hit, self.host)}。两个 pi 同时写一个会话文件会把它写乱，先退出那边再恢复。`,
+			`${TAG} not resumed: this session is open in another pi: ${describeWhere(hit, self.host)}. Two pi writing one session file garble it; quit that one, then resume.`,
 			"error",
 		);
 		return { cancel: true };

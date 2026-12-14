@@ -131,10 +131,10 @@ test("sessionKey: follows a symlinked directory, whether the file exists yet or 
 });
 
 test("describeWhere: pid, the host when it is another one, zellij, the folder", () => {
-	assert.equal(describeWhere(entry({ host: "a" }), "a"), "pid 42，目录 /w");
+	assert.equal(describeWhere(entry({ host: "a" }), "a"), "pid 42, in /w");
 	assert.equal(
 		describeWhere(entry({ host: "node07", zellij: { session: "main", pane: "3" } }), "a"),
-		"node07 上的 pid 42（zellij 会话 main 的窗格 3），目录 /w",
+		"pid 42 on node07 (zellij session main, pane 3), in /w",
 	);
 });
 

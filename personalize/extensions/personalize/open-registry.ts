@@ -151,12 +151,12 @@ export function findRunning(running: readonly OpenEntry[], sessionFile: string):
 	return running.find((e) => sessionKey(e.sessionFile) === key);
 }
 
-/** Where an entry's process runs, for the user: "node07 上的 pid 42（zellij 会话 main 的窗格 3），目录 /w". */
+/** Where an entry's process runs, for the user: "pid 42 on node07 (zellij session main, pane 3), in /w". */
 export function describeWhere(entry: OpenEntry, selfHost: string): string {
-	const host = entry.host !== selfHost ? `${entry.host} 上的 ` : "";
+	const host = entry.host !== selfHost ? ` on ${entry.host}` : "";
 	const z = entry.zellij;
-	const zellij = z ? `（zellij 会话 ${z.session}${z.pane ? ` 的窗格 ${z.pane}` : ""}）` : "";
-	return `${host}pid ${entry.pid}${zellij}，目录 ${entry.cwd}`;
+	const zellij = z ? ` (zellij session ${z.session}${z.pane ? `, pane ${z.pane}` : ""})` : "";
+	return `pid ${entry.pid}${host}${zellij}, in ${entry.cwd}`;
 }
 
 let tmpSeq = 0;

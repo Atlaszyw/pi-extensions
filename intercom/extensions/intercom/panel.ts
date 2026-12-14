@@ -34,7 +34,7 @@ export type PanelClick =
 export type PanelAction =
 	| { kind: "none" }
 	| { kind: "close" }
-	/** [下一步] was clicked: the window passes the text of its input box to submitName. */
+	/** [Next] was clicked: the window passes the text of its input box to submitName. */
 	| { kind: "needName" }
 	/** Write `roster` if the file is still at `expectedRev`; then remove the post directories in `clear`. */
 	| { kind: "save"; roster: Roster; expectedRev: number; clear: string[] };
@@ -53,7 +53,7 @@ export interface PanelLine {
 }
 
 const NONE: PanelAction = { kind: "none" };
-const BAD_NAME = "组名只能用字母、数字、_、-，以字母或数字开头，最长 32 个字符";
+const BAD_NAME = "A group name has letters, digits, _ and -, starts with a letter or digit, and is at most 32 characters";
 
 interface Editing {
 	name: string;
@@ -128,12 +128,12 @@ export class GroupPanel {
 			}
 			case "dissolve":
 				this.confirm = c.group;
-				this.note = `解散 ${c.group}？点 [确认解散]`;
+				this.note = `Dissolve ${c.group}? Click [Confirm]`;
 				return NONE;
 			case "confirmDissolve": {
 				if (confirming !== c.group || this.roster.groups[c.group] === undefined) return NONE;
 				const rest = Object.fromEntries(Object.entries(this.roster.groups).filter(([name]) => name !== c.group));
-				this.note = `已解散 ${c.group}`;
+				this.note = `Dissolved ${c.group}`;
 				return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups: rest }, expectedRev: this.roster.rev, clear: [c.group] };
 			}
 			case "toggle": {
@@ -169,7 +169,7 @@ export class GroupPanel {
 			return NONE;
 		}
 		if (this.roster.groups[norm.name] !== undefined) {
-			this.note = `已经有组 ${norm.name}`;
+			this.note = `Group ${norm.name} already exists`;
 			return NONE;
 		}
 		this.editing = { name: norm.name, isNew: true, ticked: new Set(), members: new Set() };
@@ -182,23 +182,23 @@ export class GroupPanel {
 		const gap: PanelSegment = { text: " ", style: "text" };
 		const button = (text: string, click: PanelClick): PanelSegment => ({ text, style: "button", click });
 		if (this.view === "list") {
-			out.push({ segments: [button("[关闭]", { kind: "close" }), { text: "  组", style: "dim" }] });
+			out.push({ segments: [button("[Close]", { kind: "close" }), { text: "  Groups", style: "dim" }] });
 			for (const g of this.resolved.groups) {
 				const lead =
 					this.confirm === g.name
-						? [button("[确认解散]", { kind: "confirmDissolve", group: g.name }), gap, button("[取消]", { kind: "cancel" }), { text: `  解散 ${g.name}？`, style: "accent" as const }]
-						: [button("[编辑]", { kind: "edit", group: g.name }), gap, button("[解散]", { kind: "dissolve", group: g.name }), { text: `  ${g.name}    ${this.summary(g.leader, g.members)}`, style: "text" as const }];
+						? [button("[Confirm]", { kind: "confirmDissolve", group: g.name }), gap, button("[Cancel]", { kind: "cancel" }), { text: `  Dissolve ${g.name}?`, style: "accent" as const }]
+						: [button("[Edit]", { kind: "edit", group: g.name }), gap, button("[Dissolve]", { kind: "dissolve", group: g.name }), { text: `  ${g.name}    ${this.summary(g.leader, g.members)}`, style: "text" as const }];
 				out.push({ segments: lead });
 			}
-			out.push({ segments: [button("[+ 新建组]", { kind: "new" })] });
+			out.push({ segments: [button("[+ New group]", { kind: "new" })] });
 		} else if (this.view === "naming") {
 			out.push({
-				segments: [button("[下一步]", { kind: "next" }), gap, button("[取消]", { kind: "cancel" }), { text: "  新建组：在下面的输入框里输入组名", style: "dim" }],
+				segments: [button("[Next]", { kind: "next" }), gap, button("[Cancel]", { kind: "cancel" }), { text: "  New group: type its name in the input box below", style: "dim" }],
 			});
 		} else if (this.editing) {
 			const e = this.editing;
 			out.push({
-				segments: [button("[保存]", { kind: "save" }), gap, button("[取消]", { kind: "cancel" }), { text: `  ${e.isNew ? "新建组" : "编辑组"} ${e.name}`, style: "dim" }],
+				segments: [button("[Save]", { kind: "save" }), gap, button("[Cancel]", { kind: "cancel" }), { text: `  ${e.isNew ? "New group" : "Edit group"} ${e.name}`, style: "dim" }],
 			});
 			// The sessions running now, and this group's own members whatever their state: a session
 			// that came and went long ago is not offered, but a member that exited can be taken out.
@@ -207,9 +207,9 @@ export class GroupPanel {
 				const lead = e.leader === s.id;
 				const other = this.groupOf(s.id);
 				const status = [
-					other !== undefined && other !== e.name ? `在 ${other}` : "",
-					s.replacedBy !== undefined ? `已被 ${s.replacedBy} 接替` : "",
-					s.legacy ? "◌ 旧版，需重启" : s.state === "online" ? "●" : s.state === "exited" ? "○ 已退出" : "○",
+					other !== undefined && other !== e.name ? `in ${other}` : "",
+					s.replacedBy !== undefined ? `replaced by ${s.replacedBy}` : "",
+					s.legacy ? "◌ old version, restart it" : s.state === "online" ? "●" : s.state === "exited" ? "○ exited" : "○",
 				].filter((x) => x !== "");
 				out.push({
 					segments: [
@@ -227,20 +227,20 @@ export class GroupPanel {
 	}
 
 	hint(): string {
-		if (this.view === "naming") return "在下面的输入框里输入组名，点 [下一步]（或按回车）";
-		if (this.view === "edit") return "点方框勾选，点 ☆ 设为 leader，点 [保存] 或 [取消]";
-		return "点 [编辑] 改组、[解散] 解散、[+ 新建组] 建组；点顶栏的 [组] 或 [关闭] 回到聊天";
+		if (this.view === "naming") return "Type the group name in the input box below, then click [Next] (or press Enter)";
+		if (this.view === "edit") return "Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]";
+		return "[Edit] changes a group, [Dissolve] dissolves it, [+ New group] makes one; [Groups] in the top bar or [Close] goes back to the chat";
 	}
 
 	// -------------------------------------------------------------- saving
 
 	private save(e: Editing): PanelAction {
 		if (e.ticked.size < 2) {
-			this.note = "组至少要有 2 个成员";
+			this.note = "A group needs at least 2 members";
 			return NONE;
 		}
 		if (e.leader === undefined || !e.ticked.has(e.leader)) {
-			this.note = "要指定一个 leader（点 ☆）";
+			this.note = "Choose a leader (click ☆)";
 			return NONE;
 		}
 		const moved = [...e.ticked].filter((id) => {
@@ -253,11 +253,11 @@ export class GroupPanel {
 			if (leaving.length === 0) continue;
 			const left = g.members.length - leaving.length;
 			if (left < 2) {
-				this.note = `${g.name} 只剩 ${left} 个成员，先改 ${g.name}`;
+				this.note = `${g.name} would be left with ${left} member${left === 1 ? "" : "s"}; edit ${g.name} first`;
 				return NONE;
 			}
 			if (g.leader !== undefined && leaving.includes(g.leader)) {
-				this.note = `${g.name} 没有 leader 了，先改 ${g.name}`;
+				this.note = `${g.name} would have no leader; edit ${g.name} first`;
 				return NONE;
 			}
 		}
@@ -290,14 +290,14 @@ export class GroupPanel {
 		const roster: Roster = { v: 1, rev: this.roster.rev, groups };
 		// What readers make of the file must be exactly what the user sees saved.
 		if (!sameRoster(validateRoster(roster), roster)) {
-			this.note = "名单里有冲突，没有保存；关掉面板再打开，重新改一次";
+			this.note = "The groups conflict; nothing was saved. Close the panel, open it again and make the change again";
 			return NONE;
 		}
 
 		this.note =
 			moved.length > 0
-				? moved.map((id) => `${this.label(id)} 会从 ${this.groupOf(id)} 移到 ${e.name}`).join("；")
-				: `已保存 ${e.name}`;
+				? moved.map((id) => `${this.label(id)} moves from ${this.groupOf(id)} to ${e.name}`).join("; ")
+				: `Saved ${e.name}`;
 		return { kind: "save", roster, expectedRev: this.roster.rev, clear: e.isNew ? [e.name] : [] };
 	}
 
@@ -312,7 +312,7 @@ export class GroupPanel {
 	}
 
 	private summary(leader: string | undefined, members: string[]): string {
-		const head = leader !== undefined ? `★ ${this.label(leader)}` : "（没有 leader）";
+		const head = leader !== undefined ? `★ ${this.label(leader)}` : "(no leader)";
 		const rest = members.filter((id) => id !== leader).map((id) => this.label(id));
 		return rest.length > 0 ? `${head} · ${rest.join(", ")}` : head;
 	}

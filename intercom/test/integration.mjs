@@ -585,6 +585,25 @@ test("mailbox only: send wakes the idle receiver", async () => {
 	}
 });
 
+test("the footer status does not count the sessions online", async () => {
+	requests = [];
+	const cwd = workdir();
+	const a = await session(cwd, "a", baseEnv());
+	const b = await session(cwd, "b", baseEnv());
+	try {
+		await waitUntilListed(a, "b");
+		const statuses = () =>
+			a.events
+				.filter((m) => m.type === "extension_ui_request" && m.method === "setStatus" && m.statusKey === "intercom")
+				.map((m) => m.statusText ?? "");
+		await eventually(() => statuses().length > 0, 8000, "a's footer status to be updated");
+		assert.ok(statuses().every((s) => !s.includes("✉")), `no online count: ${JSON.stringify(statuses())}`);
+	} finally {
+		await a.stop();
+		await b.stop();
+	}
+});
+
 test("ask/reply round trip returns the reply as a's tool result", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0", PI_INTERCOM_ASK_TIMEOUT_MS: "8000" };
@@ -2042,14 +2061,14 @@ test("chat: a stale user message does not wake the session", async () => {
 
 /**
  * The chat window in a real terminal: script(1) gives an interactive pi session a 24×100 pty and
- * copies everything pi draws into a file, and the window is opened with a click on the [群聊]
+ * copies everything pi draws into a file, and the window is opened with a click on the [Group chat]
  * button under the session's input box. pi's fullscreen renderer moves to the start of a row
  * (`ESC[row;1H`) and rewrites it whole, so a line that comes into view shows up in that file in
  * one piece. Keys and mouse events are written to script's stdin. The session is named zz, so the
  * window lists it after the sessions a test starts itself.
  *
  * The window floats in the middle of the screen inside a frame. click(col, row) counts from the
- * first cell inside the frame, 1-based: (1, 1) is the [组] button's first column.
+ * first cell inside the frame, 1-based: (1, 1) is the [Groups] button's first column.
  */
 /** A row as drawn, without escape sequences (colours, links, the cursor marker). */
 const plainRow = (text) =>
@@ -2130,26 +2149,26 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		write(`\x1b[<64;${at.col};${at.row}M`);
 	};
 	const openWindow = async () => {
-		await eventually(() => posOf("[群聊]") !== undefined, 20000, "the [群聊] button under the input box");
+		await eventually(() => posOf("[Group chat]") !== undefined, 20000, "the [Group chat] button under the input box");
 		const mark = screen().length;
-		await clickText("[群聊]");
-		await eventually(() => since(mark).includes("[返回会话]"), 10000, "the window to open");
+		await clickText("[Group chat]");
+		await eventually(() => since(mark).includes("[Back to session]"), 10000, "the window to open");
 	};
-	/** The window is on screen: its [返回会话] was drawn after the session's [群聊] (which it covers). */
-	const isOpen = () => screen().lastIndexOf("[返回会话]") > screen().lastIndexOf("[群聊]");
-	/** The send targets the window offers, as drawn last ("全体 / a / zz"), and the one chosen. */
+	/** The window is on screen: its [Back to session] was drawn after the session's [Group chat] (which it covers). */
+	const isOpen = () => screen().lastIndexOf("[Back to session]") > screen().lastIndexOf("[Group chat]");
+	/** The send targets the window offers, as drawn last ("everyone / a / zz"), and the one chosen. */
 	const targetRow = () => {
-		// "发给" and two spaces: the help line under the input box names "发给" too.
-		const row = rowOf("发给  ");
+		// "To" and two spaces: a notice or a post can say "To" too.
+		const row = rowOf("To  ");
 		return row === undefined ? "" : plainRow(rowText(row));
 	};
 	const targets = () => [...targetRow().matchAll(/\((?:•| )\) (\S+)/g)].map((m) => m[1]).join(" / ");
-	/** A click on [发送] in the "发给" row (a notice above it can name [发送] too). */
+	/** A click on [Send] in the "To" row (a notice above it can name [Send] too). */
 	const clickSend = async () => {
-		const row = rowOf("发给  ");
+		const row = rowOf("To  ");
 		const shown = row === undefined ? "" : plainRow(rowText(row));
-		const at = shown.indexOf("[发送]");
-		assert.ok(at >= 0, "[发送] in the 发给 row");
+		const at = shown.indexOf("[Send]");
+		assert.ok(at >= 0, "[Send] in the To row");
 		await clickScreen(cellWidth(shown.slice(0, at)) + 2, row);
 	};
 	const chosen = () => /\(•\) (\S+)/.exec(targetRow())?.[1];
@@ -2157,7 +2176,7 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		// The window closes with a click only; then Ctrl+C empties the session's input box and,
 		// once pi's double-press time is over, Ctrl+D on the empty box ends the session.
 		if (isOpen()) {
-			await clickText("[返回会话]");
+			await clickText("[Back to session]");
 			await sleep(300);
 		}
 		write("\x03");
@@ -2172,15 +2191,15 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	return chat;
 }
 
-test("chat: the [群聊] button opens the window over the session, and [返回会话] goes back", async () => {
+test("chat: the [Group chat] button opens the window over the session, and [Back to session] goes back", async () => {
 	const cwd = workdir();
 	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => registrations(cwd).length === 1, 10000, "the session's registration");
 		assert.equal(registrations(cwd)[0].name, "zz", "the window registers nothing of its own");
 		const mark = chat.screen().length;
-		await chat.clickText("[返回会话]");
-		await eventually(() => chat.since(mark).includes("[群聊]"), 5000, "the session's screen again");
+		await chat.clickText("[Back to session]");
+		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again");
 		assert.ok(chat.alive(), "the session keeps running");
 		await chat.open();
 	} finally {
@@ -2192,7 +2211,7 @@ test("chat: no key closes the window, and none reaches the session under it", as
 	const cwd = workdir();
 	const chat = await chatInTerminal(cwd, { open: false });
 	try {
-		await eventually(() => chat.rowOf("[群聊]") !== undefined, 20000, "the [群聊] button");
+		await eventually(() => chat.rowOf("[Group chat]") !== undefined, 20000, "the [Group chat] button");
 		chat.write("SESSION-DRAFT");
 		await eventually(() => chat.rowOf("SESSION-DRAFT") !== undefined, 5000, "the draft in the session's input box");
 		const draftRow = chat.rowOf("SESSION-DRAFT");
@@ -2206,8 +2225,8 @@ test("chat: no key closes the window, and none reaches the session under it", as
 		assert.ok(chat.alive(), "the session keeps running");
 		assert.ok(chat.isOpen(), "the window is still open");
 		const mark = chat.screen().length;
-		await chat.clickText("[返回会话]");
-		await eventually(() => chat.since(mark).includes("[群聊]"), 5000, "the session's screen again");
+		await chat.clickText("[Back to session]");
+		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again");
 		assert.ok(chat.rowText(draftRow).includes("SESSION-DRAFT"), "the session's draft is still there");
 	} finally {
 		await chat.quit();
@@ -2222,7 +2241,7 @@ test("chat: the window steps aside when the session asks the user something", as
 		// Another extension in the session asks a question while the window covers the screen.
 		writeFileSync(join(cwd, "ask-now"), "");
 		await eventually(() => chat.since(mark).includes("PICK-TWO"), 10000, "the question on screen");
-		assert.ok(chat.since(mark).includes("聊天窗口已关闭"), "the session says why the window went");
+		assert.ok(chat.since(mark).includes("Chat window closed"), "the session says why the window went");
 		// Keys reach the question now that it can be seen: Enter picks the first answer.
 		chat.write("\r");
 		await eventually(() => chat.since(mark).includes("PICKED-PICK-ONE"), 5000, "the answer");
@@ -2250,9 +2269,9 @@ async function openOnLongPost() {
 	const cwd = workdir();
 	await seedLongPost(cwd);
 	const chat = await chatInTerminal(cwd);
-	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[大厅]  ").
+	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[Lobby]  ").
 	await eventually(() => chat.screen().includes("[#design]"), 20000, "the tab row");
-	await chat.click(10, 2);
+	await chat.click(11, 2);
 	await eventually(() => chat.screen().includes("END-OF-LONG"), 20000, "the window to show the end of the long post");
 	assert.ok(!chat.screen().includes("TOP-OF-LONG"), "the start of the long post is above the window at first");
 	return chat;
@@ -2659,26 +2678,26 @@ test("chat: the window folds a takeover into the roster", async () => {
 	}
 });
 
-test("chat: clicking [组] creates a group and writes the roster", async () => {
+test("chat: clicking [Groups] creates a group and writes the roster", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
 	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "the window to list a and b as targets");
+		await eventually(() => chat.targets().includes("everyone / a / b"), 20000, "the window to list a and b as targets");
 		const aId = registrationOf(cwd, a.pid).id;
 		const bId = registrationOf(cwd, b.pid).id;
 		const click = chat.click;
 		await click(2, 1);
-		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
-		// No group yet: [+ 新建组] is the row under [关闭] (the tab row is row 2).
+		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
+		// No group yet: [+ New group] is the row under [Close] (the tab row is row 2).
 		await click(4, 4);
-		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
+		await eventually(() => chat.screen().includes("[Next]"), 5000, "the name prompt");
 		chat.write("alpha");
 		await sleep(150);
 		chat.write("\r");
-		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
+		await eventually(() => chat.screen().includes("New group alpha"), 5000, "the edit view");
 		// Sessions are listed by name: a on row 4, b on row 5. Tick a's box; make b the leader with its star.
 		await click(4, 4);
 		await click(7, 5);
@@ -2706,7 +2725,7 @@ test("chat: no key opens the group panel", async () => {
 		await eventually(() => chat.screen().includes("intercom ·"), 20000, "the window");
 		chat.write("\x07");
 		await sleep(1000);
-		assert.ok(!chat.screen().includes("[+ 新建组]"), "Ctrl+G does not open the panel");
+		assert.ok(!chat.screen().includes("[+ New group]"), "Ctrl+G does not open the panel");
 	} finally {
 		await chat.quit();
 	}
@@ -2941,22 +2960,22 @@ test("leader: right after the leader's own /new, its members know it at the defa
 	}
 });
 
-test("chat: [下一步] leaves a pasted draft in the input box intact", async () => {
+test("chat: [Next] leaves a pasted draft in the input box intact", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
 	const a = await session(cwd, "a", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.targets().includes("全体 / a"), 20000, "the window to list a");
+		await eventually(() => chat.targets().includes("everyone / a"), 20000, "the window to list a");
 		const click = chat.click;
 		// A paste this long shows as a marker in the box; the text behind it must survive.
 		const lines = Array.from({ length: 15 }, (_, i) => `PASTE-LINE-${i + 1}`);
 		chat.write(`\x1b[200~${lines.join("\n")}\x1b[201~`);
 		await sleep(300);
 		await click(2, 1);
-		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
+		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
 		await click(4, 4);
-		await eventually(() => chat.screen().includes("[下一步]"), 5000, "the name prompt");
+		await eventually(() => chat.screen().includes("[Next]"), 5000, "the name prompt");
 		// Not a group name: refused, and the draft must stay as it was.
 		await click(4, 3);
 		await click(2, 1);
@@ -2979,13 +2998,13 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 	const c = await session(cwd, "c", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.targets().includes("全体 / a / b / c"), 20000, "the window to list a, b and c");
+		await eventually(() => chat.targets().includes("everyone / a / b / c"), 20000, "the window to list a, b and c");
 		const click = chat.click;
 		await click(2, 1);
-		await eventually(() => chat.screen().includes("[+ 新建组]"), 5000, "the group panel");
+		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
 		await click(4, 4);
 		chat.write("alpha\r");
-		await eventually(() => chat.screen().includes("新建组 alpha"), 5000, "the edit view");
+		await eventually(() => chat.screen().includes("New group alpha"), 5000, "the edit view");
 		// a's box twice in quick succession (well inside a double-click's time): on, then off again.
 		await click(4, 4, 60);
 		await click(4, 4);
@@ -3013,19 +3032,19 @@ test("chat: a message for a session that stopped meanwhile is not sent to everyo
 	const chat = await chatInTerminal(cwd);
 	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
 	try {
-		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "a and b as targets");
+		await eventually(() => chat.targets().includes("everyone / a / b"), 20000, "a and b as targets");
 		await chat.clickText("( ) a");
 		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
 		await a.stop();
-		await eventually(() => chat.targets() === "全体 / b / zz", 15000, "a to leave the targets");
+		await eventually(() => chat.targets() === "everyone / b / zz", 15000, "a to leave the targets");
 		chat.write("ONLY-FOR-A");
 		await sleep(150);
 		chat.write("\r");
-		await eventually(() => plain().includes("没有发送"), 5000, "the window to say it did not send");
+		await eventually(() => plain().includes("Not sent"), 5000, "the window to say it did not send");
 		await sleep(2000);
 		assert.equal(userMessageWith(b, "ONLY-FOR-A"), undefined, "a message meant for a did not go to everyone");
-		// The text is still in the box; [发送], now aimed at 全体, sends it.
-		assert.equal(chat.chosen(), "全体");
+		// The text is still in the box; [Send], now aimed at everyone, sends it.
+		assert.equal(chat.chosen(), "everyone");
 		await chat.clickSend();
 		await eventually(() => userMessageWith(b, "ONLY-FOR-A"), 10000, "the confirmed send to reach b");
 	} finally {
@@ -3049,8 +3068,8 @@ test("chat: each group is its own tab", async () => {
 		// Give the first load time to draw: the lobby shows neither group's post.
 		await sleep(1500);
 		assert.ok(!chat.screen().includes("ALPHA-POST"), "the lobby does not show #alpha's post");
-		// "[大厅]" is 6 columns, then two spaces: [#alpha] starts at column 9.
-		await chat.click(10, 2);
+		// "[Lobby]" is 7 columns, then two spaces: [#alpha] starts at column 10.
+		await chat.click(11, 2);
 		await eventually(() => chat.screen().includes("ALPHA-POST"), 5000, "#alpha's post on its tab");
 		await eventually(() => chat.chosen() === "#alpha", 5000, "#alpha as the tab's send target");
 		await post("beta", id(3), "BETA-NEW", 0);
@@ -3069,10 +3088,10 @@ test("chat: a session that exits leaves the window's lists", async () => {
 	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd);
 	try {
-		await eventually(() => chat.targets().includes("全体 / a / b"), 20000, "a and b as targets");
+		await eventually(() => chat.targets().includes("everyone / a / b"), 20000, "a and b as targets");
 		await b.stop();
 		// The targets are drawn again without b (zz is the window's own session).
-		await eventually(() => chat.targets() === "全体 / a / zz", 15000, "b to leave the targets");
+		await eventually(() => chat.targets() === "everyone / a / zz", 15000, "b to leave the targets");
 	} finally {
 		await chat.quit();
 		await a.stop();

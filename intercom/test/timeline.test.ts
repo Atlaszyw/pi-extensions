@@ -23,7 +23,7 @@ function peer(id: string, name: string | undefined, state: Peer["state"] = "onli
 	return { reg: { id, name } as Registration, state, lastChangeMs: 0 };
 }
 
-test("entries from posts and log copies show who to whom, the user as 你", () => {
+test("entries from posts and log copies show who to whom, the user as you", () => {
 	const post: GroupMessage = {
 		v: 1, id: "p1", kind: "group", group: "design", from: { id: "aaaaaaaa-1111", host: "h" },
 		text: "FYI", sentAt: "2026-12-06T10:15:00.000Z",
@@ -36,8 +36,8 @@ test("entries from posts and log copies show who to whom, the user as 你", () =
 
 	const toAll = entryFromLog("k2", logMsg({ from: { id: "user", host: "h" }, to: "*", origin: "user" }), names);
 	assert.equal(toAll.key, "l:k2");
-	assert.equal(toAll.from, "你");
-	assert.equal(toAll.to, "全体");
+	assert.equal(toAll.from, "you");
+	assert.equal(toAll.to, "everyone");
 	assert.equal(toAll.fromUser, true);
 
 	const ask = entryFromLog("k3", logMsg({ kind: "ask", from: { id: "zzzzzzzz-9999", host: "h" }, to: "aaaaaaaa-1111" }), names);
@@ -169,7 +169,7 @@ test("Timeline drops the oldest entries past its limit", () => {
 	assert.deepEqual(t.entries().map((e) => e.key), ["l:4", "l:5", "l:6"]);
 });
 
-test("the lobby offers 全体 and the running sessions in no group", () => {
+test("the lobby offers everyone and the running sessions in no group", () => {
 	const members = new Map([["design", ["id-d", "id-e"]]]);
 	const out = targetsFor("lobby", members, [
 		peer("id-c", "carol"),
@@ -180,7 +180,7 @@ test("the lobby offers 全体 and the running sessions in no group", () => {
 		peer("id-s", "silas", "silent"),
 	]);
 	assert.deepEqual(out, [
-		{ label: "全体", target: { kind: "all" } },
+		{ label: "everyone", target: { kind: "all" } },
 		{ label: "alice", target: { kind: "direct", id: "id-a" } },
 		{ label: "bbbbbbb1", target: { kind: "direct", id: "bbbbbbbb-1" } },
 		{ label: "carol", target: { kind: "direct", id: "id-c" } },
@@ -236,7 +236,7 @@ test("targetsFor leaves out sessions that were taken over", () => {
 	// Taken over and yet running again (the user resumed it): still not a target of its own.
 	const peers = [peer("aaaaaaaa-1111", "b"), peer("bbbbbbbb-2222", "b"), peer("cccccccc-3333", "c")];
 	const labels = targetsFor("lobby", new Map(), peers, new Set(["aaaaaaaa-1111"])).map((t) => t.label);
-	assert.deepEqual(labels, ["全体", "b", "c"]);
+	assert.deepEqual(labels, ["everyone", "b", "c"]);
 });
 
 /** Ten entries, two lines each, viewed 4 rows tall and stopped on line 1 of l:5. */

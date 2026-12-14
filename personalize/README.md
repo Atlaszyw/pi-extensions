@@ -39,7 +39,7 @@
 
 ```
 Resume Session (Current Folder)                  ◉ Current Folder | ○ All  Name: All  Sort: Threaded
-● 正在别的 pi 里打开（1 个），恢复会被拦下
+● open in another pi (1); resuming is blocked
 tab scope · re:<pattern> regex · "phrase" exact
 …
 › ● 修 bg-process 的 tail 检测                                                            12 3m
@@ -47,10 +47,10 @@ tab scope · re:<pattern> regex · "phrase" exact
 ```
 
 - 正在别的 pi 里打开的会话前面有绿色的 `●`，标题下多一行说明，写着有几个。
-- 在这样的会话上按回车不会恢复，窗口也不关，提示行显示它开在哪：`没有恢复：这个会话正在另一个 pi 里打开：node07 上的 pid 12345（zellij 会话 main 的窗格 3），目录 ~/proj`。同一台机器上不写主机名；不在 zellij 里时不写 zellij 那一段。
+- 在这样的会话上按回车不会恢复，窗口也不关，提示行显示它开在哪：`Not resumed: this session is open in another pi: pid 12345 on node07 (zellij session main, pane 3), in ~/proj`。同一台机器上不写主机名；不在 zellij 里时不写 zellij 那一段。
 - 窗口打开时检查一次，之后每次重画时，如果上次检查已经超过 3 秒，就再查一次。
 - 窗口之外的恢复也会被拦下：pi 恢复会话前，扩展会再检查一次，命中就取消，并发一条错误通知。检查超过 2 秒没读完登记目录（例如 NFS 卡住）时放行，并提示"没检查"。
-- 用 `pi -c`、`pi -r`、`pi --session` 启动时，pi 在扩展加载之前就选好了会话，拦不了。会话打开后，如果它同时在别的 pi 里开着，会立刻弹出警告：`这个会话同时在另一个 pi 里打开：…`。
+- 用 `pi -c`、`pi -r`、`pi --session` 启动时，pi 在扩展加载之前就选好了会话，拦不了。会话打开后，如果它同时在别的 pi 里开着，会立刻弹出警告：`this session is also open in another pi: …`。
 
 没有命令，也没有设置项。
 

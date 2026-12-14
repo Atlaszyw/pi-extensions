@@ -33,14 +33,14 @@ const NAME = "compaction-model";
 const ENV_VAR = "PI_COMPACTION_MODEL";
 /** Summaries rarely benefit from reasoning; keep them cheap unless a level is given. */
 const DEFAULT_THINKING: ThinkingLevel = "off";
-const FOLLOW_LABEL = "（跟随当前对话模型 / pi 默认）";
+const FOLLOW_LABEL = "(follow the conversation model / pi default)";
 const RESET_WORDS = new Set(["default", "reset", "off", "none", "clear"]);
 
 const SOURCE_LABEL: Record<SpecSource, string> = {
-	flag: `--${NAME} 参数`,
-	env: `${ENV_VAR} 环境变量`,
+	flag: `--${NAME} flag`,
+	env: `${ENV_VAR} environment variable`,
 	config: "personalize.json",
-	default: "未设置",
+	default: "not set",
 };
 
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -78,7 +78,7 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 			return { ok: false, error: (err as Error).message };
 		}
 		const model = ctx.modelRegistry.find(ref.provider, ref.modelId);
-		if (!model) return { ok: false, error: `找不到模型 ${ref.provider}/${ref.modelId}` };
+		if (!model) return { ok: false, error: `no model ${ref.provider}/${ref.modelId}` };
 		return { ok: true, ref, model };
 	}
 
@@ -96,13 +96,13 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		try {
 			readConfiguredSpec();
 		} catch (err) {
-			configNote = `\n设置文件无效：${(err as Error).message}`;
+			configNote = `\nInvalid settings file: ${(err as Error).message}`;
 		}
 		const { spec, source } = currentSpec();
-		if (!spec) return `压缩模型：跟随当前对话模型（pi 默认）${configNote}`;
+		if (!spec) return `Compaction model: follows the conversation model (pi default)${configNote}`;
 		const resolved = resolve(ctx, spec);
-		const health = resolved.ok ? "" : `\n⚠ ${resolved.error}，压缩时会回退到 pi 默认`;
-		return `压缩模型：${spec}（来源：${SOURCE_LABEL[source]}）${health}${configNote}`;
+		const health = resolved.ok ? "" : `\n⚠ ${resolved.error}; compaction falls back to pi's default`;
+		return `Compaction model: ${spec} (from ${SOURCE_LABEL[source]})${health}${configNote}`;
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -112,9 +112,9 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		if (!spec) return;
 		const resolved = resolve(ctx, spec);
 		if (!resolved.ok) {
-			ctx.ui.notify(`[${NAME}] ${resolved.error}，压缩将回退到 pi 默认`, "warning");
+			ctx.ui.notify(`[${NAME}] ${resolved.error}; compaction will fall back to pi's default`, "warning");
 		} else if (!ctx.modelRegistry.hasConfiguredAuth(resolved.model)) {
-			ctx.ui.notify(`[${NAME}] ${spec} 没有可用凭据，压缩将回退到 pi 默认`, "warning");
+			ctx.ui.notify(`[${NAME}] ${spec} has no usable credentials; compaction will fall back to pi's default`, "warning");
 		}
 	});
 
@@ -124,14 +124,14 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 
 		const resolved = resolve(ctx, spec);
 		if (!resolved.ok) {
-			ctx.ui.notify(`[${NAME}] ${resolved.error}，改用 pi 默认压缩`, "warning");
+			ctx.ui.notify(`[${NAME}] ${resolved.error}; using pi's default compaction`, "warning");
 			return;
 		}
 		const { ref, model } = resolved;
 
 		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
 		if (!auth.ok) {
-			ctx.ui.notify(`[${NAME}] ${spec} 凭据不可用（${auth.error}），改用 pi 默认压缩`, "warning");
+			ctx.ui.notify(`[${NAME}] ${spec} credentials unavailable (${auth.error}); using pi's default compaction`, "warning");
 			return;
 		}
 		const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
@@ -150,7 +150,7 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		};
 
 		const label = formatModelRef({ provider: model.provider, modelId: model.id });
-		ctx.ui.notify(`[${NAME}] 使用 ${label} 生成压缩摘要（${event.reason}）…`, "info");
+		ctx.ui.notify(`[${NAME}] summarizing with ${label} (${event.reason})…`, "info");
 
 		try {
 			const result = await compact(
@@ -173,13 +173,13 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 			};
 		} catch (err) {
 			if (event.signal.aborted) return { cancel: true };
-			ctx.ui.notify(`[${NAME}] ${label} 压缩失败：${(err as Error).message}；改用 pi 默认压缩`, "error");
+			ctx.ui.notify(`[${NAME}] ${label} compaction failed: ${(err as Error).message}; using pi's default compaction`, "error");
 			return;
 		}
 	});
 
 	pi.registerCommand(NAME, {
-		description: "选择压缩所用的模型：/compaction-model [provider/model[:thinking] | default | status]",
+		description: "Choose the model for compaction: /compaction-model [provider/model[:thinking] | default | status]",
 		getArgumentCompletions: (prefix: string) => {
 			const items = ["default", "status", ...completionRefs]
 				.filter((v) => v.startsWith(prefix.trim()))
@@ -211,11 +211,11 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 				const level = resolved.ref.thinkingLevel;
 				if (level && !supportedThinkingLevels(resolved.model).includes(level)) {
 					const allowed = supportedThinkingLevels(resolved.model).join(", ");
-					ctx.ui.notify(`[${NAME}] ${arg} 不支持思考级别 ${level}（可选：${allowed}）`, "error");
+					ctx.ui.notify(`[${NAME}] ${arg} does not support thinking level ${level} (choices: ${allowed})`, "error");
 					return;
 				}
 				if (!ctx.modelRegistry.hasConfiguredAuth(resolved.model)) {
-					ctx.ui.notify(`[${NAME}] 注意：${resolved.ref.provider} 目前没有配置凭据`, "warning");
+					ctx.ui.notify(`[${NAME}] note: ${resolved.ref.provider} has no credentials configured yet`, "warning");
 				}
 				next = formatModelRef(resolved.ref);
 			}
@@ -223,21 +223,21 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 			try {
 				store.update({ compactionModel: next });
 			} catch (err) {
-				ctx.ui.notify(`[${NAME}] 写入 ${store.file()} 失败：${(err as Error).message}`, "error");
+				ctx.ui.notify(`[${NAME}] writing ${store.file()} failed: ${(err as Error).message}`, "error");
 				return;
 			}
 			updateStatus(ctx);
 			const { source } = currentSpec();
 			const shadow =
-				source === "flag" || source === "env" ? `\n注意：当前被 ${SOURCE_LABEL[source]} 覆盖，保存的设置暂不生效` : "";
-			ctx.ui.notify(`已保存。${describeState(ctx)}${shadow}`, "info");
+				source === "flag" || source === "env" ? `\nNote: the ${SOURCE_LABEL[source]} overrides it, so the saved setting does not apply yet` : "";
+			ctx.ui.notify(`Saved. ${describeState(ctx)}${shadow}`, "info");
 		},
 	});
 
 	/** Returns the new spec, undefined for "follow conversation model", or null if cancelled. */
 	async function pickInteractively(ctx: ExtensionContext): Promise<string | undefined | null> {
 		const models = ctx.modelRegistry.getAvailable();
-		const choice = await ctx.ui.select("压缩使用哪个模型？", [
+		const choice = await ctx.ui.select("Which model should compaction use?", [
 			FOLLOW_LABEL,
 			...models.map((m) => `${m.provider}/${m.id}`),
 		]);
@@ -246,7 +246,7 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		const model = models.find((m) => `${m.provider}/${m.id}` === choice);
 		const levels = model ? supportedThinkingLevels(model) : ["off"];
 		if (levels.length <= 1) return choice;
-		const level = await ctx.ui.select(`${choice} 的思考级别（摘要通常 off 即可）`, levels);
+		const level = await ctx.ui.select(`Thinking level for ${choice} (off is usually enough for summaries)`, levels);
 		if (level === undefined) return null;
 		return level === DEFAULT_THINKING ? choice : `${choice}:${level}`;
 	}

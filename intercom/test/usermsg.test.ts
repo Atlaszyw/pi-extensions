@@ -110,7 +110,7 @@ test("recipientsFor leaves exited sessions out of all and group sends, but not o
 		peer("carol", {}, "silent"),
 		peer("dave", {}, "exited"),
 	];
-	// "全体" means the sessions that are currently working: silent stays (a stuck node or NFS lag
+	// "everyone" means the sessions that are currently working: silent stays (a stuck node or NFS lag
 	// may explain it), exited does not.
 	assert.deepEqual(recipientsFor({ kind: "all" }, peers, NONE).map((x) => x.id), ["alice", "carol"]);
 	assert.deepEqual(recipientsFor({ kind: "group", group: "design" }, peers, design("carol", "dave")).map((x) => x.id), ["carol"]);
@@ -144,8 +144,8 @@ test("sendAsUser with no recipients writes nothing", async () => {
 	const out = await sendAsUser({ ...base, root, peers: [peer("a")], target: { kind: "group", group: "design" }, text: "hi" });
 	assert.equal(out.none, true);
 	for (const d of ["inbox", "groups", "log"]) assert.equal(existsSync(join(root, d)), false);
-	assert.equal(outcomeText(out, { kind: "group", group: "design" }), "#design 目前没有成员");
-	assert.equal(outcomeText(out, { kind: "all" }), "目前没有会话");
+	assert.equal(outcomeText(out, { kind: "group", group: "design" }), "#design has no members");
+	assert.equal(outcomeText(out, { kind: "all" }), "No sessions");
 });
 
 test("sendAsUser to a group writes one post and one inbox message per member, no log copy", async () => {
@@ -208,7 +208,7 @@ test("sendAsUser to all skips an exited session, names it, and still leaves the 
 	assert.equal((await logCopies(root)).length, 1);
 	assert.equal(
 		outcomeText(out, { kind: "all" }),
-		"已放进 alice 的收件箱，几秒到几十秒内收到；跳过已退出的 bob",
+		"left in the inbox of alice, read within seconds to a minute; skipped bob, which exited",
 	);
 });
 
@@ -221,7 +221,7 @@ test("only exited sessions: nothing is written, and the text says who was skippe
 	for (const d of ["inbox", "groups", "log"]) assert.equal(existsSync(join(root, d)), false);
 	assert.equal(
 		outcomeText(all, { kind: "all" }),
-		"没有在运行的会话；跳过已退出的 carol",
+		"No running sessions; skipped carol, which exited",
 	);
 
 	const groupRoot = tmp();
@@ -232,7 +232,7 @@ test("only exited sessions: nothing is written, and the text says who was skippe
 	assert.equal(existsSync(join(groupRoot, "groups")), false, "no group post for nobody");
 	assert.equal(
 		outcomeText(group, { kind: "group", group: "design" }),
-		"#design 没有在运行的成员；跳过已退出的 carol",
+		"#design has no running members; skipped carol, which exited",
 	);
 });
 
@@ -281,18 +281,18 @@ test("outcomeText names delivered, mailbox and offline sessions", () => {
 	const t = { kind: "all" } as const;
 	assert.equal(
 		outcomeText({ none: false, delivered: ["alice", "bob"], mailbox: [], offline: ["carol"], failed: [], skipped: [] }, t),
-		"已送达 alice、bob；carol 不在线，恢复后收到",
+		"delivered to alice, bob; carol offline, gets it when back",
 	);
 	assert.equal(
 		outcomeText({ none: false, delivered: [], mailbox: ["dave"], offline: [], failed: [], skipped: [] }, t),
-		"已放进 dave 的收件箱，几秒到几十秒内收到",
+		"left in the inbox of dave, read within seconds to a minute",
 	);
 	assert.equal(
 		outcomeText(
 			{ none: false, delivered: [], mailbox: [], offline: [], failed: [{ label: "erin", error: "ENOSPC: no space left" }], skipped: [] },
 			t,
 		),
-		"erin 发送失败（ENOSPC: no space left）",
+		"sending to erin failed (ENOSPC: no space left)",
 	);
 });
 
@@ -313,7 +313,7 @@ test("sendAsUser keeps going when one recipient's inbox cannot be written", asyn
 	const copies = await logCopies(root);
 	assert.equal(copies.length, 1, "the timeline still gets its copy");
 	assert.equal(copies[0]!.to, "*");
-	assert.match(outcomeText(out, { kind: "all" }), /^已放进 alice 的收件箱，几秒到几十秒内收到；bob 发送失败（/);
+	assert.match(outcomeText(out, { kind: "all" }), /^left in the inbox of alice, read within seconds to a minute; sending to bob failed \(/);
 
 	// Nobody got it: no copy either, so the timeline does not show a send that never happened.
 	const alone = await sendAsUser({ ...base, root, peers: [peer("bob")], target: { kind: "all" }, text: "nobody" });

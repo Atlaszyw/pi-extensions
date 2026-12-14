@@ -357,7 +357,7 @@ test("checkName trims and accepts a short role name", () => {
 });
 
 test("checkName refuses empty, spaced, control, overlong, #/@ and reserved names", () => {
-	const bad = ["", "   ", "two words", "a\tb", "x\u0007", "a".repeat(33), "#design", "@bob", "全体", "ALL", "Everyone", "所有人", "user", "你"];
+	const bad = ["", "   ", "two words", "a\tb", "x\u0007", "a".repeat(33), "#design", "@bob", "全体", "ALL", "Everyone", "所有人", "user", "你", "You"];
 	for (const name of bad) assert.equal(checkName(name, [], "me").ok, false, JSON.stringify(name));
 	const long = checkName("a".repeat(33), [], "me");
 	assert.ok(!long.ok && /32/.test(long.error), "the limit is named");

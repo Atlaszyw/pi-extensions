@@ -29,8 +29,8 @@ const PROMPT =
 	"If the user explicitly asks for a comment, say that comments are blocked in this session and that running /comments allow lifts the block.";
 
 const MODE_LABEL: Record<CommentMode, string> = {
-	block: "block 拦截：加了注释的修改会被拒绝",
-	allow: "allow 放开：不检查注释",
+	block: "block: edits that add comments are rejected",
+	allow: "allow: comments are not checked",
 };
 
 /** A tool's path argument as pi's edit and write tools resolve it. */
@@ -94,12 +94,12 @@ export function registerCommentGuard(pi: ExtensionAPI, store: SettingsStore) {
 
 	function status(): string {
 		const { mode, source, error } = current();
-		const where = source === "config" ? "personalize.json" : "默认";
-		return `${TAG} 当前：${MODE_LABEL[mode]}（来源：${where}）${error ? `\n设置文件无效：${error}` : ""}`;
+		const where = source === "config" ? "personalize.json" : "default";
+		return `${TAG} now: ${MODE_LABEL[mode]} (from ${where})${error ? `\nInvalid settings file: ${error}` : ""}`;
 	}
 
 	pi.registerCommand(NAME, {
-		description: "注释拦截：/comments [block | allow | status]",
+		description: "Comment guard: /comments [block | allow | status]",
 		getArgumentCompletions: (prefix: string) => {
 			const items = [...COMMENT_MODES, "status"]
 				.filter((v) => v.startsWith(prefix.trim()))
@@ -114,21 +114,21 @@ export function registerCommentGuard(pi: ExtensionAPI, store: SettingsStore) {
 			}
 			if (!arg) {
 				const labels = COMMENT_MODES.map((m) => MODE_LABEL[m]);
-				const choice = await ctx.ui.select("注释拦截", labels);
+				const choice = await ctx.ui.select("Comment guard", labels);
 				if (!choice) return;
 				arg = COMMENT_MODES[labels.indexOf(choice)] ?? "";
 			}
 			if (!(COMMENT_MODES as readonly string[]).includes(arg)) {
-				ctx.ui.notify(`${TAG} 不认识 ${arg}，可用：block、allow、status`, "warning");
+				ctx.ui.notify(`${TAG} unknown ${arg}; use block, allow or status`, "warning");
 				return;
 			}
 			try {
 				store.update({ comments: arg as CommentMode });
 			} catch (err) {
-				ctx.ui.notify(`${TAG} 没有保存：${(err as Error).message}`, "error");
+				ctx.ui.notify(`${TAG} not saved: ${(err as Error).message}`, "error");
 				return;
 			}
-			ctx.ui.notify(`${TAG} 已改为 ${MODE_LABEL[arg as CommentMode]}`, "info");
+			ctx.ui.notify(`${TAG} changed to ${MODE_LABEL[arg as CommentMode]}`, "info");
 		},
 	});
 }

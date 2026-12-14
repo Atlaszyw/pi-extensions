@@ -2,14 +2,14 @@
  * What people see of background processes in pi's interactive terminal, driven by the mouse
  * only: there are no keys and no commands.
  *
- * - The bar under the input box: [后台进程] opens the panel, next to how many processes run and
- *   failed; [转到后台] shows while a bash command runs in the foreground or the agent waits for a
+ * - The bar under the input box: [Processes] opens the panel, next to how many processes run and
+ *   failed; [Move to background] shows while a bash command runs in the foreground or the agent waits for a
  *   process, and moves them to the background.
  * - The monitor above the input box: live output of running processes. A click on a process
- *   opens its log in the panel; [隐藏] hides the monitor.
+ *   opens its log in the panel; [Hide] hides the monitor.
  * - The panel, floating over the session: the list (a click selects a process, a second click
  *   opens its log), the log of one process, buttons to stop and clear processes and to scroll
- *   sideways, and choices for the monitor and periodic checks. [关闭] is the only way out.
+ *   sideways, and choices for the monitor and periodic checks. [Close] is the only way out.
  *
  * pi hands the mouse over in fullscreen mode only. In regular mode the bar says so, the monitor
  * still shows, and nothing opens the panel (it could not be closed again).
@@ -172,7 +172,7 @@ export interface BarHost {
 
 type BarClick = "open" | "background";
 
-/** [后台进程] and what runs, and [转到后台] while something blocks the agent. */
+/** [Processes] and what runs, and [Move to background] while something blocks the agent. */
 export class ProcessBar implements Component {
 	private readonly tui: TUI;
 	private readonly theme: Theme;
@@ -192,15 +192,15 @@ export class ProcessBar implements Component {
 		this.hits = [];
 		// pi passes a handle that follows the renderer, so a switch of mode in /settings shows here.
 		if (this.tui.mode !== "fullscreen") {
-			return [truncateToWidth(t.fg("dim", " 后台进程面板和“转到后台”用鼠标操作，要在 pi 的全屏模式下用（/settings 里的 TUI mode）"), width, "…")];
+			return [truncateToWidth(t.fg("dim", " The process panel and Move to background work with the mouse, in pi's fullscreen mode (TUI mode in /settings)"), width, "…")];
 		}
 		const procs = this.host.procs();
 		const running = procs.filter((p) => p.alive).length;
 		const failed = procs.filter((p) => p.status === "failed").length;
-		const segs: Seg<BarClick>[] = [button(t, "后台进程", "open")];
-		const counts = [running ? `${running} 在跑` : procs.length ? `${procs.length} 个已结束` : "", failed ? `${failed} 失败` : ""].filter(Boolean);
+		const segs: Seg<BarClick>[] = [button(t, "Processes", "open")];
+		const counts = [running ? `${running} running` : procs.length ? `${procs.length} finished` : "", failed ? `${failed} failed` : ""].filter(Boolean);
 		if (counts.length) segs.push({ text: counts.join(" · "), style: (s) => (failed ? t.fg("error", s) : t.fg("dim", s)) });
-		if (this.host.blocking()) segs.push(button(t, "转到后台", "background", "warning"));
+		if (this.host.blocking()) segs.push(button(t, "Move to background", "background", "warning"));
 		const row = flow(segs, Math.max(1, width - 1))[0] ?? [];
 		return [truncateToWidth(` ${draw(row, 0, 1, width, this.hits)}`, width, "…")];
 	}
@@ -243,7 +243,7 @@ type MonitorClick = { kind: "open"; proc?: Proc } | { kind: "hide" };
  * Live output of running background processes above the editor: a status line per process
  * and its last lines (an unfinished progress line included), colored by kind. Up to
  * `procs` processes share `lines` lines. It never takes the keyboard; in fullscreen mode a
- * click on a process opens its log, and [隐藏] hides the monitor.
+ * click on a process opens its log, and [Hide] hides the monitor.
  */
 export class MonitorWidget implements Component {
 	private readonly tui: TUI;
@@ -292,8 +292,8 @@ export class MonitorWidget implements Component {
 		const shown = [...live, ...all.filter((p) => !p.alive)].slice(0, this.options.procs);
 		const per = Math.max(1, Math.floor(this.options.lines / shown.length));
 
-		const title = ` 后台进程 · ${live.length} 在跑${clickable ? " · 点一个进程看它的日志" : ""} `;
-		const hide = clickable ? "[隐藏]" : "";
+		const title = ` Background processes · ${live.length} running${clickable ? " · click a process for its log" : ""} `;
+		const hide = clickable ? "[Hide]" : "";
 		const fill = Math.max(0, width - 2 - visibleWidth(title) - visibleWidth(hide) - (hide ? 3 : 0));
 		const rule = t.fg("border", "──") + t.fg("dim", title) + t.fg("border", "─".repeat(fill)) + (hide ? ` ${t.fg("accent", hide)} ${t.fg("border", "─")}` : "");
 		if (hide) {
@@ -323,7 +323,7 @@ export class MonitorWidget implements Component {
 		}
 		if (all.length > shown.length) {
 			if (clickable) this.hits.push({ row: out.length, start: 0, end: width, action: { kind: "open" } });
-			out.push(fit(t.fg("dim", `  还有 ${all.length - shown.length} 个${clickable ? "，点这里看全部" : ""}`)));
+			out.push(fit(t.fg("dim", `  ${all.length - shown.length} more${clickable ? "; click here to see all" : ""}`)));
 		}
 		return out;
 	}
@@ -389,7 +389,7 @@ type PanelClick =
 	| { kind: "policy"; policy: CheckPolicy }
 	| { kind: "check"; seconds: number };
 
-const CLOSE = "[关闭]";
+const CLOSE = "[Close]";
 
 export class ProcessPanel implements Component, Focusable {
 	/** Fullscreen viewport keys (PgUp, PgDn) come here, where they do nothing, instead of scrolling the session under the panel. */
@@ -482,12 +482,12 @@ export class ProcessPanel implements Component, Focusable {
 			case "kill":
 				if (proc?.alive) {
 					this.host.kill(proc);
-					this.notice = `正在结束 ${proc.id}`;
+					this.notice = `Stopping ${proc.id}`;
 				}
 				return;
 			case "clear": {
 				const n = this.host.clear();
-				this.notice = n ? `清掉了 ${n} 个已结束的进程（日志还在）` : "没有可以清掉的进程";
+				this.notice = n ? `Cleared ${n} finished process${n === 1 ? "" : "es"} (logs kept)` : "No finished processes to clear";
 				return;
 			}
 			case "left":
@@ -588,7 +588,7 @@ export class ProcessPanel implements Component, Focusable {
 		return `${this.edge(left)}${head}${this.edge("─".repeat(Math.max(0, inner - visibleWidth(head))))}${this.edge(right)}`;
 	}
 
-	/** ╭─ title ──── [关闭] ─╮, with the close button's click region. */
+	/** ╭─ title ──── [Close] ─╮, with the close button's click region. */
 	private topEdge(title: string, width: number): string {
 		const closeWidth = visibleWidth(CLOSE);
 		const fit = truncateToWidth(title, Math.max(0, width - closeWidth - 9), "…");
@@ -621,7 +621,7 @@ export class ProcessPanel implements Component, Focusable {
 		const t = this.theme;
 		const inner = width - 2;
 		const running = procs.filter((p) => p.alive).length;
-		const out = [this.topEdge(`${t.bold(t.fg("accent", "后台进程"))}${t.fg("dim", ` ${running} 在跑，共 ${procs.length} 个`)}`, width)];
+		const out = [this.topEdge(`${t.bold(t.fg("accent", "Background processes"))}${t.fg("dim", ` ${running} running, ${procs.length} in all`)}`, width)];
 
 		// Fixed columns, then the whole command, which [◀] [▶] scroll (all rows together).
 		const rows = procs.map((p) => {
@@ -637,18 +637,18 @@ export class ProcessPanel implements Component, Focusable {
 		const off = Math.min(this.hOffset, this.hMax);
 
 		const tools: Seg<PanelClick>[] = [];
-		if (proc) tools.push(button(t, "看日志", { kind: "logs" }));
-		if (proc?.alive) tools.push(button(t, `结束 ${proc.id}`, { kind: "kill" }, "warning"));
-		if (procs.some((p) => !p.alive)) tools.push(button(t, "清掉已结束的", { kind: "clear" }));
+		if (proc) tools.push(button(t, "View log", { kind: "logs" }));
+		if (proc?.alive) tools.push(button(t, `Stop ${proc.id}`, { kind: "kill" }, "warning"));
+		if (procs.some((p) => !p.alive)) tools.push(button(t, "Clear finished", { kind: "clear" }));
 		if (this.hMax > 0) tools.push(button(t, "◀", { kind: "left" }), button(t, "▶", { kind: "right" }));
-		if (!tools.length) tools.push(label(t, "后台进程出现后，在这里查看、结束和清理"));
+		if (!tools.length) tools.push(label(t, "Background processes show here, to view, stop and clear"));
 		const mon = this.host.monitor();
 		const monitor: Seg<PanelClick>[] = [
-			label(t, "监视区"),
-			radio(t, "开", mon.on, { kind: "monitor", on: true }),
-			radio(t, "关", !mon.on, { kind: "monitor", on: false }),
+			label(t, "Monitor"),
+			radio(t, "on", mon.on, { kind: "monitor", on: true }),
+			radio(t, "off", !mon.on, { kind: "monitor", on: false }),
 		];
-		if (mon.on && mon.pin) monitor.push(label(t, `只看 ${mon.pin.id}，在它的日志里可以改回看全部`));
+		if (mon.on && mon.pin) monitor.push(label(t, `Only ${mon.pin.id}; switch back to all from its log`));
 		const room = inner - 1;
 		const lower = [...flow(tools, room), ...flow(monitor, room), ...flow(this.policySegs(), room)];
 
@@ -657,7 +657,7 @@ export class ProcessPanel implements Component, Focusable {
 		const listRows = Math.min(Math.max(rows.length, 1), Math.max(1, Math.floor(free / 2)));
 		const tailRows = Math.max(0, free - listRows);
 		if (!rows.length) {
-			out.push(this.side(t.fg("dim", " 还没有后台进程。agent 用 process 工具启动它们，跑得久的 bash 命令也会转到这里。"), inner));
+			out.push(this.side(t.fg("dim", " No background processes yet. The agent starts them with the process tool; long bash commands move here too."), inner));
 		} else {
 			const at = Math.max(0, rows.findIndex((r) => r.p === proc));
 			const start = Math.max(0, Math.min(at - listRows + 1, rows.length - listRows));
@@ -679,21 +679,21 @@ export class ProcessPanel implements Component, Focusable {
 		return out;
 	}
 
-	/** 定时检查: the policy for new background processes, as choices. */
+	/** Periodic checks: the policy for new background processes, as choices. */
 	private policySegs(): Seg<PanelClick>[] {
 		const t = this.theme;
 		const { policy, paused, choices } = this.host.checks();
 		const segs: Seg<PanelClick>[] = [
-			label(t, "定时检查"),
-			radio(t, "自动", policy.mode === "auto", { kind: "policy", policy: { mode: "auto" } }),
-			radio(t, "关", policy.mode === "off", { kind: "policy", policy: { mode: "off" } }),
+			label(t, "Periodic checks"),
+			radio(t, "auto", policy.mode === "auto", { kind: "policy", policy: { mode: "auto" } }),
+			radio(t, "off", policy.mode === "off", { kind: "policy", policy: { mode: "off" } }),
 		];
 		const shown = [...choices];
 		if (policy.mode === "every" && !shown.includes(policy.seconds)) shown.push(policy.seconds);
 		for (const s of shown.sort((a, b) => a - b)) {
-			segs.push(radio(t, `每 ${formatInterval(s)}`, policy.mode === "every" && policy.seconds === s, { kind: "policy", policy: { mode: "every", seconds: s } }));
+			segs.push(radio(t, `every ${formatInterval(s)}`, policy.mode === "every" && policy.seconds === s, { kind: "policy", policy: { mode: "every", seconds: s } }));
 		}
-		if (paused) segs.push(label(t, "已暂停，你发消息后恢复", "warning"));
+		if (paused) segs.push(label(t, "paused until you send a message", "warning"));
 		return segs;
 	}
 
@@ -704,14 +704,14 @@ export class ProcessPanel implements Component, Focusable {
 		const s = proc.snapshot();
 		const { all, base } = this.logLines(proc);
 
-		const tools: Seg<PanelClick>[] = [button(t, "返回列表", { kind: "list" })];
-		if (proc.alive) tools.push(button(t, `结束 ${proc.id}`, { kind: "kill" }, "warning"));
-		tools.push(button(t, this.keyOnly ? "看全部行" : "只看关键行", { kind: "keyOnly", on: !this.keyOnly }));
-		tools.push(button(t, "到开头", { kind: "top" }));
-		if (this.top !== undefined) tools.push(button(t, "跟随最新", { kind: "follow" }));
+		const tools: Seg<PanelClick>[] = [button(t, "Back to list", { kind: "list" })];
+		if (proc.alive) tools.push(button(t, `Stop ${proc.id}`, { kind: "kill" }, "warning"));
+		tools.push(button(t, this.keyOnly ? "All lines" : "Key lines only", { kind: "keyOnly", on: !this.keyOnly }));
+		tools.push(button(t, "Top", { kind: "top" }));
+		if (this.top !== undefined) tools.push(button(t, "Follow", { kind: "follow" }));
 		if (this.hMax > 0) tools.push(button(t, "◀", { kind: "left" }), button(t, "▶", { kind: "right" }));
 		const pinned = this.host.monitor().pin === proc;
-		tools.push(button(t, pinned ? "监视区看全部" : "监视区只看它", { kind: "pin", on: !pinned }));
+		tools.push(button(t, pinned ? "Monitor all" : "Monitor only this", { kind: "pin", on: !pinned }));
 		const room = inner - 1;
 		const toolRows = flow(tools, room);
 		const checkRows = proc.running ? flow(this.checkSegs(proc), room) : [];
@@ -727,13 +727,13 @@ export class ProcessPanel implements Component, Focusable {
 		const off = Math.min(this.hOffset, this.hMax);
 		const range = this.keyOnly
 			? slice.length
-				? `关键行 ${start + 1}-${start + slice.length} / ${all.length}（内存里）`
-				: "内存里没有关键行"
+				? `key lines ${start + 1}-${start + slice.length} / ${all.length} (in memory)`
+				: "no key lines in memory"
 			: slice.length
-				? `第 ${base + start + 1}-${base + start + slice.length} 行 / ${base + all.length}`
-				: "还没有输出";
-		const at = off > 0 ? `${range} · 右移 ${off} 列` : range;
-		const pos = this.top === undefined ? t.fg("success", `跟随最新 · ${at}`) : t.fg("warning", `已停在这里 · ${at}`);
+				? `lines ${base + start + 1}-${base + start + slice.length} / ${base + all.length}`
+				: "no output yet";
+		const at = off > 0 ? `${range} · ${off} columns right` : range;
+		const pos = this.top === undefined ? t.fg("success", `following · ${at}`) : t.fg("warning", `stopped here · ${at}`);
 		const counts = keyCounts(t, proc.keys.lines);
 		const title = `${t.fg("toolTitle", `${s.id} ${oneLine(s.name, 30)}`)} ${t.fg("muted", describeStatus(s))}${counts ? ` ${counts}` : ""} ${pos}`;
 
@@ -743,20 +743,20 @@ export class ProcessPanel implements Component, Focusable {
 		for (let i = slice.length; i < this.room; i++) out.push(this.side("", inner));
 		out.push(this.rule("├", "", "┤", inner));
 		for (const segs of checkRows) out.push(this.segRow(segs, out.length, width));
-		out.push(this.side(t.fg("dim", ` 日志 ${s.logPath}`), inner));
+		out.push(this.side(t.fg("dim", ` log ${s.logPath}`), inner));
 		return out;
 	}
 
-	/** 定时检查 of one running process, as choices; who set it. */
+	/** Periodic checks of one running process, as choices; who set it. */
 	private checkSegs(proc: Proc): Seg<PanelClick>[] {
 		const t = this.theme;
 		const { choices } = this.host.checks();
 		const every = proc.checkEveryMs / 1000;
-		const segs: Seg<PanelClick>[] = [label(t, `${proc.id} 的定时检查`), radio(t, "关", every === 0, { kind: "check", seconds: 0 })];
+		const segs: Seg<PanelClick>[] = [label(t, `Checks of ${proc.id}`), radio(t, "off", every === 0, { kind: "check", seconds: 0 })];
 		const shown = [...choices];
 		if (every > 0 && !shown.includes(every)) shown.push(every);
-		for (const s of shown.sort((a, b) => a - b)) segs.push(radio(t, `每 ${formatInterval(s)}`, every === s, { kind: "check", seconds: s }));
-		if (every > 0) segs.push(label(t, proc.checkBy === "agent" ? "（agent 设的）" : "（你设的）"));
+		for (const s of shown.sort((a, b) => a - b)) segs.push(radio(t, `every ${formatInterval(s)}`, every === s, { kind: "check", seconds: s }));
+		if (every > 0) segs.push(label(t, proc.checkBy === "agent" ? "(set by the agent)" : "(set by you)"));
 		return segs;
 	}
 

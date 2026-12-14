@@ -1,7 +1,7 @@
 /**
  * The chat window: one full-screen timeline of every group post and direct message in this
  * folder, a "send to" picker and an input box that sends as the user. Any interactive session
- * opens it floating over its screen with the [群聊] button under its input box; [返回会话] goes
+ * opens it floating over its screen with the [Group chat] button under its input box; [Back to session] goes
  * back to that session, which kept working underneath all along. Everything in it is done with
  * the mouse: it has no keys of its own.
  *
@@ -53,23 +53,23 @@ import type { SendOutcome, Target } from "./usermsg.ts";
 
 /** After a load at the top found nothing (or memory is full), running into the top again reads nothing for this long. */
 const OLDER_QUIET_MS = 2000;
-const LOADING_OLDER = "正在加载更早的消息…";
+const LOADING_OLDER = "Loading older messages…";
 /** Delivery lines kept for the window. */
 const NOTE_MAX = 100;
 /** "HH:MM " in front of every entry; wrapped lines are indented by it. */
 const GUTTER = 6;
 const NONE: SendOutcome = { none: true, delivered: [], mailbox: [], offline: [], failed: [], skipped: [] };
-const HELP = "点“发给”里的对象选发给谁 · 点 [发送] 或按 Enter 发送 · Shift+Enter 换行 · 滚轮翻看 · 点标签切换群聊 · 点 [组] 管理组 · 点 [返回会话] 回到会话";
+const HELP = "Click a name after “To” to choose who gets it · [Send] or Enter sends · Shift+Enter for a new line · the wheel scrolls · a tab switches chats · [Groups] manages groups · [Back to session] returns to the session";
 /** The top bar's button that opens and closes the group panel, at its first columns. */
-const GROUP_BUTTON = "[组]";
+const GROUP_BUTTON = "[Groups]";
 /** The top bar's button that closes the window, at its right end. */
-const CLOSE_BUTTON = "[返回会话]";
+const CLOSE_BUTTON = "[Back to session]";
 /** The button under a session's input box that opens the window. */
-const OPEN_BUTTON = "[群聊]";
+const OPEN_BUTTON = "[Group chat]";
 /** The button at the right of the "send to" row that sends what is in the input box. */
-const SEND_BUTTON = "[发送]";
+const SEND_BUTTON = "[Send]";
 /** In front of the send targets. */
-const PICKER_LEAD = "发给  ";
+const PICKER_LEAD = "To  ";
 /** Panel rows are drawn this far in from the left edge. */
 const PANEL_INDENT = 2;
 
@@ -199,7 +199,7 @@ interface ViewDeps {
 	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
 	/** Reads the folder again now instead of at the next poll. */
 	refreshSoon: () => void;
-	/** Closes the window ([返回会话]). */
+	/** Closes the window ([Back to session]). */
 	exit: () => void;
 	/** Keyboard focus moved away from the window while it is on screen. */
 	focusLost: () => void;
@@ -277,7 +277,7 @@ class ChatView implements Component, Focusable {
 
 	/**
 	 * The window has no keys of its own: everything is done with the mouse. Every key goes to the
-	 * input box, where Enter sends (as [发送] does) and Shift+Enter starts a new line; Ctrl+C, Tab
+	 * input box, where Enter sends (as [Send] does) and Shift+Enter starts a new line; Ctrl+C, Tab
 	 * and the rest do nothing there, and never reach the session under the window.
 	 */
 	handleInput(data: string): void {
@@ -288,7 +288,7 @@ class ChatView implements Component, Focusable {
 	}
 
 	/**
-	 * Clicks on the buttons ([组], [返回会话], [发送]), the tabs, the send targets, the "↓" row and the group panel's buttons and rows are this window's; the
+	 * Clicks on the buttons ([Groups], [Back to session], [Send]), the tabs, the send targets, the "↓" row and the group panel's buttons and rows are this window's; the
 	 * wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. Every
 	 * other mouse event still goes to pi, so text selection keeps working.
 	 */
@@ -372,7 +372,7 @@ class ChatView implements Component, Focusable {
 		// feed is on the lobby now; say why.
 		const tab = feed.tabs.current();
 		if (tab !== this.shownTab) {
-			if (!feed.tabs.has(this.shownTab)) this.notice = `${this.shownTab} 已解散，回到大厅`;
+			if (!feed.tabs.has(this.shownTab)) this.notice = `${this.shownTab} was dissolved; back in the lobby`;
 			this.shownTab = tab;
 		}
 
@@ -389,7 +389,7 @@ class ChatView implements Component, Focusable {
 		// The folder is in the frame's top edge; this row has the buttons and the sessions.
 		const left = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
 		this.hits = [{ row: 0, start: 0, end: Math.min(visibleWidth(GROUP_BUTTON), width), action: { kind: "panel-toggle" } }];
-		// [返回会话] at the right end, after the sessions. It is the only way out, so a window too narrow
+		// [Back to session] at the right end, after the sessions. It is the only way out, so a window too narrow
 		// for the rest still has it.
 		const closeWidth = visibleWidth(CLOSE_BUTTON);
 		let header: string;
@@ -509,7 +509,7 @@ class ChatView implements Component, Focusable {
 		const entries = timeline.entries();
 		if (entries.length === 0) {
 			this.bodyRows = height;
-			const empty = feed.loaded ? "还没有消息。" : "加载中…";
+			const empty = feed.loaded ? "No messages yet." : "Loading…";
 			const tab = feed.tabs.current();
 			const notes = this.notes.filter((n) => n.tab === tab);
 			const lines = [theme.fg("dim", empty), ...notes.flatMap((n) => noteLines(n.text, width, theme))];
@@ -536,8 +536,8 @@ class ChatView implements Component, Focusable {
 			this.hits.push({ row: top + out.length, start: 0, end: width, action: { kind: "bottom" } });
 			out.push(
 				unseen > 0
-					? theme.fg("accent", `↓ ${unseen} 条新消息（点这里回到最新）`)
-					: theme.fg("dim", "↓ 下面还有消息，往下滚或点这里回到最新"),
+					? theme.fg("accent", `↓ ${unseen} new message${unseen === 1 ? "" : "s"} (click here for the latest)`)
+					: theme.fg("dim", "↓ More messages below; scroll down or click here for the latest"),
 			);
 		}
 		return out;
@@ -576,13 +576,13 @@ class ChatView implements Component, Focusable {
 			const { feed } = this.deps;
 			const tab = feed.tabs.current();
 			const added = await feed.serial(() => feed.loadOlder(tab));
-			if (added === "full") this.notice = `时间线已有 ${TIMELINE_MAX} 条，不再往前加载`;
-			else if (added.read === 0) this.notice = "没有更早的消息了";
-			else if (added.here === 0) this.notice = "这一批里没有这一页的更早消息，继续往上翻再找";
-			else this.notice = `已加载更早的 ${added.here} 条，继续往上翻可以看到`;
+			if (added === "full") this.notice = `The timeline holds ${TIMELINE_MAX} messages; no older ones load`;
+			else if (added.read === 0) this.notice = "No older messages";
+			else if (added.here === 0) this.notice = "No older messages for this tab in that batch; scroll up to look further";
+			else this.notice = `Loaded ${added.here} older message${added.here === 1 ? "" : "s"}; scroll up to see them`;
 			if (added === "full" || added.read === 0) this.olderQuiet.set(tab, { until: Date.now() + OLDER_QUIET_MS, notice: this.notice });
 		} catch (error) {
-			this.notice = `加载更早的消息失败：${errorText(error)}`;
+			this.notice = `Loading older messages failed: ${errorText(error)}`;
 		} finally {
 			this.loadingOlder = false;
 			this.deps.tui.requestRender();
@@ -622,7 +622,7 @@ class ChatView implements Component, Focusable {
 		if (action.kind === "close") this.closePanel();
 		else if (action.kind === "save") void this.savePanel(action);
 		else if (action.kind === "needName") {
-			// [下一步]: the box still holds the text. It is emptied only when the name is taken;
+			// [Next]: the box still holds the text. It is emptied only when the name is taken;
 			// otherwise it is left exactly as it is (setText would drop a paste behind its marker).
 			if (this.submitName(this.editor.getExpandedText())) this.editor.setText("");
 		}
@@ -649,15 +649,15 @@ class ChatView implements Component, Focusable {
 			await feed.roster.refresh();
 			if (!saved.ok) {
 				this.openPanel();
-				this.notice = "名单刚在别处改过，已重新载入，请再改一次";
+				this.notice = "The groups changed elsewhere and were reloaded; make the change again";
 				return;
 			}
 			for (const group of action.clear) await removeGroupDir(root, group);
 			this.openPanel();
-			this.notice = said ?? "已保存";
+			this.notice = said ?? "Saved";
 			this.deps.refreshSoon();
 		} catch (error) {
-			this.notice = `保存失败：${errorText(error)}`;
+			this.notice = `Saving failed: ${errorText(error)}`;
 		} finally {
 			this.deps.tui.requestRender();
 		}
@@ -672,7 +672,7 @@ class ChatView implements Component, Focusable {
 
 	/**
 	 * The tab's send target: the one chosen on this tab while it is still offered; a member that
-	 * started over is followed to the session in its seat; otherwise the tab's first target (全体,
+	 * started over is followed to the session in its seat; otherwise the tab's first target (everyone,
 	 * or the group).
 	 */
 	private selection(): { label: string; target: Target } {
@@ -701,14 +701,14 @@ class ChatView implements Component, Focusable {
 		return `${sameTarget(choice.target, this.selection().target) ? "(•)" : "( )"} ${cleanLabel(choice.label)}`;
 	}
 
-	/** Columns the targets may take on a "send to" row, after the lead-in and before [发送]. */
+	/** Columns the targets may take on a "send to" row, after the lead-in and before [Send]. */
 	private pickerRoom(width: number): number {
 		return Math.max(1, width - visibleWidth(PICKER_LEAD) - visibleWidth(SEND_BUTTON) - 2);
 	}
 
 	/**
 	 * The "send to" rows from window row `top`: every target of this tab is a radio button to click
-	 * (wrapped onto more rows when they do not fit, none cut), and [发送] is at the right of the first.
+	 * (wrapped onto more rows when they do not fit, none cut), and [Send] is at the right of the first.
 	 */
 	private pickerLines(width: number, choices: { label: string; target: Target }[], rows: number[][], top: number): string[] {
 		const { theme } = this.deps;
@@ -755,7 +755,7 @@ class ChatView implements Component, Focusable {
 			// message meant for one session to the group or to everyone without a fresh Enter.
 			this.editor.setText(text);
 			this.selections.delete(this.deps.feed.tabs.current());
-			this.notice = `没有发送：${cleanLabel(lost.label)} 已经不在发送对象里，对象改为 [${cleanLabel(choice.label)}]，确认后再点 [发送]`;
+			this.notice = `Not sent: ${cleanLabel(lost.label)} is no longer a target; the target is now [${cleanLabel(choice.label)}]. Check it, then click [Send]`;
 			return;
 		}
 		const target = choice.target;
@@ -764,7 +764,7 @@ class ChatView implements Component, Focusable {
 		// The editor empties itself before calling here: a message that does not go is put back.
 		if (bytes > limit) {
 			this.editor.setText(text);
-			this.notice = `正文 ${bytes} 字节，超过上限 ${limit} 字节；长内容请写进项目里的文件，再发它的路径`;
+			this.notice = `The message is ${bytes} bytes, over the ${limit}-byte limit; put long content in a file in the project and send its path`;
 			return;
 		}
 		const peers = this.deps.feed.tracker.peers();
@@ -776,12 +776,12 @@ class ChatView implements Component, Focusable {
 			// so the outcome is only about who was skipped).
 			this.notice = this.deps.feed.loaded
 				? outcomeText({ ...NONE, skipped: skippedFor(target, peers, members) }, target)
-				: "还在加载会话列表，请稍等";
+				: "Still loading the session list; wait a moment";
 			return;
 		}
 		this.editor.addToHistory(text);
 		const sentAt = new Date();
-		const note: Note = { sentAt: sentAt.toISOString(), text: "发送中…", tab: this.deps.feed.tabs.current() };
+		const note: Note = { sentAt: sentAt.toISOString(), text: "Sending…", tab: this.deps.feed.tabs.current() };
 		this.notes.push(note);
 		if (this.notes.length > NOTE_MAX) this.notes.shift();
 		this.timeline().toBottom();
@@ -790,7 +790,7 @@ class ChatView implements Component, Focusable {
 				note.text = outcomeText(outcome, target);
 			},
 			(error: unknown) => {
-				note.text = `发送失败：${errorText(error)}`;
+				note.text = `Sending failed: ${errorText(error)}`;
 			},
 		).finally(() => {
 			this.deps.refreshSoon();
@@ -887,7 +887,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 					if (closing) return;
 					close();
 					try {
-						ctx.ui.notify("聊天窗口已关闭：这个会话在等你回应", "info");
+						ctx.ui.notify("Chat window closed: this session is waiting for your answer", "info");
 					} catch {
 						// The session is being replaced.
 					}
@@ -911,7 +911,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 }
 
 /**
- * The one-line widget under a session's input box: a [群聊] button that opens the window. pi only
+ * The one-line widget under a session's input box: a [Group chat] button that opens the window. pi only
  * hands the mouse over in fullscreen mode, and the window cannot be used (or closed) without it;
  * in regular mode the line says so.
  */
@@ -925,7 +925,7 @@ export function chatButton(open: () => void): (tui: TUI, theme: Theme) => Compon
 			const line =
 				tui.mode === "fullscreen"
 					? `${" ".repeat(pad)}${theme.fg("accent", OPEN_BUTTON)}`
-					: `${" ".repeat(pad)}${theme.fg("dim", "群聊窗口用鼠标操作，要在 pi 的全屏模式下用（/settings 里的 TUI mode）")}`;
+					: `${" ".repeat(pad)}${theme.fg("dim", "The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)")}`;
 			return [truncateToWidth(line, width, "…")];
 		},
 		handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

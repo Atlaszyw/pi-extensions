@@ -73,7 +73,7 @@ function inTarget(target: Target, p: Peer, members: GroupMembers): boolean {
 }
 
 /**
- * Who a send reaches. "全体" and a group mean the sessions that are currently working: a session
+ * Who a send reaches. "everyone" and a group mean the sessions that are currently working: a session
  * that exited normally is left out (it would carry the instruction into a resume that may never
  * happen), while a silent one stays — a stuck node or NFS lag can look like a silent session, and
  * skipping a live session would lose the message. A direct send still reaches an exited session.
@@ -254,15 +254,15 @@ export async function sendAsUser(opts: {
 export function outcomeText(outcome: SendOutcome, target: Target): string {
 	if (outcome.none) {
 		const group = target.kind === "group";
-		if (outcome.skipped.length === 0) return group ? `#${target.group} 目前没有成员` : "目前没有会话";
-		const who = outcome.skipped.join("、");
-		return `${group ? `#${target.group} 没有在运行的成员` : "没有在运行的会话"}；跳过已退出的 ${who}`;
+		if (outcome.skipped.length === 0) return group ? `#${target.group} has no members` : "No sessions";
+		const who = outcome.skipped.join(", ");
+		return `${group ? `#${target.group} has no running members` : "No running sessions"}; skipped ${who}, which exited`;
 	}
 	const parts: string[] = [];
-	if (outcome.delivered.length > 0) parts.push(`已送达 ${outcome.delivered.join("、")}`);
-	if (outcome.mailbox.length > 0) parts.push(`已放进 ${outcome.mailbox.join("、")} 的收件箱，几秒到几十秒内收到`);
-	if (outcome.offline.length > 0) parts.push(`${outcome.offline.join("、")} 不在线，恢复后收到`);
-	for (const f of outcome.failed) parts.push(`${f.label} 发送失败（${f.error}）`);
-	if (outcome.skipped.length > 0) parts.push(`跳过已退出的 ${outcome.skipped.join("、")}`);
-	return parts.join("；");
+	if (outcome.delivered.length > 0) parts.push(`delivered to ${outcome.delivered.join(", ")}`);
+	if (outcome.mailbox.length > 0) parts.push(`left in the inbox of ${outcome.mailbox.join(", ")}, read within seconds to a minute`);
+	if (outcome.offline.length > 0) parts.push(`${outcome.offline.join(", ")} offline, gets it when back`);
+	for (const f of outcome.failed) parts.push(`sending to ${f.label} failed (${f.error})`);
+	if (outcome.skipped.length > 0) parts.push(`skipped ${outcome.skipped.join(", ")}, which exited`);
+	return parts.join("; ");
 }

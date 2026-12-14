@@ -287,7 +287,7 @@ test("chosen provider errors: falls back to pi default and still compacts", asyn
 		assert.match(data.summary, /MOCK-SUMMARY-FROM-OPENAI/);
 		assert.equal(data.details?.compactionModel, undefined);
 		assert.deepEqual([...new Set(requests.map((r) => r.api))].sort(), ["anthropic", "openai"]);
-		assert.ok(pi.notifications().some((m) => m.includes("压缩失败")), pi.notifications().join("\n"));
+		assert.ok(pi.notifications().some((m) => m.includes("compaction failed")), pi.notifications().join("\n"));
 	} finally {
 		await pi.stop();
 	}
@@ -349,7 +349,7 @@ test("/compaction-model rejects unknown models without touching the config", asy
 	try {
 		await pi.prompt("/compaction-model nope/missing");
 		assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {});
-		assert.ok(pi.notifications().some((m) => m.includes("找不到模型")));
+		assert.ok(pi.notifications().some((m) => m.includes("no model ")));
 	} finally {
 		await pi.stop();
 	}
@@ -415,7 +415,7 @@ test("a session open in another pi is not resumed; after that pi exits it is", a
 		const refused = await b.send({ type: "switch_session", sessionPath: sessionFile });
 		assert.equal(refused.data?.cancelled, true, JSON.stringify(refused));
 		assert.ok(
-			b.notifications().some((m) => m.includes("没有恢复") && m.includes(`pid ${a.pid}`)),
+			b.notifications().some((m) => m.includes("not resumed") && m.includes(`pid ${a.pid}`)),
 			b.notifications().join("\n"),
 		);
 
@@ -436,7 +436,7 @@ test("opening a session that runs elsewhere warns at startup", async () => {
 		assert.ok(await until(() => existsSync(entryOf(a.pid))), "A registered its session");
 		c = startPi({ args: ["--session", sessionFile] });
 		const note = await c.waitFor(
-			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(`同时在另一个 pi 里打开：pid ${a.pid}`),
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes(`also open in another pi: pid ${a.pid}`),
 			10000,
 		);
 		assert.equal(note.notifyType, "warning");

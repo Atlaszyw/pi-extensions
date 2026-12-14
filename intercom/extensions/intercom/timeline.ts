@@ -16,9 +16,9 @@ export interface Entry {
 	/** Group post: `g:<group>:<key>`; log copy: `l:<key>`. */
 	key: string;
 	sentAt: string;
-	/** Display name; the user is "你". */
+	/** Display name; the user is "you". */
 	from: string;
-	/** "#design" | "全体" | a session's display name. */
+	/** "#design" | "everyone" | a session's display name. */
 	to: string;
 	/** ask / reply, or a group leader's control request (rename, new). */
 	kind?: "ask" | "reply" | "rename" | "new";
@@ -30,7 +30,7 @@ export interface Entry {
 const USER = "user";
 
 function senderName(from: Message["from"], names: Map<string, string>): string {
-	if (from.id === USER) return "你";
+	if (from.id === USER) return "you";
 	return from.name ?? names.get(from.id) ?? shortId(from.id);
 }
 
@@ -51,7 +51,7 @@ export function entryFromLog(key: string, msg: Message, names: Map<string, strin
 		key: `l:${key}`,
 		sentAt: msg.sentAt,
 		from: senderName(msg.from, names),
-		to: msg.to === "*" ? "全体" : (names.get(msg.to) ?? shortId(msg.to)),
+		to: msg.to === "*" ? "everyone" : (names.get(msg.to) ?? shortId(msg.to)),
 		text: msg.text,
 		fromUser: msg.from.id === USER,
 		source: msg.from.id === USER ? { kind: "log", to: msg.to } : { kind: "log", from: msg.from.id, to: msg.to },
@@ -261,7 +261,7 @@ export class Timeline {
 }
 
 /**
- * Who a tab sends to. The lobby: 全体, then the sessions running now (heartbeat seen) that are in
+ * Who a tab sends to. The lobby: everyone, then the sessions running now (heartbeat seen) that are in
  * no group — a group's members are reached from its own tab, so what the user sends lands on the
  * tab they are looking at. A group's tab: the group, then its members running now. A session
  * another one took over (`replaced`) is never a target.
@@ -276,7 +276,7 @@ export function targetsFor(
 	const inGroup = new Set([...members.values()].flat());
 	const wanted = group === undefined ? (id: string) => !inGroup.has(id) : (id: string) => members.get(group)?.includes(id) ?? false;
 	const first: { label: string; target: Target } =
-		group === undefined ? { label: "全体", target: { kind: "all" } } : { label: `#${group}`, target: { kind: "group", group } };
+		group === undefined ? { label: "everyone", target: { kind: "all" } } : { label: `#${group}`, target: { kind: "group", group } };
 	const sessions = peers
 		.filter((p) => p.state === "online" && !replaced.has(p.reg.id) && wanted(p.reg.id))
 		.map((p) => ({ label: displayName(p.reg), target: { kind: "direct", id: p.reg.id } as Target }))

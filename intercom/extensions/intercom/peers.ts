@@ -222,7 +222,7 @@ export const NAME_MAX = 32;
 /** Words that mean everyone in an @-mention (usermsg.ts), so no session can be called one. */
 export const ALL_WORDS = ["所有人", "all", "everyone"];
 /** What the chat window calls the user and everyone, plus the @-everyone words. */
-const RESERVED_NAMES = ["全体", "你", "user", ...ALL_WORDS];
+const RESERVED_NAMES = ["全体", "你", "you", "user", ...ALL_WORDS];
 
 /**
  * A name this session may take (trimmed), or why not. Sessions find each other by id; a name is

@@ -93,7 +93,7 @@ test("a running session gets a dot, the header counts it", async () => {
 	const v = view();
 	assert.match(lineWith(v, "alpha"), /● alpha/);
 	assert.doesNotMatch(lineWith(v, "beta"), /●/);
-	assert.ok(v.includes("● 正在别的 pi 里打开（1 个），恢复会被拦下"), v);
+	assert.ok(v.includes("● open in another pi (1); resuming is blocked"), v);
 });
 
 test("enter on a running session keeps the window and says where", async () => {
@@ -101,7 +101,7 @@ test("enter on a running session keeps the window and says where", async () => {
 	const { selector, selected, view } = await open();
 	selector.handleInput(ENTER);
 	assert.deepEqual(selected, []);
-	assert.ok(view().includes("没有恢复：这个会话正在另一个 pi 里打开：node07 上的 pid 42"), view());
+	assert.ok(view().includes("Not resumed: this session is open in another pi: pid 42 on node07"), view());
 	selector.handleInput(DOWN);
 	selector.handleInput(ENTER);
 	assert.deepEqual(selected, [pathB]);
@@ -119,7 +119,7 @@ test("installing twice wraps once", async () => {
 test("no source, no marks", async () => {
 	installResumeMarks(SessionSelectorComponent, undefined);
 	const { selector, selected, view } = await open();
-	assert.doesNotMatch(view(), /●|正在别的 pi/);
+	assert.doesNotMatch(view(), /●|open in another pi/);
 	selector.handleInput(ENTER);
 	assert.deepEqual(selected, [pathA]);
 });
@@ -130,13 +130,13 @@ test("a /reload hands the window to the newest code", async () => {
 	const copy = mkdtempSync(join(tmpdir(), "resume-marks-v2-"));
 	writeFileSync(join(copy, "open-registry.ts"), readFileSync(join(src, "open-registry.ts")));
 	const code = readFileSync(join(src, "resume-marks.ts"), "utf8");
-	assert.equal(code.split("恢复会被拦下").length, 2, "the header text occurs once");
-	writeFileSync(join(copy, "resume-marks.ts"), code.replace("恢复会被拦下", "恢复会被拦下 v2"));
+	assert.equal(code.split("resuming is blocked").length, 2, "the header text occurs once");
+	writeFileSync(join(copy, "resume-marks.ts"), code.replace("resuming is blocked", "resuming is blocked v2"));
 	const v2 = await import(pathToFileURL(join(copy, "resume-marks.ts")).href);
 
 	installResumeMarks(SessionSelectorComponent, source);
 	v2.installResumeMarks(SessionSelectorComponent, source);
 	const { view } = await open();
-	assert.ok(view().includes("恢复会被拦下 v2"), view());
+	assert.ok(view().includes("resuming is blocked v2"), view());
 	assert.equal(lineWith(view(), "alpha").split("●").length - 1, 1);
 });

@@ -56,7 +56,7 @@ const MESSAGE_TYPE = "intercom";
 const TOOL_NAME = "intercom";
 const GROUP_TOOL_NAME = "intercom_group";
 const STATUS_KEY = "intercom";
-/** The [群聊] button under the input box. */
+/** The [Group chat] button under the input box. */
 const CHAT_WIDGET = "intercom-chat";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
 const REPLY_ENTRY = "intercom-reply";
@@ -263,7 +263,7 @@ function selfFrom(s: State): Message["from"] {
 	};
 }
 
-/** `✉ N` online peers, or the peer this session is blocked on. */
+/** The peer this session is blocked on, or the groups with unread posts. */
 function refreshStatus(s: State): void {
 	try {
 		if (!s.ctx.hasUI) return;
@@ -273,8 +273,8 @@ function refreshStatus(s: State): void {
 			s.ctx.ui.setStatus(STATUS_KEY, `waiting for ${peer ? displayName(peer.reg) : shortId(waiting.targetId)}`);
 			return;
 		}
-		const online = s.tracker.peers().filter((peer) => peer.reg.id !== s.selfId && peer.state === "online").length;
-		s.ctx.ui.setStatus(STATUS_KEY, `✉ ${online}${s.groups?.statusSuffix() ?? ""}`);
+		const groups = s.groups?.statusSuffix().replace(/^ · /, "") ?? "";
+		s.ctx.ui.setStatus(STATUS_KEY, groups || undefined);
 	} catch {
 		// Status is decoration; a vanished UI must not break delivery.
 	}
@@ -293,7 +293,7 @@ function canShowChat(ctx: ExtensionContext): boolean {
 	return ctx.mode === "tui" && ctx.hasUI;
 }
 
-/** The [群聊] button under the input box, in a session that can show the window. */
+/** The [Group chat] button under the input box, in a session that can show the window. */
 function showChatButton(s: State): void {
 	if (!canShowChat(s.ctx)) return;
 	try {
@@ -323,7 +323,7 @@ function openChatWindow(s: State, ctx: ExtensionContext): void {
 	};
 	void openChat(ctx, { root: s.root, secret: s.secret, onClosed: closed }).catch((error: unknown) => {
 		closed();
-		notify(ctx, `intercom 聊天窗口无法打开：${error instanceof Error ? error.message : String(error)}`, "error");
+		notify(ctx, `intercom: the chat window could not open: ${error instanceof Error ? error.message : String(error)}`, "error");
 	});
 }
 

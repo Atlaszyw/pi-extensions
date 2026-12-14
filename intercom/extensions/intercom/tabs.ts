@@ -228,9 +228,9 @@ export class TabbedTimeline {
 
 // ------------------------------------------------------------------ the tab row
 
-/** How a tab reads in the tab row: `[大厅]`, `[#alpha]`, `[#alpha 3]`, `[#alpha 99+]`. */
+/** How a tab reads in the tab row: `[Lobby]`, `[#alpha]`, `[#alpha 3]`, `[#alpha 99+]`. */
 export function tabLabel(tab: TabKey, unread: number): string {
-	const name = tab === LOBBY ? "大厅" : tab;
+	const name = tab === LOBBY ? "Lobby" : tab;
 	if (unread <= 0) return `[${name}]`;
 	return `[${name} ${unread > 99 ? "99+" : unread}]`;
 }

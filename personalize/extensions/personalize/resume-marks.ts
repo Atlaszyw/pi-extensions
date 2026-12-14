@@ -134,7 +134,7 @@ function attach(selector: SelectorLike, source: MarkSource) {
 			? all.filter((s) => runningAt((s as { path?: unknown } | undefined)?.path)).length
 			: running.size;
 		if (n > 0 && lines.length > 0) {
-			lines.splice(1, 0, truncateToWidth(source.mark("●") + source.muted(` 正在别的 pi 里打开（${n} 个），恢复会被拦下`), width));
+			lines.splice(1, 0, truncateToWidth(source.mark("●") + source.muted(` open in another pi (${n}); resuming is blocked`), width));
 		}
 		return lines;
 	};
@@ -145,7 +145,7 @@ function attach(selector: SelectorLike, source: MarkSource) {
 		const entry = runningAt(path);
 		if (!entry) return chosen?.(path);
 		header.setStatusMessage?.(
-			{ type: "error", message: `没有恢复：这个会话正在另一个 pi 里打开：${describeWhere(entry, source.selfHost)}` },
+			{ type: "error", message: `Not resumed: this session is open in another pi: ${describeWhere(entry, source.selfHost)}` },
 			4000,
 		);
 		rerender();

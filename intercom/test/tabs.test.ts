@@ -214,8 +214,8 @@ test("each tab keeps at most max entries", () => {
 // ------------------------------------------------------------------ the tab row
 
 test("tab labels show unread counts up to 99+", () => {
-	assert.equal(tabLabel(LOBBY, 0), "[大厅]");
-	assert.equal(tabLabel(LOBBY, 2), "[大厅 2]");
+	assert.equal(tabLabel(LOBBY, 0), "[Lobby]");
+	assert.equal(tabLabel(LOBBY, 2), "[Lobby 2]");
 	assert.equal(tabLabel("#alpha", 0), "[#alpha]");
 	assert.equal(tabLabel("#alpha", 3), "[#alpha 3]");
 	assert.equal(tabLabel("#alpha", 99), "[#alpha 99]");
