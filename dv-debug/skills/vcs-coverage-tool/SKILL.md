@@ -53,7 +53,8 @@ is not its call.
 
 Filters for every vdb command: `--tests t1,t2` (or `@file`; default all tests, merged),
 `--scope INST` (instance subtree, repeatable), `--metric line,cond,branch,fsm,tgl,assert,group`,
-`--el FILE` (load an exclusion file first, repeatable). Test names are the `-cm_name` of each run;
+`--el FILE` (load an exclusion file first, repeatable) — except `remap`, which takes `--tests` only
+(plus `--draft`). Test names are the `-cm_name` of each run;
 a `--tests` that names no test is an error, and a repeated name counts once.
 
 ## Columns
@@ -130,9 +131,10 @@ exclusions and reasons are kept. An excluded item that a later test hits stays `
 To migrate a stale waiver: `remap V W.el --draft d.tsv` writes the matched entries as an
 `id<TAB>reason` file, every reason `UNCONFIRMED: …`; check each against the current RTL and
 rewrite the reason; then `exclude --ids d.tsv --out <new flow>.el` (it refuses the draft while any
-reason is still `UNCONFIRMED`), and drop the old lines from the project's `.el` at the line numbers
-the note lists. Entries without a `CHECKSUM` and unrecognized entries are not in the drop list:
-URG still applies them.
+reason is still `UNCONFIRMED`), and drop a line from the project's `.el` only after its entry is
+migrated or checked by hand — the note lists the candidates (`stale lines in …`), which include the
+`ambiguous`, `gone` and `no_scope` entries that got no draft row. Entries without a `CHECKSUM` and
+unrecognized entries are not in that list: URG still applies them.
 
 ## Common mistakes
 

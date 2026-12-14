@@ -182,6 +182,12 @@ class ElParse(unittest.TestCase):
         header, entries = covq.parse_el(EL_SAMPLE)
         return header, entries, {e.line: e for e in entries}
 
+    def test_bom_does_not_defeat_the_header(self):
+        header, entries = covq.parse_el(EL_SAMPLE)
+        h2, e2 = covq.parse_el("\ufeff" + EL_SAMPLE)
+        self.assertEqual([(e.line, e.key) for e in e2], [(e.line, e.key) for e in entries])
+        self.assertEqual(h2, header)
+
     def test_entry_lines_and_header(self):
         header, entries, _ = self._parse()
         self.assertEqual([e.line for e in entries], [11, 12, 15, 18, 22, 23, 26, 27, 31, 32, 34, 35])
@@ -426,6 +432,12 @@ class Notes(unittest.TestCase):
     def test_el_printable(self):
         self.assertEqual(covq.el_printable("a\udcd6b"), "a\ufffdb")
         self.assertEqual(covq.el_printable("中文"), "中文")
+
+    def test_el_notes_printable_scope(self):
+        e = self.e22._replace(scope="covfix.u_dut\udcd6", scope_kind="INSTANCE")
+        lines = covq.el_notes("w.el", "v", 2, [(e, "no_instance", None)])
+        self.assertIn("covfix.u_dut\ufffd", lines[0])
+        self.assertNotIn("\udcd6", "".join(lines))
 
 
 class Remap(unittest.TestCase):

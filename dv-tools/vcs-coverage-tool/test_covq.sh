@@ -257,8 +257,8 @@ printf '%s\n' "$R" | awk -F'\t' 'index($9,"y = 2") {print $10}' | grep -qx 'y=2 
 [ "$(res 'dead <= 1;')" = "now_coveredx1 " ] && pass || fail "now covered"
 [ "$(res 'Toggle 0to1 tied')" = "gonex1 " ] && pass || fail "renamed signal gone"
 printf '%s\n' "$R" | grep -qF "# note: $T/old.el: 1 of 8 entries still apply" && pass || fail "leaf entry still applies"
-printf '%s\n' "$R" | grep -qF "# note: lines to drop from $T/old.el after migrating:" && pass || fail "drop list"
-[ "$(printf '%s\n' "$R" | grep -F 'lines to drop' | awk -F': ' '{print $NF}' | wc -w)" -eq 7 ] && pass || fail "seven lines to drop"
+printf '%s\n' "$R" | grep -qF "# note: stale lines in $T/old.el, to drop once each is migrated or checked by hand:" && pass || fail "drop list"
+[ "$(printf '%s\n' "$R" | grep -F 'to drop once each is migrated' | awk -F': ' '{print $NF}' | wc -w)" -eq 7 ] && pass || fail "seven lines to drop"
 # draft: matched rows, UNCONFIRMED until rewritten
 expect_exit "remap --draft" 0 $Q remap $V2 $T/old.el --draft $T/d.tsv
 [ "$(tail -n +2 $T/d.tsv | wc -l)" -eq 3 ] && pass || fail "three matched rows in the draft"

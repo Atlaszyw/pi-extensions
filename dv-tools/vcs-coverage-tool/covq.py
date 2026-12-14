@@ -237,7 +237,7 @@ def parse_el(text):
     Fsm/coveritem header, annotation) to write before it when the entry is
     loaded alone. Trailing whitespace and \\r are stripped from every stored
     line; leading indentation is kept."""
-    lines = text.split("\n")
+    lines = text.lstrip("\ufeff").split("\n")
     i = 0
     while i < len(lines) and lines[i].startswith("//"):
         i += 1
@@ -353,7 +353,7 @@ def _drop_reason(code, e, detail):
     if code == "stale_checksum":
         return DROP_REASONS[code].format(old=detail[0], new=detail[1])
     if code in ("no_instance", "no_module"):
-        return DROP_REASONS[code].format(scope=e.scope)
+        return DROP_REASONS[code].format(scope=el_printable(e.scope))
     return DROP_REASONS[code]
 
 
@@ -365,7 +365,7 @@ def el_notes(shown, vdb, n_entries, dropped):
         return []
     out = []
     for e, code, detail in dropped[:20]:
-        scope_part = "(%s %s)" % (e.scope_kind, e.scope) if e.scope_kind is not None else "(no scope)"
+        scope_part = "(%s %s)" % (e.scope_kind, el_printable(e.scope)) if e.scope_kind is not None else "(no scope)"
         out.append("%s:%s excluded nothing: %s %s: %s"
                    % (shown, e.line, el_printable(e.text.strip()), scope_part, _drop_reason(code, e, detail)))
     if len(dropped) > 20:
@@ -967,7 +967,8 @@ def cmd_remap(db, a):
         die(EXIT_NOT_FOUND, "the vdb has no tests")
     t = merge(tests)
     entries, dropped = check_el(db, t, waiver)
-    _c(t, "load_exclude_file", waiver)
+    if _c(t, "load_exclude_file", waiver) != 1:
+        die(EXIT_USAGE, "could not load exclusion file %s" % a.waiver)
 
     statuses = {}
     seen = set()
@@ -1020,14 +1021,15 @@ def cmd_remap(db, a):
                     if result == "matched":
                         draft.append((rep.id, e))
             else:
-                rows.append([str(e.line), result, "-", "-", e.metric or "-", e.scope, "-", "-", entry, reason])
+                rows.append([str(e.line), result, "-", "-", e.metric or "-", el_printable(e.scope), "-", "-", entry, reason])
 
     note("%s: %d of %d entries still apply" % (shown, len(entries) - len(dropped), len(entries)))
     if module_paired:
         note("MODULE entries are matched per instance: the draft excludes them per instance")
     dl = drop_lines(dropped)
     if dl:
-        note("lines to drop from %s after migrating: %s" % (shown, " ".join(str(n) for n in dl)))
+        note("stale lines in %s, to drop once each is migrated or checked by hand: %s"
+             % (shown, " ".join(str(n) for n in dl)))
 
     emit(REMAP_HEADER, rows)
     if a.draft:
