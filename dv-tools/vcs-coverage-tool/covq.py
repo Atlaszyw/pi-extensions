@@ -1078,133 +1078,6 @@ def cmd_items(db, a):
     emit(ITEM_HEADER, (list(lf[:10]) for lf in _leaves(db, a) if not a.holes or lf.status == "uncovered"))
 
 
-def _slang_db():
-    """slang_db: beside covq in a flat tool directory, else in ../fsdb-tool."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    for d in (here, os.path.join(here, "..", "fsdb-tool")):
-        if os.path.isfile(os.path.join(d, "slang_db.py")):
-            if d not in sys.path:
-                sys.path.insert(0, d)
-            import slang_db
-            return slang_db
-    die(EXIT_NO_DEP, "why needs slang_db.py (beside covq, or in ../fsdb-tool)")
-
-
-def cmd_why(db, a):
-    """Each hole: static (the design can never cover it here, with the
-    reason), needs (what must happen to cover it), or '-'. --exclude-ids
-    prints only the static ones as `exclude --ids` takes them."""
-    S = _slang_db()
-    holes = [lf for lf in _leaves(db, a) if lf.status == "uncovered"]
-    daidir = user_path(a.daidir) if a.daidir else os.path.join(
-        os.path.dirname(os.path.abspath(user_path(a.vdb))), "simv.daidir")
-    tops = sorted(set(lf.instance.split(".")[0] for lf in holes if lf.instance))
-    try:
-        ix = S.load(daidir, tops)
-    except S.SlangUnavailable as ex:
-        die(EXIT_NO_DEP, "why needs slang's index of the design: %s" % ex)
-    rows = []
-    for lf in holes:
-        verdict, reason = _why(ix, lf)
-        rows.append([lf.id, lf.metric, verdict, reason.replace("\t", " ").replace("\n", " ") or "-"])
-    if a.exclude_ids:
-        emit(["id", "reason"], ([r[0], r[3]] for r in rows if r[2] == "static"))
-    else:
-        emit(["id", "metric", "verdict", "reason"], rows)
-
-
-def _why(ix, lf):
-    loc = "%s:%s" % (os.path.realpath(lf.file), lf.line) if lf.file else ""
-    inst, m = lf.instance, lf.metric
-    if m == "line":
-        r = ix.unreachable(inst, loc)
-        if r:
-            return "static", r
-        at = ix.condition_at(loc)
-        conds = ix.conditions(loc) or (at[0] + [at[1]] if at else [])
-        return ("needs", " && ".join(conds)) if conds else ("-", "")
-    if m in ("branch", "cond"):
-        # which arm the item is cannot be told, so the branch's own condition proves nothing;
-        # only an unreachable statement around it does
-        r = ix.unreachable(inst, loc, enclosing_only=True)
-        if r:
-            return "static", r
-        at = ix.condition_at(loc)
-        if at:
-            own = ix.cond_value(inst, at[1])
-            note = "" if own is None else " (%s is always %s here: only one arm runs)" % (at[1], "true" if own else "false")
-            return "needs", "on %s%s%s" % (at[1], " when " + " && ".join(at[0]) if at[0] else "", note)
-        conds = ix.conditions(loc)
-        return ("needs", " && ".join(conds)) if conds else ("-", "")
-    if m == "tgl":
-        sig = "%s.%s" % (inst, lf.group)
-        t = ix.tied(sig)
-        if t:
-            return "static", "%s is tied to %s" % (sig, t)
-        data = [r for r in ix.own_drivers(sig) if r[0] == "data"]
-        live = [r for r in data if (ix.proc(r[1]) or ("",))[0] not in ("initial", "init")]
-        if live and all(ix.unreachable(inst, r[1]) for r in live):
-            return "static", "%s only changes under conditions false here (%s)" % (sig, ix.unreachable(inst, live[0][1]))
-        if not data and not ix.own_drivers(sig):
-            return "needs", "the testbench must drive it (no driver in the design)"
-        if live:
-            shown = ["%s (%s)" % (r[2], os.path.basename(r[1])) for r in live[:3]]
-            return "needs", "written by %s%s" % ("; ".join(shown), "; ..." if len(live) > 3 else "")
-        return "-", ""
-    if m == "fsm":
-        return _why_fsm(ix, "%s.%s" % (inst, lf.group), lf.item)
-    if m == "assert":
-        asr = ix.assertion("%s.%s" % (inst, lf.group))
-        if not asr:
-            return "-", ""
-        clk = asr["clock"]
-        return "needs", "%s%s %s" % ("@(%s %s)" % (clk[0], clk[1].rsplit(".", 1)[-1]) if clk else "",
-                                     " disable iff (%s)" % asr["disable"] if asr["disable"] else "",
-                                     asr["property"])
-    if m == "group":
-        cp = ix.coverpoint(loc, lf.group)
-        if not cp:
-            return "-", "not indexed: a cross, or a covergroup in a class or package"
-        vals = cp["bins"].get(lf.item)
-        if vals is None:  # automatic bins: auto[1], auto_S_ERR
-            mm = re.match(r"^auto(?:\[(.+)\]|_(.+))$", lf.item)
-            vals = (mm.group(1) or mm.group(2)) if mm else lf.item
-        return "needs", "coverpoint %s%s = %s @(%s)" % (cp["expr"], " iff (%s)" % cp["iff"] if cp["iff"] else "",
-                                                       vals, cp["event"])
-    return "-", ""
-
-
-def _why_fsm(ix, reg, item):
-    f = ix.fsm(reg)
-    if not f:
-        return "-", ""
-    kind, _, what = item.partition("/")
-    trans = f["trans"]
-    reach, todo = set([f["reset"]]), [f["reset"]]
-    while todo:
-        x = todo.pop()
-        for t in trans:
-            if t[0] in (x, "default") and t[1] not in reach:
-                reach.add(t[1])
-                todo.append(t[1])
-    closed = ix.fsm_closed(reg)
-    if kind == "states":
-        if closed and what not in reach:
-            return "static", "state %s is not reachable from the reset state %s" % (what, f["reset"])
-        into = ["%s -> %s%s" % (t[0], t[1], " when " + t[2] if t[2] else "") for t in trans if t[1] == what]
-        return ("needs", "; ".join(into)) if into else ("-", "")
-    if kind == "transitions":
-        frm, _, to = what.partition("->")
-        if closed and frm not in reach:
-            return "static", "state %s is not reachable from the reset state %s" % (frm, f["reset"])
-        hit = [t for t in trans if t[0] == frm and t[1] == to]
-        if hit:
-            return "needs", "in %s: %s" % (frm, hit[0][2] or "always taken")
-        if to == f["reset"]:
-            return "needs", "a reset while in %s" % frm
-    return "-", ""
-
-
 def cmd_summary(db, a):
     n = dict((m, [0, 0]) for m in a.metrics)
     for lf in _leaves(db, a):
@@ -1249,11 +1122,6 @@ def build_parser():
     sp.add_argument("vdb")
     sp.add_argument("--ids", required=True, help="TSV: id<TAB>reason")
     sp.add_argument("--out", required=True, help="the exclusion file covq writes (new, or one it wrote before)")
-    sp = sub.add_parser("why", parents=[flt], help="each hole: unreachable by design (static, why) or what it needs")
-    sp.add_argument("vdb")
-    sp.add_argument("--daidir", help="simv.daidir of the compile (default: beside the vdb)")
-    sp.add_argument("--exclude-ids", dest="exclude_ids", action="store_true",
-                    help="only the static holes, as id<TAB>reason for exclude --ids")
     sp = sub.add_parser("remap", help="match a waiver's stale entries to what they are now")
     sp.add_argument("vdb")
     sp.add_argument("waiver")
@@ -1293,7 +1161,6 @@ def check_filters(a):
 
 DB_COMMANDS = {"tests": cmd_tests, "items": cmd_items, "summary": cmd_summary,
                "hits": cmd_hits, "grade": cmd_grade, "asserts": cmd_asserts, "exclude": cmd_exclude,
-               "why": cmd_why,
                "remap": cmd_remap}
 
 

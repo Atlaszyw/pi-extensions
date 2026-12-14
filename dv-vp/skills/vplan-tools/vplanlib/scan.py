@@ -6,8 +6,8 @@ Replaces scan_rtl.sh. Two modes:
 
 Engines (--engine=auto|slang|grep, default auto): with slang (rtlq from the
 dv-tools package, found by dvtools_path), the fsm, param, uninit-q and cdc classes and the survey's EXACT
-inventory come from slang's elaboration of the design (uninit-q and cdc judged
-here, in vplanlib/rtl_checks.py: rtlq only reads); fallback, error and
+inventory come from slang's elaboration of the design (fsm, uninit-q and cdc
+judged here, in vplanlib/rtl_checks.py: rtlq only reads); fallback, error and
 timing (text and comments) and CDC waiver comments stay grep. auto falls back
 to grep with a note on stderr when slang cannot index the sources.
 """
@@ -415,10 +415,10 @@ def _slang_hits(ix, kinds):
     hits = []
     if "fsm" in kinds:
         items = []
-        for reg, states, reset, ntrans, closed, loc in rtlq.rows_fsm(ix):
+        for reg, states, reset, ntrans, closed, loc in rtl_checks.rows_fsm(rtlq, ix):
             items.append((loc, "state register %s: states %s, reset %s, %s transitions, %s" % (
                 reg, states, reset, ntrans, "closed" if closed == "yes" else "not closed (writes outside the case)")))
-            for frm, to, cond, tloc in rtlq.rows_fsm_reg(ix, reg):
+            for frm, to, cond, tloc in rtl_checks.rows_fsm_reg(rtlq, ix, reg):
                 items.append((tloc, "%s: %s -> %s%s" % (reg, frm, to, " when " + cond if cond else "")))
         hits += [(loc, "fsm", "; ".join(t)) for loc, t in _group(items) if loc]
     if "param" in kinds:

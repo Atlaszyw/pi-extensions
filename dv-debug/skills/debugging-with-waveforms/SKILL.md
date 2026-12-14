@@ -9,7 +9,7 @@ description: Use when a simulation failed — UVM_ERROR, scoreboard MISMATCH, UV
 tools `fsdb_*`), reads RTL with `grep`/`sed` and writes a view (`fsdb_rc`); it never compiles or
 simulates. Every `fsdb_*` call below also takes the parameters `cwd` (DIR, which holds the FSDB,
 run.log and simv.daidir) and `fsdb` (`novas.fsdb`); independent calls of a step go out together. The playbooks write
-calls as commands (`$Q timeline $F …`): each is the tool `fsdb_<cmd>` with those words as
+calls as commands (`$Q fanin $F …`): each is the tool `fsdb_<cmd>` with those words as
 parameters (fsdb-tool, "Call it"). Tools print facts; you make every decision.
 
 The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
@@ -17,9 +17,8 @@ server up and its commands on PATH; elsewhere add `dv-tools/bin` to PATH or use 
 
 Without the MCP tools, run each call as its command, one shell block per step opening with
 `cd DIR; Q=fsdbq; R=fsdbrc; F=novas.fsdb; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O`,
-and keep what step 5 reads: each `timeline … | tee $O/tl.tsv`
-(`tl2.tsv`, …), each `value … | tee -a $O/ev.tsv`; step 5 is then
-`$R --timeline $O/tl.tsv --seen $O/ev.tsv -o $O/signal.rc` plus the options below.
+and keep what step 5 reads: each `value …`, `sample …` and `changes …` `| tee -a $O/ev.tsv`;
+step 5 is then `$R --seen $O/ev.tsv -o $O/signal.rc` plus the options below.
 
 ## The loop
 
@@ -34,39 +33,47 @@ and keep what step 5 reads: each `timeline … | tee $O/tl.tsv`
    and `wc -l rtl/* tb/*` in DIR. Anchor = that first error's time T, written with a unit (a bare
    log time is in the unit `$timeformat` or the timescale sets, usually ps; `fsdb_info` gives the
    FSDB's). Pass `at=<T> clk=tb_top.clk`
-   to every window tool (`timeline` and `sample` find the clock themselves when it is left out) (`fsdb_changes`, `fsdb_find`, `fsdb_sample`, `fsdb_fanin`): its `rel`
+   to every window tool (`sample` finds the clock itself when it is left out) (`fsdb_changes`, `fsdb_find`, `fsdb_sample`, `fsdb_fanin`): its `rel`
    column says how many cycles before the error each row is. Symptom = the DUT signal the message
    is about: the checker line shows which interface signal it compared; find its DUT side with
    `fsdb_sigs` (`grep=<name>`) and read it with `fsdb_value signals=[<symptom>] at=<T>-1ps`.
    The message picks the playbook (Read from this skill's directory — the folder
    holding this `SKILL.md`): MISMATCH `mismatch.md`, TIMEOUT/hang `hang.md`, X/Z `xprop.md`,
    SVA `protocol.md`, missing signal or no design database `preparing-dumps.md`.
-2. **Timeline:** `fsdb_path signal=<symptom>`; `fsdb_timeline signal=<symptom> at=<T>-1ps clk=tb_top.clk`
-3. **Decide at every row**; the row's `note` starts with the decision: `continue`,
-   `--follow <sig>` (`fsdb_timeline … follow=[<sig>]`) or `stop`, each
-   followed by `: <the inputs@produce value that justifies it>`.
-   Stop where inputs are right but output wrong, or `actual_cyc ≠ expected_cyc` where
-   no wait is allowed. Same-value writes leave no edge, so a chain can reach an older
-   transaction: check seq/tag with `fsdb_value`.
+2. **Walk back**, one stage at a time, from the symptom at `<T>-1ps`. `fsdb_path signal=<symptom>`
+   lists what is upstream (stage = registers from the symptom). For the stage signal S at time t:
+   ```
+   fsdb_drivers signals=[<S>]
+   fsdb_fanin signal=<S> begin=<t>-10cyc end=<t> clk=tb_top.clk
+   ```
+   `drivers` gives the statement and what it reads; `fanin` every change of S and of those reads in
+   the window, in time order. S's last change at or before t is when it got its value (`produced`);
+   its inputs are the reads' values just before that edge (a register) or at it (logic). Widen
+   `begin` when S did not change in the window.
+3. **Decide at every stage**, and note it: `continue` (the value passed through unchanged: a FIFO,
+   lane, ROB), `follow <input>` (one input already holds the wrong value: it is the next S, at its
+   `produced`) or `stop` (inputs right, output wrong: the divergence), each with the value that
+   justifies it. A wait where the design allows none (more edges between input and output than
+   its registers) is a divergence too. Same-value writes leave no edge, so a stage's last change
+   can belong to an older transaction: check seq/tag with `fsdb_value`.
 4. **Confirm:**
    ```
    fsdb_drivers signals=[<divergence signal>]
-   fsdb_value signals=[<its reads>] at=<produced>-1ps
+   fsdb_value signals=[<its reads>] at=<produced>-1ps clk=tb_top.clk
    ```
-   The drivers/value lines are your Evidence rows; EVIDENCE signals in step 5 must be ones an
-   `fsdb_value` here queried. This block is the last query: after it, run no
-   more `fsdb_timeline`. If they contradict the divergence, or you want one more `follow`, go back to
+   The drivers/value lines are your Evidence rows. Read every signal step 5 shows with
+   `fsdb_value` (the stages you walked, the error's signals, the evidence): `fsdb_rc` knows a
+   name, and its width, only from those outputs. If they contradict the divergence, go back to
    step 3, then end with this block again on the new divergence signal.
-5. **View** (one `fsdb_rc` call, nothing else; it reads the timelines and values this
-   session saved from DIR, so run no new `fsdb_timeline` here):
+5. **View** (one `fsdb_rc` call, nothing else; it reads the value/sample/changes outputs this
+   session saved from DIR):
    ```
-   fsdb_rc cwd=DIR group=[ERROR=<the signals the first error is about>, EVIDENCE=<signals you queried that the timeline lacks>] marker=[<T>:first_error, <divergence produced>:divergence] color=[purple=<handshake signals>, green=<data>, yellow=<control>] note=[{where: <T>, text: <symptom: what the checker saw>}, {where: <produced>@<divergence signal>, text: <what went wrong there, and why>}, {where: <time>@<root-cause signal>, text: <the RTL mistake, file:line>}]
+   fsdb_rc cwd=DIR group=[ERROR=<the signals the first error is about>, CHAIN=<the stage signals you walked, symptom first>, DIVERGENCE=<the divergence signal and its reads>, EVIDENCE=<other signals you queried>] marker=[<T>:first_error, <divergence produced>:divergence] color=[red=<divergence signal>, purple=<handshake signals>, green=<data>, yellow=<control>] note=[{where: <T>, text: <symptom: what the checker saw>}, {where: <produced>@<divergence signal>, text: <what went wrong there, and why>}, {where: <time>@<root-cause signal>, text: <the RTL mistake, file:line>}]
    ```
-   Its first line names the saved inputs it used; if the chain reached the wrong item, its right
-   signals go in EVIDENCE. Notes explain the bug to a DE/DV opening the view: 2-5 short English
-   ASCII sentences, symptom -> divergence -> RTL mistake, times from this session's output. `color`
-   names only signals in the timelines or EVIDENCE; to color another, add it to EVIDENCE. A note
-   range is `T1..T2`. Rerun until `unverified (none)`.
+   Its first line names the saved inputs it used. Notes explain the bug to a DE/DV opening the
+   view: 2-5 short English ASCII sentences, symptom -> divergence -> RTL mistake, times from this
+   session's output. `color` names only signals in a group. A note range is `T1..T2`. Rerun until
+   `unverified (none)`.
 
 **Source you read** = `sed -n '<line-15>,<line+15>p' <file>` around a line `drivers`/`path` printed or run.log names.
 
@@ -74,9 +81,9 @@ and keep what step 5 reads: each `timeline … | tee $O/tl.tsv`
 
 ```
 Root cause: <one sentence>        Location: <file>:<line>
-Timeline (from fsdb_timeline):
-| stage | signal | value | produced | expected cyc | actual cyc | note |
-| 2 | tb_top.dut.b_q | 12'h7e1 | 175000ps | 1 | 1 | --follow tb_top.dut.a_sel: a_sel=1 is wrong; <anomaly> |
+Chain (the stages you walked, from fsdb_fanin/fsdb_value):
+| stage | signal | value | produced | inputs then | decision |
+| 2 | tb_top.dut.b_q | 12'h7e1 | 175000ps | a_sel=1, a=12'h7e1 | follow tb_top.dut.a_sel: a_sel=1 is wrong |
 Divergence: <full signal name> — inputs <…> right, output <…> wrong (expected <…>)
 Evidence (at least 2 rows: step 4's value lines):
 | time | signal | observed | expected | from (call) |

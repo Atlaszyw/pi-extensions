@@ -3,7 +3,7 @@
 `rtlq` reads RTL with [slang](https://github.com/MikePopoloski/slang) and answers structural
 and data-flow questions in one command: the instance tree, ports, resolved parameters, every
 signal with its width and how it is written, the processes, drivers and loads, combinational
-dependencies, state machines and clock domains. It needs only the `slang` executable
+dependencies and clock domains. It needs only the `slang` executable
 (`FSDBQ_SLANG`, else `slang` on `PATH`, else `~/.local/bin/slang`) and Python 3.6+; no simulator,
 no license, no FSDB.
 
@@ -153,29 +153,7 @@ step	signal	file:line	statement
 3	top.u_core.vld	testdata/slang/rtl/core.sv:54	.vld(top.vld)
 ```
 
-## State machines and clocks
-
-`fsm [INST]` — state registers (a case selects on the register, or on its next-state signal, and
-sets it): the states (case labels and assigned constants), the reset state, the number of
-transitions, and `closed` (`yes`: every write is a labelled transition or the reset, all targets
-are states — reachability can be judged).
-
-```
-$ rtlq fsm testdata/slang/rtl_cdc
-register	states	reset	transitions	closed	file:line
-top.st_q	S_IDLE,S_RUN,S_END	S_IDLE	4	yes	testdata/slang/rtl_cdc/cdc.sv:18
-```
-
-`fsm REG` — one machine's transitions: from, to, the condition inside the case item.
-
-```
-$ rtlq fsm top.st_q testdata/slang/rtl_cdc
-from	to	cond	file:line
-S_IDLE	S_RUN	go	testdata/slang/rtl_cdc/cdc.sv:41
-S_RUN	S_END	-	testdata/slang/rtl_cdc/cdc.sv:42
-S_END	S_IDLE	-	testdata/slang/rtl_cdc/cdc.sv:43
-default	S_IDLE	-	testdata/slang/rtl_cdc/cdc.sv:44
-```
+## Clocks
 
 `clocks [INST]` — clock domains: each clock traced up through ports, buffers (`assign c = clk;`)
 and gates (`clk & en`, an ICG's `clk & en_l`: the one input named like a clock is followed) to its
@@ -191,5 +169,5 @@ top.clk_b	posedge	7	top.rst_n	testdata/slang/rtl_cdc/cdc.sv:6
 ## What it does not do
 
 It reports what the compiler knows; it does not judge intent (what a signal means, whether an
-alignment is right) and runs no checks (crossings, missing resets: dv-vp's scan-rtl has its own). Questions about arbitrary syntax go to `slang --ast-json` directly. With an
+alignment is right) and runs no checks (state machines, crossings, missing resets: dv-vp's scan-rtl has its own). Questions about arbitrary syntax go to `slang --ast-json` directly. With an
 FSDB at hand, `fsdbq` answers the same driver questions against the simulated design.

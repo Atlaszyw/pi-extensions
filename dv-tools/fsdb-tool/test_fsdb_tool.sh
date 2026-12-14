@@ -56,7 +56,7 @@ expect_err "changes past end" 1 "fsdbq changes: error: window begin 500000ps is 
 expect_exit "not found"       2                            $Q value $F fixture.cnnt @10ns
 $Q scopes $F | grep -q '^fixture.u_sub'$'\t' && pass || fail "scopes u_sub"
 out=$($Q changes $F fixture.clk --max 5 2>/dev/null)
-[ "$(printf '%s\n' "$out" | grep -vc '^\.\.\.')" -eq 6 ] && pass || fail "max keeps header+5 rows"
+[ "$(printf '%s\n' "$out" | grep -v '^#' | grep -vc '^\.\.\.')" -eq 6 ] && pass || fail "max keeps header+5 rows"
 printf '%s\n' "$out" | tail -1 | grep -q '^\.\.\. [0-9]* more' && pass || fail "max trunc notice"
 $Q value $F fixture.cnnt @10ns 2>&1 >/dev/null | grep -q 'fixture.cnt' && pass || fail "suggest close names"
 
@@ -77,7 +77,7 @@ expect_row "last rst_n"       $'fixture.rst_n\t12000ps\t-148000ps\t1'   $Q last-
 expect_row "last xreg"        $'fixture.xreg\t70000ps\t-90000ps\t8\'h5x'   $Q last-activity $F fixture
 $Q xscan $F fixture @100ns 2>/dev/null | tail -1 | grep -q '^fixture.xreg' && pass || fail "xscan order (xreg last)"
 $Q xscan $F fixture @100ns 2>/dev/null | grep -q '^fixture.cnt' && fail "xscan lists non-X cnt" || pass
-[ "$($Q sample $F --clk fixture.clk --when 'fixture.valid && fixture.ready' fixture.cnt 2>/dev/null | grep -vc '^edge')" -eq 5 ] && pass || fail "sample when row count"
+[ "$($Q sample $F --clk fixture.clk --when 'fixture.valid && fixture.ready' fixture.cnt 2>/dev/null | grep -v '^#' | grep -vc '^edge')" -eq 5 ] && pass || fail "sample when row count"
 
 # ---- Task 5: KDB driver/load lookup and x-source tracing
 K=$FIX/simv.daidir
@@ -157,17 +157,11 @@ if [ -n "$CASES" ]; then
   printf '%s\n' "$E" | grep -qx "# note: tb_top.dut.g_lane\[0\].u_lane.LAT is a parameter: 1" && pass || { fail "parameter noted"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 fi
 # --clk inferred from the register when omitted
-A=$($Q timeline $F fixture.p3 @100ns 2>/dev/null | grep -v '^# note: --clk '); B=$($Q timeline $F fixture.p3 @100ns --clk fixture.clk 2>/dev/null)
-[ -n "$A" ] && [ "$A" = "$B" ] && pass || fail "timeline without --clk = with the register's clock"
-$Q timeline $F fixture.p3 @100ns 2>/dev/null | grep -qx "# note: --clk fixture.clk (the clock of fixture.p2)" && pass || fail "inferred clock noted"
 $Q sample $F fixture.cnt -e 30ns 2>/dev/null | grep -qx "# note: --clk fixture.clk (the clock of fixture.cnt)" && pass || fail "sample infers --clk"
 expect_exit "sample: nothing to infer from (valid set by the testbench)" 1 $Q sample $F fixture.valid
-# xtrace says why a source holds X
+# xtrace reads where the X came from; why the source holds X is the reader's call (no cause column)
 X=$($Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | grep -v '^#')
-[ "$(printf '%s\n' "$X" | head -1 | awk -F'\t' '{print $NF}')" = "cause" ] && pass || fail "xtrace header ends with cause"
-[ "$(printf '%s\n' "$X" | tail -1 | awk -F'\t' '{print $NF}')" = "no-reset" ] && pass || { fail "xtrace cause no-reset"; printf '%s\n' "$X" | sed 's/^/  got:  /'; }
-[ "$($Q xtrace $F --kdb $K fixture.arr_out @50ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "tb-driven" ] && pass || fail "xtrace cause tb-driven"
-[ "$(FSDBQ_ENGINE=kdb $Q xtrace $F --kdb $K fixture.out_x @100ns 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}')" = "-" ] && pass || fail "kdb: xtrace cause is -"
+[ "$(printf '%s\n' "$X" | head -1 | awk -F'\t' '{print $NF}')" = "file:line" ] && pass || { fail "xtrace header ends with file:line"; printf '%s\n' "$X" | sed 's/^/  got:  /'; }
 # sva: an assertion's clock, disable iff and signals, sampled on its clock
 if [ -n "$CASES" ]; then
   C6=$CASES/case_f06/novas.fsdb
@@ -187,33 +181,15 @@ fi
 E=$($Q drivers $F --kdb /nonexistent fixture.u_sub.y 2>&1 >/dev/null)
 printf '%s\n' "$E" | grep -q "slang: no vcs_rebuild" && printf '%s\n' "$E" | grep -q "KDB: " && pass || { fail "exit 3 names both reasons"; printf '%s\n' "$E" | sed 's/^/  err:  /'; }
 
-# ---- timeline/path
+# ---- path
 L3=$(grep -n "assign p3" $FIX/fixture.sv | cut -d: -f1)
 L2=$(grep -n "p2 <= p1" $FIX/fixture.sv | cut -d: -f1)
-TL="$Q timeline $F --kdb $K fixture.p3 @100ns --clk fixture.clk"
-expect_row "timeline header" $'stage\tkind\tsignal\tvalue\tproduced\tproduced_rel\tinputs@produce\texpected_cyc\tactual_cyc\tloc\tnote' $TL
-expect_row "timeline p3"  $'0\tcomb\tfixture.p3\t8\'hdd\t55000ps\t-4cyc\tfixture.p2=8\'h22\t0\t0\t'"$FIXR/fixture.sv:72"$'\t-'        $TL
-expect_row "timeline p2"  $'1\treg\tfixture.p2\t8\'h22\t55000ps\t-4cyc\tfixture.p1=8\'h22\t1\t3\t'"$FIXR/fixture.sv:71"$'\theld 2'  $TL
-expect_row "timeline p1"  $'2\treg\tfixture.p1\t8\'h22\t25000ps\t-7cyc\tfixture.p0=8\'h22\t1\t1\t'"$FIXR/fixture.sv:70"$'\t-'        $TL
-expect_row "timeline p0"  $'2\tsrc\tfixture.p0\t8\'h22\t21000ps\t-8cyc\t-\t-\t-\t'"$FIXR/fixture.sv:68"$'\t-'                    $TL
 $Q path $F --kdb $K fixture.p3 2>/dev/null | grep -qP "^0\tcomb\tfixture.p3\t.*fixture.sv:$L3" && pass || fail "path p3 comb"
 $Q path $F --kdb $K fixture.p3 2>/dev/null | grep -qP "^1\treg\tfixture.p2\t.*fixture.sv:$L2\t.*\tfixture.en2" && pass || fail "path p2 reg + ctrl en2"
 expect_row "path --to"    "total register stages to fixture.p0: 2"  $Q path $F --kdb $K fixture.p3 --to fixture.p0
-timeout 60 $Q timeline $F --kdb $K fixture.cnt @100ns --clk fixture.clk >/dev/null 2>&1 && pass || fail "timeline terminates on self-loop"
-$Q timeline $F --kdb $K fixture.fif.v @50ns --clk fixture.clk 2>/dev/null | awk -F'\t' '$3=="fixture.u_sub2.a_q"' | grep -q . && pass || fail "timeline on interface signal follows the port"
-FSDBQ_ENGINE=kdb $Q timeline $F --kdb $K fixture.fif.v @50ns --clk fixture.clk 2>/dev/null | grep -q "^# note: no driver statements" && pass || fail "kdb: timeline on interface signal"
-expect_exit "timeline no kdb" 3 $Q timeline $F --kdb /nonexistent fixture.p3 @100ns --clk fixture.clk
-expect_row "timeline --follow ctrl" $'1\tsrc\tfixture.en2\t1\t52000ps\t-5cyc\t-\t-\t-\t'"$FIXR/fixture.sv:69"$'\t-' $TL --follow fixture.en2
-[ "$($TL --follow fixture.en2 2>/dev/null | awk -F'\t' '$3=="fixture.p1"' | wc -l)" -eq 0 ] && pass || fail "timeline --follow leaves default branch"
-[ "$($TL --stop fixture.p2 2>/dev/null | awk -F'\t' '$3 ~ /^fixture\.p[01]$/' | wc -l)" -eq 0 ] && pass || fail "timeline --stop"
-
-# fix round 1: src leaves keep selector values, min-register path, value-match branch
-LUT=$($Q timeline $F --kdb $K fixture.lut @100ns --clk fixture.clk 2>/dev/null | grep -v '^#' | tail -n +2)
-[ "$(printf '%s\n' "$LUT" | wc -l)" -eq 1 ] && pass || fail "lut chain is one row"
-printf '%s\n' "$LUT" | awk -F'\t' '$2=="src" && $3=="fixture.lut" && $4=="8'\''h5a" && $7 ~ /fixture\.p1=8'\''h22/ && $8=="-" && $9=="-"' | grep -q . && pass || { fail "lut src leaf with selector input"; printf '%s\n' "$LUT" | sed 's/^/  got:  /'; }
+timeout 60 $Q path $F --kdb $K fixture.cnt >/dev/null 2>&1 && pass || fail "path terminates on self-loop"
+expect_exit "path no kdb" 3 $Q path $F --kdb /nonexistent fixture.p3
 expect_row "path min stages" "total register stages to fixture.p0: 0" $Q path $F --kdb $K fixture.p4 --to fixture.p0
-M=$($Q timeline $F --kdb $K fixture.m @100ns --clk fixture.clk 2>/dev/null | grep -v '^#' | tail -n +2 | sed -n 2p | cut -f3)
-[ "$M" = "fixture.p1" ] && pass || fail "value-match default branch (got $M)"
 
 # final review: several assignments listed in path's file:line; walk budget 4 x --max
 LM0=$(grep -n "ms <= 8'h00" $FIX/fixture.sv | cut -d: -f1)
@@ -224,9 +200,6 @@ $Q path $F --kdb $K fixture.p3 2>/dev/null | grep -qP "^0\tcomb\tfixture.p3\t\S*
 TRUNC="... walk truncated after 4 signals (raise --max or narrow with --to/--max-stages)"
 expect_row "path budget hit" "$TRUNC" $Q path $F --kdb $K fixture.wide --max 1
 $Q path $F --kdb $K fixture.p3 --max 1 2>/dev/null | grep -q "walk truncated" && fail "path budget exactly met is not truncated" || pass
-expect_row "timeline input budget" "... inputs of fixture.wide truncated after 4 signals (raise --max)" $Q timeline $F --kdb $K fixture.wide @100ns --clk fixture.clk --max 1
-W=$($Q timeline $F --kdb $K fixture.wide @100ns --clk fixture.clk --max 1 2>/dev/null | awk -F'\t' '$3=="fixture.wide"{print $7}')
-[ "$(printf '%s\n' "$W" | tr ',' '\n' | grep -c '=')" -eq 4 ] && pass || fail "timeline input budget keeps 4 inputs (got $W)"
 
 # ---- fanin: one level of driver signals, their changes merged in time order
 FI=$($Q fanin $F --kdb $K fixture.p2 -b 0 -e 100ns 2>/dev/null)
@@ -255,14 +228,13 @@ expect_exit "fanin unknown" 2 $Q fanin $F --kdb $K fixture.nope
 expect_exit "fanin no kdb"  3 $Q fanin $F --kdb /nonexistent fixture.p2
 
 # ---- v2 errors: exit codes by next step, one stderr format, try lines, daemon = direct
-expect_err "unknown option of another cmd" 1 "fsdbq drivers: error: --follow belongs to timeline" $Q drivers $F --kdb $K fixture.p2 --follow fixture.p1
-$Q drivers $F fixture.p2 --follow fixture.p1 2>&1 | grep -q '^usage: fsdbq drivers ' && pass || fail "belongs-to prints the subcommand usage"
+expect_err "unknown option of another cmd" 1 "fsdbq drivers: error: --to belongs to path" $Q drivers $F --kdb $K fixture.p2 --to fixture.p1
+$Q drivers $F fixture.p2 --to fixture.p1 2>&1 | grep -q '^usage: fsdbq drivers ' && pass || fail "belongs-to prints the subcommand usage"
 $Q drivers $F fixture.p2 --frobnicate 2>&1 | grep -q '^usage: fsdbq drivers ' && pass || fail "subcommand usage line"
 $Q drivers $F fixture.p2 --frobnicate 2>&1 | grep -qE '\{info,|usage: fsdbq \[-h\]' && fail "top-level usage printed" || pass
-expect_exit "near option" 1 $Q timeline $F fixture.p3 @100ns --clk fixture.clk --folow fixture.en2
-$Q timeline $F fixture.p3 @100ns --clk fixture.clk --folow fixture.en2 2>&1 | grep -qE '^did you mean: --follow( |$)' && pass || fail "near option lists --follow first"
-expect_exit "missing --clk is usage (kdb: nothing to infer it from)" 1 env FSDBQ_ENGINE=kdb $Q timeline $F fixture.p3 @100ns
-FSDBQ_ENGINE=kdb $Q timeline $F fixture.p3 @100ns 2>&1 | grep -q '^usage: fsdbq timeline ' && pass || fail "missing --clk prints timeline usage"
+expect_exit "near option" 1 $Q path $F fixture.p3 --max-stagse 3
+$Q path $F fixture.p3 --max-stagse 3 2>&1 | grep -qE '^did you mean: --max-stages( |$)' && pass || fail "near option lists --max-stages first"
+FSDBQ_ENGINE=kdb $Q sample $F fixture.cnt 2>&1 | grep -q '^usage: fsdbq sample ' && pass || fail "missing --clk prints sample usage"
 expect_err "not found" 2 "fsdbq value: error: signal not found: fixture.cnnt" $Q value $F fixture.cnnt @10ns
 $Q value $F fixture.cnnt @10ns 2>&1 | grep -qE '^did you mean: fixture.cnt( |$)' && pass || fail "not found: near names on one line"
 expect_err "no such FSDB" 1 "fsdbq info: error: no such FSDB: /nonexistent.fsdb" $Q info /nonexistent.fsdb
@@ -275,7 +247,7 @@ $Q valeu $F fixture.cnt @10ns 2>&1 | grep -qE '^did you mean: value( |$)' && pas
 expect_exit "daemon bad action" 1 $Q daemon frob
 timeout 120 env FSDBQ_DAEMON=0 FSDBQ_LICENSE=1@127.0.0.1 $Q info $F >/dev/null 2>&1; [ $? -eq 4 ] && pass || fail "license failure is 4"
 # daemon and direct agree (exit code, stdout, stderr)
-for c in "value $F fixture.cnnt @10ns" "drivers $F fixture.p2 --follow x" "info /nonexistent.fsdb" "drivers $F --kdb $K fixture.fif.v"; do
+for c in "value $F fixture.cnnt @10ns" "drivers $F fixture.p2 --to x" "info /nonexistent.fsdb" "drivers $F --kdb $K fixture.fif.v"; do
   a=$($Q $c 2>&1; echo "rc=$?"); b=$(FSDBQ_DAEMON=0 $Q $c 2>&1; echo "rc=$?"); [ "$a" = "$b" ] && pass || { fail "daemon/direct differ: $c"; diff <(echo "$a") <(echo "$b") | head -5; }; done
 
 # ---- v2 time: units required, @T anywhere, cyc terms, range checks, clipping, relative windows
@@ -313,10 +285,7 @@ expect_exit "xscan needs @T" 1 $Q xscan $F fixture
 expect_exit "value needs @T" 1 $Q value $F fixture.cnt
 
 # ---- v2 rel: '# at' anchor line and rel offsets (cycles by counting edges, or time)
-TLR=$($Q timeline $F fixture.p3 @100ns --clk fixture.clk 2>/dev/null)
-printf '%s\n' "$TLR" | grep '^# at ' | grep -qx '# at 100000ps clk fixture.clk period 10000ps' && pass || fail "timeline # at"
-for x in "fixture.p3 -4cyc" "fixture.p2 -4cyc" "fixture.p1 -7cyc" "fixture.p0 -8cyc"; do set -- $x
-  printf '%s\n' "$TLR" | awk -F'\t' -v s=$1 -v r=$2 '$3==s && $6==r' | grep -q . && pass || fail "produced_rel $1"; done
+expect_row "value # at clk" '# at 100000ps clk fixture.clk' $Q value $F fixture.p3 @100ns --clk fixture.clk
 CH="$Q changes $F fixture.cnt @100ns -b 80ns -e 120ns"
 expect_row "rel cyc before"   $'80000ps\t-2cyc\t8\'h07'    $CH --clk fixture.clk
 expect_row "rel cyc 0"        $'95000ps\t0cyc\t8\'h09'     $CH --clk fixture.clk
@@ -333,7 +302,7 @@ expect_row "value # at clk"   '# at 100000ps clk fixture.clk' $Q value $F fixtur
 expect_row "last-activity default anchor" '# at 160000ps'           $Q last-activity $F fixture
 expect_row "last-activity cyc" $'fixture.rst_n\t12000ps\t-15cyc\t1' $Q last-activity $F fixture --clk fixture.clk
 expect_row "last-activity @T"  $'fixture.cnt\t95000ps\t0cyc\t8\'h09' $Q last-activity $F fixture @100ns --clk fixture.clk
-expect_row "xtrace rel header" $'depth\tsignal\tchanged\trel\tfile:line\tcause' $Q xtrace $F fixture.xreg @80ns
+expect_row "xtrace rel header" $'depth\tsignal\tchanged\trel\tfile:line' $Q xtrace $F fixture.xreg @80ns
 expect_row "sample rel"       $'2\t25000ps\t-7cyc\t8\'h01' $Q sample $F --clk fixture.clk -e 30ns fixture.cnt @100ns
 expect_row "fanin rel"        $'25000ps\t-7cyc\tfixture.p1\t8\'h22\tdata\t'"$(cd /tmp; echo $FIX)/fixture.sv:$L2" bash -c "cd /tmp && $Q fanin $F --kdb $K fixture.p2 @100ns -b 0 -e 100ns --clk fixture.clk"
 expect_row "find rel"         $'40000ps\t-60000ps\t8\'h5a' $Q find $F fixture.xreg --eq 5a @100ns
@@ -352,7 +321,7 @@ expect_row "when verilog literal" $'6\t65000ps\t8\'h05' $Q sample $F --clk fixtu
 expect_row "when decimal literal" $'6\t65000ps\t8\'h05' $Q sample $F --clk fixture.clk --when "fixture.cnt == 'd5" fixture.cnt
 expect_row "when one digit" $'6\t65000ps\t8\'h05' $Q sample $F --clk fixture.clk --when 'fixture.cnt == 5' fixture.cnt
 
-# ---- v2 names: --depth, --grep substring + --re, several SIGs, --follow/--stop checked
+# ---- v2 names: --depth, --grep substring + --re, several SIGs
 expect_row "sigs grep substring" $'fixture.cnt\t8' $Q sigs $F fixture --grep cnt
 expect_row "sigs grep not regex" '(none)'          $Q sigs $F fixture --grep 'c.t'
 expect_row "sigs --re"           $'fixture.cnt\t8' $Q sigs $F fixture --re 'c.t$'
@@ -363,7 +332,7 @@ $Q sigs $F fixture --re '[' 2>&1 | grep -q '^fsdbq sigs: error: bad --re: ' && p
 [ "$($Q last-activity $F fixture --recursive 2>/dev/null | wc -l)" -eq "$($Q last-activity $F fixture --depth 99 2>/dev/null | wc -l)" ] && pass || fail "--recursive = unlimited"
 expect_exit "depth-limit renamed" 1 $Q xtrace $F fixture.xreg @80ns --depth-limit 3
 $Q xtrace $F fixture.xreg @80ns --depth-limit 3 2>&1 | grep -qE '^did you mean: --depth( |$)' && pass || fail "depth-limit suggests --depth"
-MC=$($Q changes $F fixture.valid fixture.ready -e 60ns 2>/dev/null)
+MC=$($Q changes $F fixture.valid fixture.ready -e 60ns 2>/dev/null | grep -v '^#')
 printf '%s\n' "$MC" | head -1 | grep -qx $'time\tsignal\tvalue' && pass || fail "multi changes header"
 [ "$(printf '%s\n' "$MC" | tail -n +2 | cut -f1 | sed 's/ps$//' | sort -n -c 2>&1)" = "" ] && pass || fail "multi changes time order"
 printf '%s\n' "$MC" | awk -F'\t' '$1=="0ps"{print $2}' | tr '\n' ' ' | grep -qx 'fixture.valid fixture.ready ' && pass || fail "multi changes: argument order within one time"
@@ -371,10 +340,6 @@ $Q drivers $F fixture.p2 fixture.p3 2>/dev/null | head -1 | grep -qx $'signal\tk
 $Q drivers $F fixture.p2 fixture.p3 2>/dev/null | grep -qP '^fixture.p3\tdata\t' && pass || fail "multi drivers rows name the signal"
 $Q loads $F fixture.p1 fixture.p2 2>/dev/null | head -1 | grep -qx $'signal\tkind\tfile:line\tstatement\tdrives' && pass || fail "multi loads header"
 expect_row "single drivers keeps header" $'kind\tfile:line\tstatement\treads' $Q drivers $F fixture.p2
-expect_err "P10 follow not found" 2 "fsdbq timeline: error: signal not found: fixture.nosuch" $Q timeline $F fixture.p3 @100ns --clk fixture.clk --follow fixture.nosuch
-expect_exit "stop not found" 2 $Q timeline $F fixture.p3 @100ns --clk fixture.clk --stop fixture.nosuch
-expect_row "follow not read note" '# note: --follow fixture.q0: no stage of this chain reads it' $Q timeline $F fixture.p3 @100ns --clk fixture.clk --follow fixture.q0
-$Q timeline $F fixture.p3 @100ns --clk fixture.clk --follow fixture.en2 2>/dev/null | grep -q '^# note: --follow' && fail "follow that is read: no note" || pass
 
 # ---- v2 common options: every FSDB command takes them, unused ones noted; -h examples
 expect_row "ignores --clk" '# note: drivers ignores --clk' $Q drivers $F fixture.p2 --clk fixture.clk
@@ -385,16 +350,16 @@ expect_row "drivers ignores @T" '# note: drivers ignores --at' $Q drivers $F fix
 expect_err "sample needs --clk (kdb: nothing to infer it from)" 1 "fsdbq sample: error: sample needs --clk" env FSDBQ_ENGINE=kdb $Q sample $F fixture.cnt
 expect_err "sample needs --clk (valid set by the testbench)" 1 "fsdbq sample: error: sample needs --clk" $Q sample $F fixture.valid
 $Q drivers -h 2>/dev/null | grep -q '^  fsdbq drivers F ' && pass || fail "-h examples"
-expect_err "unknown option still an error" 1 "fsdbq drivers: error: --follow belongs to timeline" $Q drivers $F fixture.p2 --follow fixture.p1
+expect_err "unknown option still an error" 1 "fsdbq drivers: error: --to belongs to path" $Q drivers $F fixture.p2 --to fixture.p1
 
-# ---- v2 for fsdbrc: timeline '# fsdb', '# at ... period', timeline loc
-TLF=$(cd $FIX && $Q timeline fixture.fsdb fixture.p3 @100ns --clk fixture.clk 2>/dev/null)
-printf '%s\n' "$TLF" | grep '^# ' | sed -n 1p | grep -qxF "# fsdb $FIX/fixture.fsdb scale 1ps begin 0ps end 160000ps" && pass || { fail "timeline # fsdb"; printf '%s\n' "$TLF" | head -3 | sed 's/^/  got:  /'; }
-printf '%s\n' "$TLF" | grep '^# ' | sed -n 2p | grep -qxF '# at 100000ps clk fixture.clk period 10000ps' && pass || fail "timeline # at period"
-printf '%s\n' "$TLF" | grep -qx $'stage\tkind\tsignal\tvalue\tproduced\tproduced_rel\tinputs@produce\texpected_cyc\tactual_cyc\tloc\tnote' && pass || fail "timeline header has loc"
-printf '%s\n' "$TLF" | awk -F'\t' '$3=="fixture.p2"{print $10}' | grep -qx 'fixture.sv:71' && pass || fail "timeline loc relative"
-(cd $FIX && $Q timeline fixture.fsdb fixture.ms @100ns --clk fixture.clk 2>/dev/null) | awk -F'\t' '$3=="fixture.ms"{print $10}' | grep -qx "fixture.sv:$LM1,$LM2" && pass || fail "timeline loc = data statements that read"
-$Q timeline $F fixture.p3 @100ns --clk fixture.clk 2>/dev/null | grep '^#' | grep -qP '\t' && fail "tab in a comment line" || pass
+# ---- for fsdbrc: '# fsdb' on value, changes and sample (absolute path, scale, dump range), then '# at'
+VF=$(cd $FIX && $Q value fixture.fsdb fixture.p3 @100ns --clk fixture.clk 2>/dev/null)
+FL="# fsdb $FIX/fixture.fsdb scale 1ps begin 0ps end 160000ps"
+printf '%s\n' "$VF" | grep '^# ' | sed -n 1p | grep -qxF "$FL" && pass || { fail "value # fsdb"; printf '%s\n' "$VF" | head -3 | sed 's/^/  got:  /'; }
+printf '%s\n' "$VF" | grep '^# ' | sed -n 2p | grep -qxF '# at 100000ps clk fixture.clk' && pass || fail "value # at after # fsdb"
+(cd $FIX && $Q changes fixture.fsdb fixture.cnt -e 30ns 2>/dev/null) | grep -qxF "$FL" && pass || fail "changes # fsdb"
+(cd $FIX && $Q sample fixture.fsdb fixture.cnt --clk fixture.clk -e 30ns 2>/dev/null) | grep -qxF "$FL" && pass || fail "sample # fsdb"
+$Q value $F fixture.p3 @100ns --clk fixture.clk 2>/dev/null | grep '^#' | grep -qP '\t' && fail "tab in a comment line" || pass
 
 # ---- v2 cells: units on times, width and radix on values, - for empty, (none) rows, relative file:line
 expect_row "R2 slice"        $'fixture.cnt[3:0]\t4\'h9'   $Q value $F 'fixture.cnt[3:0]' @100ns
@@ -406,37 +371,19 @@ expect_row "R4 plain none"   '(none)'                     $Q sigs $F fixture --g
 (cd /tmp && $Q drivers $F fixture.p2 2>/dev/null) | grep -qP "^data\t$FIX/fixture.sv:71\t" && pass || fail "R5 absolute outside cwd"
 (cd $FIX && $Q info fixture.fsdb 2>/dev/null) | grep -qx $'file\tfixture.fsdb' && pass || fail "R5 info file"
 expect_row "info begin"      $'begin\t0ps'                $Q info $F
-$Q timeline $F --kdb $K fixture.p3 @100ns --clk fixture.clk 2>/dev/null | awk -F'\t' '$3=="fixture.p3"{print $NF}' | grep -qx -- '-' && pass || fail "R3 empty note is -"
 
-# ---- timeline on the cases: part-select reads, one register per base vector
+# ---- path on the cases: part-select reads, one register per base vector
 OUT=$(mktemp -d)
 if [ -n "$CASES" ]; then
-  # part-select reads (KDB prints them unqualified) are inputs and can be followed
   C=$CASES/case_7a2
-  $Q timeline $C/novas.fsdb tb_top.dut.out_data @214999ps --clk tb_top.clk 2>/dev/null > $OUT/ps.tsv
-  awk -F'\t' '$3=="tb_top.dut.s2_data" && $7 ~ /tb_top\.dut\.s1_data\[11:0\]=12'\''h5c6/' $OUT/ps.tsv | grep -q . && pass || fail "timeline part-select read in inputs"
   $Q path $C/novas.fsdb tb_top.dut.s2_data --max-stages 2 2>/dev/null | awk -F'\t' '$3=="tb_top.dut.s1_data[11:0]"' | grep -q . && pass || fail "path part-select read"
-  # default chain on 7a2 after the part-select fix: mem[1] after the symptom, latest-produced
-  # s1_data[11:0] at stage 3; --follow s1_tag reaches the s1_tag stage (same-value older write)
-  expect_row "7a2 default row 1" $'1\treg\ttb_top.dut.mem[1]\t16\'hb280\t185000ps\t-2cyc\ttb_top.dut.s2_data=16\'hb280\t1\t1\t'"${CASES#$HOME/}/case_7a2/rtl/lab_pipe.sv:91"$'\t-' cat $OUT/ps.tsv
-  expect_row "7a2 default stage 3" $'3\treg\ttb_top.dut.s1_data[11:0]\t12\'h5c6\t165000ps\t-4cyc\ttb_top.dut.in_data=16\'h75c6\t1\t1\t'"${CASES#$HOME/}/case_7a2/rtl/lab_pipe.sv:49"$'\t-' cat $OUT/ps.tsv
-  expect_row "7a2 --follow s1_tag" $'3\treg\ttb_top.dut.s1_tag\t4\'he\t135000ps\t-7cyc\ttb_top.dut.tag_q=4\'hb,tb_top.dut.in_tag=4\'he,tb_top.dut.count=3\'h1\t1\t1\t'"${CASES#$HOME/}/case_7a2/rtl/lab_pipe.sv:50"$'\t-' $Q timeline $C/novas.fsdb tb_top.dut.out_data @214999ps --clk tb_top.clk --follow tb_top.dut.s1_tag
-  # a part-select read and its base vector are one register: stage counted once
   C=$CASES/case_9e3
-  HS=$($Q timeline $C/novas.fsdb tb_top.dut.u_rob.out_valid @305100ps --clk tb_top.clk --follow tb_top.dut.u_rob.rd_slot 2>/dev/null)
-  [ "$(printf '%s\n' "$HS" | awk -F'\t' '$3 ~ /^tb_top\.dut\.u_rob\.head_seq/ {print $1}' | sort -u)" = "1" ] && pass || { fail "timeline head_seq[3:0] + head_seq one stage"; printf '%s\n' "$HS" | sed 's/^/  got:  /'; }
   [ "$($Q path $C/novas.fsdb tb_top.dut.u_rob.rd_slot --max-stages 3 2>/dev/null | awk -F'\t' '$3 ~ /^tb_top\.dut\.u_rob\.head_seq/ {print $1}' | sort -u)" = "1" ] && pass || fail "path head_seq[3:0] + head_seq one stage"
 fi
 
-# ---- rc moved to fsdbrc (no license, no Verdi): fsdbq rc says the fsdbrc command
-RD=$(dirname $Q); [ -e $RD/fsdbrc ] || RD=$(cd $RD/../fsdb-rc && pwd)   # flat tool dir, or the skills
-expect_err "rc moved" 1 "fsdbq rc: error: rc moved to fsdbrc (no license, no Verdi)" $Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk -o $OUT/s.rc --check
-expect_err "rc try is the fsdbrc command" 1 "try: $RD/fsdbrc --timeline $OUT/tl.tsv -o $OUT/s.rc" $Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk -o $OUT/s.rc --check
-[ "$($Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk --log run.log -o $OUT/s.rc 2>&1 | grep -c '^try: ')" -eq 1 ] && pass || fail "rc --log one try line"
-expect_err "rc --log: no log read" 1 "fsdbq rc: error: rc moved to fsdbrc (no license, no Verdi); it reads no log: give the first error as --marker <T>:first_error" $Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk --log run.log -o $OUT/s.rc
-$Q rc $F --verify $OUT/s.rc 2>&1 | grep -q 'rc --verify is gone: fsdbrc never starts Verdi' && pass || fail "rc --verify gone"
-$Q timeline $F fixture.p3 @100ns --clk fixture.clk > $OUT/tl.tsv 2>/dev/null
-try_ok $Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk -o $OUT/s.rc && grep -q '^addGroup "STAGE 2 fixture"' $OUT/s.rc && pass || fail "rc try runs fsdbrc"
+# ---- rc moved to fsdbrc (no license, no Verdi), which takes other inputs: no try line
+expect_err "rc moved" 1 "fsdbq rc: error: rc moved to fsdbrc (no license, no Verdi): it takes fsdbq value/sample/changes output (--seen) and the signals to show (--group); see the fsdb-rc skill" $Q rc $F --timeline $OUT/tl.tsv --clk fixture.clk -o $OUT/s.rc --check
+[ "$($Q rc $F --timeline $OUT/tl.tsv --log run.log -o $OUT/s.rc 2>&1 | grep -c '^try: ')" -eq 0 ] && pass || fail "rc: no try line"
 
 # ---- enum / struct (testdata/enum_struct/es.sv)
 ES=$(dirname $Q)/testdata/enum_struct/es.fsdb

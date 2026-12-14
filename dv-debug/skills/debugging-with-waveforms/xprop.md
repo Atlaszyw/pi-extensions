@@ -8,8 +8,7 @@
    prints a `SOURCE` row with file:line. If it ends at `SOURCE?`, the signal is driven
    only from the testbench (a class through a virtual interface): rerun on the DUT-side signal
    (`sigs F tb_top.dut --grep <name>`).
-4. Check the `SOURCE` row; its `cause` column often says already (`no-reset`, `tied <const>`,
-   `no-driver`, `tb-driven`, `multi-driver`). Which of these is it?
+4. Read the `SOURCE` row's file:line (and `$Q drivers F <source>`) and decide which it is:
    - register never reset and not yet written (missing reset branch);
    - input port left undriven / floating (Z);
    - array read with an out-of-range or X index;

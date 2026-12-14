@@ -22,17 +22,13 @@ expect_exit() {
 }
 OUT=$(mktemp -d)
 cd $FIX || exit 1
-$Q timeline fixture.fsdb fixture.p3 @100ns --clk fixture.clk > $OUT/tl.tsv 2>/dev/null
-$Q timeline fixture.fsdb fixture.ms @100ns --clk fixture.clk > $OUT/ms.tsv 2>/dev/null
+$Q value fixture.fsdb fixture.p3 fixture.p2 fixture.p1 fixture.p0 @100ns --clk fixture.clk > $OUT/sv.tsv 2>/dev/null
 $Q value fixture.fsdb fixture.cnt @70ns > $OUT/ev.tsv 2>/dev/null
-RCB="$R --timeline $OUT/tl.tsv --rst fixture.rst_n --marker 100ns:first_error --marker 55ns:divergence"
+RCB="$R --seen $OUT/sv.tsv --rst fixture.rst_n --group CHAIN=fixture.p3,fixture.p2,fixture.p1,fixture.p0 --marker 100ns:first_error --marker 55ns:divergence"
 $RCB -o $OUT/s.rc >/dev/null 2>&1
 expect_row "fixture rc resolves" $'unresolved\t(none)' $V $OUT/s.rc $F
 $RCB --group SL='fixture.p3[3:0]' -o $OUT/sl.rc >/dev/null 2>&1
 expect_row "part-select resolves" $'unresolved\t(none)' $V $OUT/sl.rc $F
-$R --timeline $OUT/ms.tsv --marker 55ns:divergence -o $OUT/ms.rc >/dev/null 2>&1
-grep -q '^addGroup "ROOT CAUSE fixture.ms (2 stmts:' $OUT/ms.rc && pass || fail "multi-statement root cause title"
-expect_row "multi-statement title loads" $'unresolved\t(none)' $V $OUT/ms.rc $F
 $RCB --group BAD=fixture.nope -o $OUT/bad.rc >/dev/null 2>&1
 expect_exit "unknown name exits 5" 5 $V $OUT/bad.rc $F
 FSDBQ_VERDI_LICENSE=1@127.0.0.1 $V $OUT/s.rc $F >/dev/null 2>&1; [ $? -eq 4 ] && pass || fail "Verdi cannot run exits 4"
@@ -65,9 +61,8 @@ sleep 1
 [ "$KRC" -ne 0 ] && pass || fail "kill exits non-zero (got $KRC)"
 if [ -n "$CASES" ]; then
   cd $CASES/case_2d8 || exit 1
-  $Q timeline novas.fsdb tb_top.dut.out_data @2094999ps --clk tb_top.clk > $OUT/soc.tsv 2>/dev/null
-  $Q value novas.fsdb tb_top.dut.u_rob.rd_slot @2095000ps > $OUT/sev.tsv 2>/dev/null
-  $R --timeline $OUT/soc.tsv --seen $OUT/sev.tsv --rst tb_top.dut.rst_n \
+  $Q value novas.fsdb tb_top.dut.out_data 'tb_top.dut.u_rob.rob_data[23]' tb_top.dut.u_rob.rd_slot @2094999ps --clk tb_top.clk > $OUT/sev.tsv 2>/dev/null
+  $R --seen $OUT/sev.tsv --rst tb_top.dut.rst_n --group 'CHAIN=tb_top.dut.out_data,tb_top.dut.u_rob.rob_data[23],tb_top.dut.u_rob.rd_slot' \
      --marker 2095ns:first_error -o $OUT/soc.rc >/dev/null 2>&1
   expect_row "2d8 rc resolves" $'unresolved\t(none)' $V $OUT/soc.rc novas.fsdb
   grep -qE '^addSignal .*/rob_data\[[0-9]+\]$' $OUT/soc.rc && pass || fail "2d8 array element without a range"

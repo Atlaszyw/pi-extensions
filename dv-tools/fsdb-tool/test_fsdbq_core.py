@@ -62,15 +62,15 @@ class TestErrors(unittest.TestCase):
 
     def test_unknown_option_belongs(self):
         with self.assertRaises(C.QError) as cm:
-            C.parse_argv(["drivers", "f.fsdb", "a.b", "--follow", "a.c"])
-        self.assertEqual((cm.exception.code, cm.exception.msg), (1, "--follow belongs to timeline"))
+            C.parse_argv(["drivers", "f.fsdb", "a.b", "--to", "a.c"])
+        self.assertEqual((cm.exception.code, cm.exception.msg), (1, "--to belongs to path"))
         self.assertTrue(cm.exception.usage)
 
     def test_unknown_option_near(self):
         with self.assertRaises(C.QError) as cm:
-            C.parse_argv(["timeline", "f", "a", "@1ns", "--clk", "c", "--folow", "x"])
-        self.assertEqual(cm.exception.msg, "unknown option --folow")
-        self.assertIn("--follow", cm.exception.near)
+            C.parse_argv(["path", "f", "a", "--max-stagse", "3"])
+        self.assertEqual(cm.exception.msg, "unknown option --max-stagse")
+        self.assertIn("--max-stages", cm.exception.near)
         self.assertTrue(cm.exception.usage)
 
     def test_missing_positional_usage(self):
@@ -87,7 +87,7 @@ class TestErrors(unittest.TestCase):
     def test_no_scenario_commands(self):
         # fsdbq reads signals: no valid/ready statistics, log parsing or state-machine guessing
         for argv in (["hs", "f", "--clk", "c", "--valid", "v", "--ready", "r"], ["errors", "run.log"],
-                     ["state", "f", "tb.dut"]):
+                     ["state", "f", "tb.dut"], ["timeline", "f", "tb.q", "@1ns", "--clk", "tb.clk"]):
             with self.assertRaises(C.QError) as cm:
                 C.parse_argv(argv)
             self.assertEqual((cm.exception.code, cm.exception.msg), (1, "unknown command " + argv[0]))
@@ -437,18 +437,13 @@ class TestCommon(unittest.TestCase):
                 C.parse_argv(["novas.fsdb" if w == "F" else w for w in words[1:]])
 
     def test_rc_migration(self):
-        e = C.rc_migration(
-            ["rc", "f.fsdb", "--timeline", "tl.tsv", "--clk", "c", "-o", "o/s.rc", "--check",
-             "--note", "40ns-90ns@x", "t t", "--kdb", "k"], "/t/fsdbq", "/t/fsdbrc")
-        self.assertEqual((e.code, e.msg), (1, "rc moved to fsdbrc (no license, no Verdi)"))
-        self.assertEqual(e.tries, ["/t/fsdbrc --timeline tl.tsv -o o/s.rc --note 40ns..90ns@x 't t'"])
-        e = C.rc_migration(["rc", "f.fsdb", "--timeline", "tl.tsv", "--log", "run.log", "-o", "o/s.rc"], "/t/fsdbq", "/t/fsdbrc")
-        self.assertEqual(e.msg, "rc moved to fsdbrc (no license, no Verdi); it reads no log: "
-                                "give the first error as --marker <T>:first_error")
-        self.assertEqual(e.tries, ["/t/fsdbrc --timeline tl.tsv -o o/s.rc"])
-        e = C.rc_migration(["rc", "f.fsdb", "--verify", "s.rc"], "fsdbq", "fsdbrc")
-        self.assertIn("rc --verify is gone", e.msg)
-        self.assertEqual(e.tries, [])
+        # fsdbrc takes other inputs than the old rc (no timeline, no log): no try line repeats the request
+        for argv in (["rc", "f.fsdb", "--timeline", "tl.tsv", "--clk", "c", "-o", "o/s.rc", "--check"],
+                     ["rc", "f.fsdb", "--timeline", "tl.tsv", "--log", "run.log", "-o", "o/s.rc"],
+                     ["rc", "f.fsdb", "--verify", "s.rc"]):
+            e = C.rc_migration(argv)
+            self.assertEqual((e.code, e.msg, e.tries), (1, C.RC_MOVED, []), argv)
+        self.assertIn("fsdb-rc skill", C.RC_MOVED)
 
     def test_obj_migration(self):
         def mig(argv, objq="objq"):
@@ -479,7 +474,7 @@ class TestCommon(unittest.TestCase):
                              (1, "read RTL signals with fsdbq and class object fields with objq: " + obj, []), argv)
         # every other command reads RTL only
         for argv, obj in ((["drivers", "u.fsdb", "my_sb@1.cnt"], "my_sb@1.cnt"),
-                          (["timeline", "u.fsdb", "my_sb@1.cnt", "@1ns", "--clk", "tb.clk"], "my_sb@1.cnt")):
+                          (["path", "u.fsdb", "my_sb@1.cnt"], "my_sb@1.cnt")):
             e = mig(argv)
             self.assertEqual((e.code, e.msg, e.tries),
                              (1, "class object field has no RTL driver: %s (objq reads class objects)" % obj, []), argv)
@@ -635,7 +630,7 @@ class TestReviewFixes(unittest.TestCase):
 
     def test_counts_not_negative(self):  # M13: a negative count printed only '... N more'
         for argv in (["changes", "f", "a.b", "--max", "-1"], ["sigs", "f", "a", "--depth", "-2"],
-                     ["timeline", "f", "a.b", "@1ns", "--clk", "a.c", "--max-stages", "-1"]):
+                     ["path", "f", "a.b", "--max-stages", "-1"]):
             with self.assertRaises(C.QError) as cm:
                 C.parse_argv(argv)
             self.assertEqual(cm.exception.code, 1, argv)

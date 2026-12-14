@@ -46,8 +46,6 @@ is not its call.
 | What does each test add that no other test covers? | `grade V` |
 | Assertions never attempted, never truly succeeded, failed | `asserts V` |
 | What changed between two runs? | `items V1 > a.tsv; items V2 > b.tsv; delta a.tsv b.tsv` (MCP: each `cov_items` result ends with `# saved: <file>`; `cov_delta` takes two of them as `old`/`new`) |
-| Which holes can never be covered (and why), and what the others need | `why V` (filters as for `items`) |
-| Exclude the ones the design rules out | `why V --exclude-ids > ids.tsv`, check it, then `exclude V --ids ids.tsv --out flow.el` |
 | Exclude holes, with a reason each, into the flow's own file | `exclude V --ids reasons.tsv --out flow.el` |
 | Which waiver entries no longer apply, and what are they now? | `remap V W.el` (`--draft d.tsv`) |
 
@@ -72,20 +70,6 @@ a `--tests` that names no test is an error, and a repeated name counts once.
   - A covergroup item's `instance` is the instance the covergroup lives in
     (`tb_top.dut::cg` → `tb_top.dut`, one row set per instance of its module). A covergroup declared
     in a package or class gets the package name and is reported under every `--scope`.
-- `why`: `id metric verdict reason`, one row per hole. `verdict`:
-  - `static`: the design can never cover it in that instance; `reason` is the proof slang found: a
-    condition constant there (a parameter, a generate), a signal tied to a constant (`assign x =
-    1'b0`, a port tied off), a signal written only under such conditions, an FSM state not reachable
-    from the reset state;
-  - `needs`: what covering it takes: the enclosing conditions of a line, the condition of a branch,
-    the transition into an FSM state, an assertion's clock/`disable iff`/property, a coverpoint's
-    expression, `iff` and bin values;
-  - `-`: nothing to say (a cross bin, a toggle of a testbench input).
-
-  `why` reads the design from `simv.daidir` beside the vdb (`--daidir` names another; slang, see
-  fsdb-tool "Design database"; none: exit 3). It is advice: a `static` row is a proof about this
-  compile only, and excluding is still your call (`exclude`). `--exclude-ids` prints the `static`
-  rows as `id<TAB>reason` with that header, the file `exclude --ids` takes.
 - `hits`: `id test`, one row per covered item and covering test.
 - `grade`: `test covered unique`, most unique first.
 - `asserts`: `id instance name kind file line attempts success vacuous failure verdict`.

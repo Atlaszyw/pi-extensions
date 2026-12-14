@@ -465,9 +465,11 @@ def _edges(f, a):
     return NpiEdges(open_sig(f, a.clk)) if getattr(a, "clk", None) else None
 
 
-def fsdb_comment(f, clk, path):
-    """'# fsdb <abspath> scale <s> begin <b> end <e>': what fsdbrc reads to
-    write the rc (absolute: Verdi may open it from another directory)."""
+def fsdb_comment(f, clk, a):
+    """'# fsdb <abspath> scale <s> begin <b> end <e>' on value, changes and
+    sample output: what fsdbrc reads to write the rc (absolute: Verdi may
+    open it from another directory)."""
+    path = os.path.join(_cwd(), a.fsdb)
     core.comment(
         "fsdb %s scale %s begin %s end %s"
         % (os.path.abspath(path), re.sub(r"\s+", "", clk.text), clk.fmt(f.min_time()), clk.fmt(f.max_time()))
@@ -477,6 +479,7 @@ def fsdb_comment(f, clk, path):
 def cmd_value(f, clk, a):
     core.need_at(a)
     t = core.times(f, clk, a, _edges(f, a)).anchor
+    fsdb_comment(f, clk, a)
     core.anchor_comment(clk, t, a)
     sigs = [open_sig(f, n) for n in a.items]
     emit(["signal", "value"], ([s.name, fmt_val(value_at(s, t) or "", a.radix)] for s in sigs), a.max)
@@ -486,6 +489,7 @@ def cmd_changes(f, clk, a):
     sigs = [open_sig(f, n) for n in a.sigs]
     cs = _edges(f, a)
     anchor, b, e = core.times(f, clk, a, cs)
+    fsdb_comment(f, clk, a)
     rel = core.window_rel(clk, a, anchor, cs, b, e)
     if len(sigs) == 1:
         rows = (rel.tcells(t) + [fmt_val(v, a.radix)] for t, v in iter_changes(sigs[0], b, e))
@@ -533,6 +537,7 @@ def cmd_sample(f, clk, a):
     when = When(a.when) if a.when else None
     wsigs = dict((n, open_sig(f, n)) for n in (when.names if when else []))
     anchor, b, e = core.times(f, clk, a, clock)
+    fsdb_comment(f, clk, a)
     rel = core.window_rel(clk, a, anchor, clock, b, e)
     pr = Prober()
 
@@ -1069,11 +1074,11 @@ def cmd_xtrace(f, clk, a):
                         nxt.append((rn, hit, loc))
         row = [name, tc]
         if not nxt:
-            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [rel_loc(best_loc, _cwd()), _x_cause(d, name)])
+            sources.append(["SOURCE" if stmts else "SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
         elif depth >= a.depth:
-            sources.append(["SOURCE?"] + row + [rel_loc(best_loc, _cwd()), "-"])
+            sources.append(["SOURCE?"] + row + [rel_loc(best_loc, _cwd())])
         else:
-            chain.append([depth] + row + [rel_loc(nxt[0][2], _cwd()), "-"])
+            chain.append([depth] + row + [rel_loc(nxt[0][2], _cwd())])
             for rn, hit, _ in nxt:
                 if rn not in seen:
                     visit(rn, hit, depth + 1)
@@ -1083,35 +1088,10 @@ def cmd_xtrace(f, clk, a):
     rows = chain + sources
     rel = core.Rel(clk, a, t, cs, min([r[2] for r in rows] + [t]), t)
     emit(
-        ["depth", "signal"] + rel.cols("changed") + ["file:line", "cause"],
-        ([r[0], r[1]] + rel.tcells(r[2]) + [r[3], r[4]] for r in rows),
+        ["depth", "signal"] + rel.cols("changed") + ["file:line"],
+        ([r[0], r[1]] + rel.tcells(r[2]) + [r[3]] for r in rows),
         a.max,
     )
-
-
-def _x_cause(d, name):
-    """Why a source holds X, from slang's index: no-driver, tied <c>,
-    tb-driven (written only in initial blocks), multi-driver (two or more
-    processes), no-reset (a register without a reset and no constant
-    assignment); '-' when none applies or the KDB answers."""
-    if not isinstance(d, SlangDesign) or not d.known(name):
-        return "-"
-    ix, n = d.ix, _vec_base(name)
-    t = ix.tied(n)
-    if t:
-        return "tied %s" % t
-    data = [r for r in ix.drivers(n) if r[0] == "data"]
-    if not data:
-        return "no-driver"
-    procs = [ix.proc(r[1]) or ("?", r[1]) for r in data]
-    kinds = set(p[0] for p in procs)
-    if kinds <= set(["initial", "init"]):
-        return "tb-driven"
-    if len(set(p[1] for p in procs if p[0] not in ("initial", "init"))) > 1:
-        return "multi-driver"
-    if ix.clock(n) and not ix.reset(n) and all(r[3] for r in data):
-        return "no-reset"
-    return "-"
 
 
 def _split_reads(reads):
@@ -1227,200 +1207,80 @@ def _static_name(f, text):
     return None, None
 
 
-def walk_upstream(
-    f,
-    sig,
-    t=None,
-    max_stages=8,
-    clk=None,
-    edges=None,
-    follow=(),
-    stop=(),
-    radix="hex",
-    budget=0,
-    trunc=None,
-    seen_reads=None,
-):
-    """Walk the KDB driver graph upstream of `sig`.
-    t=None: static, breadth-first over all data reads (path).
-    t given: one chain following values at/before t (timeline): per level the
-    data read produced latest, a --follow signal when the level reads it, and
-    ending at a --stop signal. Rows are dicts: stage kind signal loc stmt ctrl
-    value produced inputs up (+ expected/actual/note for timeline).
-    budget (0 = none) caps the signals visited by path and the inputs resolved
-    per timeline row; each cut appends a message line to `trunc`."""
+def walk_upstream(f, sig, max_stages=8, budget=0, trunc=None):
+    """Walk the design's driver graph upstream of `sig`, breadth-first over
+    all data reads (path). Rows are dicts: stage kind signal loc stmt ctrl.
+    budget (0 = none) caps the signals visited; a cut appends a message
+    line to `trunc`."""
     trunc = [] if trunc is None else trunc
-    rows, seen = [], set([sig])
-    if t is None:
-        # 0-1 BFS: stage = minimum register count from the start (reg hop = 1,
-        # comb/port hop = 0), independent of discovery order.
-        info, dist, done = {}, {}, set()
+    rows = []
+    # 0-1 BFS: stage = minimum register count from the start (reg hop = 1,
+    # comb/port hop = 0), independent of discovery order.
+    info, dist, done = {}, {}, set()
 
-        def lookup(name):
-            """-> real driver net behind ports; caches its driver info."""
-            thru = _through_ports(f, name, set())
-            if thru not in info:
-                info[thru] = _drv_info(thru)
-            return thru
+    def lookup(name):
+        """-> real driver net behind ports; caches its driver info."""
+        thru = _through_ports(f, name, set())
+        if thru not in info:
+            info[thru] = _drv_info(thru)
+        return thru
 
-        def hop(name):
-            return 1 if _kind(info[name][2], bool(info[name][1])) == "reg" else 0
+    def hop(name):
+        return 1 if _kind(info[name][2], bool(info[name][1])) == "reg" else 0
 
-        start = lookup(sig)
-        dist[start] = hop(start)
-        dq = collections.deque([(start, start)])
-        while dq:
-            disp, name = dq.popleft()
-            if name in done:
-                continue
-            if budget and len(done) >= budget:
-                trunc.append(
-                    "... walk truncated after %d signals (raise --max or "
-                    "narrow with --to/--max-stages)\n" % len(done)
-                )
-                break
-            done.add(name)
-            main, reads, is_reg, ctrl, has, data = info[name]
-            if not has:
-                _no_drivers_note(name)
-            kind = _kind(is_reg, bool(reads))
-            stage = dist[name]
-            rows.append(
-                {
-                    "stage": stage,
-                    "kind": kind,
-                    "signal": disp,
-                    "loc": (_locs(data) if len(data) > 1 else main[1]) if main else "",
-                    "stmt": main[2] if main else "",
-                    "ctrl": ",".join(ctrl),
-                    "value": "",
-                    "produced": "",
-                    "inputs": "",
-                    "up": "",
-                }
+    start = lookup(sig)
+    dist[start] = hop(start)
+    dq = collections.deque([(start, start)])
+    while dq:
+        disp, name = dq.popleft()
+        if name in done:
+            continue
+        if budget and len(done) >= budget:
+            trunc.append(
+                "... walk truncated after %d signals (raise --max or "
+                "narrow with --to/--max-stages)\n" % len(done)
             )
-            if stage >= max_stages and kind == "reg":
-                continue
-            for r in reads:
-                d, n = _static_name(f, _abs_read(f, r, name))
-                if n is None:
-                    continue
-                thru = lookup(n)
-                if thru in done:
-                    continue
-                w = (
-                    0 if _vec_base(thru) == _vec_base(name) else hop(thru)
-                )  # X[3:0] -> X: one register
-                if thru not in dist or stage + w < dist[thru]:
-                    dist[thru] = stage + w
-                    item = (d if thru == n else thru, thru)
-                    if w:
-                        dq.append(item)
-                    else:
-                        dq.appendleft(item)
-        return rows
-
-    name, tprobe, stage, prev = sig, t, 0, None
-    while True:
-        s = resolve_sig(f, name)
-        tc = last_change(s, tprobe)
-        val = value_at(s, tprobe)
-        main, reads, is_reg, ctrl, has, data = _drv_info(name)
+            break
+        done.add(name)
+        main, reads, is_reg, ctrl, has, data = info[name]
         if not has:
             _no_drivers_note(name)
-        text = main[2] if main else ""
-        locs = _locs([r for r in data if r[3]] or data)
         kind = _kind(is_reg, bool(reads))
-        tin = (tc - 1 if tc > 0 else tc) if kind == "reg" else tc
-        if kind == "reg" and not (prev and _vec_base(prev) == _vec_base(name)):
-            stage += 1  # X[3:0] then X is one register, counted once
-        ins, cand, ups = [], {}, []
-        sel = [] if reads else [_vec_base(_abs_read(f, r, name)) for r in ctrl]
-        cut = False
-        for r in (
-            reads if reads else sel
-        ):  # constant-only: selector values shown, chain ends
-            r = _abs_read(f, r, name)  # part-selects ('s1_data[11:0]') come unqualified
-            m = None if resolve_sig(f, r) is not None else _split_idx(r)
-            names = resolve_read(f, r, tin)
-            if not names and m and resolve_sig(f, m[0]) is not None:
-                names = [m[0]]  # array dumped as one flat signal
-            if budget and len(ins) + len(names) > budget:
-                names, cut = names[: budget - len(ins)], True
-            for rn in names:
-                rs = resolve_sig(f, rn)
-                rv = value_at(rs, tin)
-                ins.append("%s=%s" % (rn, fmt_val(rv, radix)))
-                pr = last_change(rs, tin)
-                cand[rn] = pr
-                if m and not rn.startswith(m[0] + "["):
-                    continue  # array index: shown, but the element is the data
-                if rn not in seen and reads:
-                    ups.append((rn, pr, rv))
-            if cut:
-                trunc.append(
-                    "... inputs of %s truncated after %d signals (raise --max)\n"
-                    % (name, len(ins))
-                )
-                break
-        up, up_prod = None, -1
-        if ups:  # the unique read equal to this row's value, else the latest produced
-            eq = [u for u in ups if u[2] == val]
-            if len(eq) == 1:
-                pick = eq[0]
-            else:
-                top = max(u[1] for u in ups)
-                tied = [u for u in ups if u[1] == top]
-                pick = next((u for u in tied if u[2] == val), tied[0])
-            up, up_prod = pick[0], pick[1]
-        ctrl_c = {}
-        for r in ctrl:
-            for rn in resolve_read(f, r, tin):
-                ctrl_c[rn] = rn
-        note = []
-        exp = {"reg": 1, "comb": 0}.get(kind, "-")
-        act = "-"
-        if up is not None:
-            act = len(edges.rising(up_prod + 1, tc)) if tc > up_prod else 0
-            if kind == "reg" and act - 1 > 0:
-                note.append("held %d" % (act - 1))
-        if has_x(val):
-            note.append("x")
-        if not has:
-            note.append("no-driver")
+        stage = dist[name]
         rows.append(
             {
                 "stage": stage,
                 "kind": kind,
-                "signal": name,
-                "loc": main[1] if main else "",
-                "stmt": text,
+                "signal": disp,
+                "loc": (_locs(data) if len(data) > 1 else main[1]) if main else "",
+                "stmt": main[2] if main else "",
                 "ctrl": ",".join(ctrl),
-                "value": fmt_val(val, radix),
-                "produced": tc,
-                "inputs": ",".join(ins) or "-",
-                "up": up or "",
-                "expected": exp,
-                "actual": act,
-                "note": ",".join(note),
-                "locs": locs,
             }
         )
-        if name in stop or kind == "src" or stage >= max_stages:
-            break
-        if seen_reads is not None:  # every name a stage could follow (--follow note)
-            seen_reads.update(cand)
-            seen_reads.update(ctrl_c)
-        nxt = next((x for x in follow if x in cand or x in ctrl_c), None) or up
-        if nxt is None or nxt in seen:
-            break
-        seen.add(nxt)
-        prev, name, tprobe = name, _through_ports(f, nxt, seen), tin
+        if stage >= max_stages and kind == "reg":
+            continue
+        for r in reads:
+            d, n = _static_name(f, _abs_read(f, r, name))
+            if n is None:
+                continue
+            thru = lookup(n)
+            if thru in done:
+                continue
+            w = (
+                0 if _vec_base(thru) == _vec_base(name) else hop(thru)
+            )  # X[3:0] -> X: one register
+            if thru not in dist or stage + w < dist[thru]:
+                dist[thru] = stage + w
+                item = (d if thru == n else thru, thru)
+                if w:
+                    dq.append(item)
+                else:
+                    dq.appendleft(item)
     return rows
 
 
 def _budget(a):
-    """Signals a walk may visit (path) or resolve per row (timeline)."""
+    """Signals a path walk may visit."""
     return 4 * a.max if a.max else 0
 
 
@@ -1428,7 +1288,7 @@ def cmd_path(f, clk, a):
     open_sig(f, a.sig)
     load_design(a, f)
     trunc = []
-    rows = walk_upstream(f, a.sig, None, a.max_stages, budget=_budget(a), trunc=trunc)
+    rows = walk_upstream(f, a.sig, a.max_stages, budget=_budget(a), trunc=trunc)
     emit(
         ["stage", "kind", "signal", "file:line", "statement", "ctrl"],
         [
@@ -1445,65 +1305,6 @@ def cmd_path(f, clk, a):
             sys.stdout.write("total register stages to %s: %d\n" % (a.to, min(hit)))
         else:
             sys.stdout.write("%s not reached within %d stages\n" % (a.to, a.max_stages))
-
-
-def cmd_timeline(f, clk, a):
-    open_sig(f, a.sig)
-    core.need_at(a)
-    _need_clk(f, a, [a.sig])
-    edges = _edges(f, a)
-    for n in (a.follow or []) + (a.stop or []):
-        open_sig(f, n)
-    t = core.times(f, clk, a, edges).anchor
-    fsdb_comment(f, clk, os.path.join(_cwd(), a.fsdb))
-    core.anchor_comment(clk, t, a, " period %s" % clk.fmt(_clock_period(f, edges)))
-    seen_reads = set()
-    load_design(a, f)
-    trunc = []
-    rows = walk_upstream(
-        f,
-        a.sig,
-        t,
-        a.max_stages,
-        clk,
-        edges,
-        a.follow or [],
-        a.stop or [],
-        a.radix,
-        budget=_budget(a),
-        trunc=trunc,
-        seen_reads=seen_reads,
-    )
-    for x in a.follow or []:
-        if x not in seen_reads:
-            core.note("--follow %s: no stage of this chain reads it" % x)
-    prods = [r["produced"] for r in rows if r["produced"] != ""]
-    rel = core.Rel(clk, a, t, edges, min(prods + [t]), max(prods + [t]))
-    emit(
-        ["stage", "kind", "signal", "value", "produced"]
-        + (["produced_rel"] if rel.on else [])
-        + ["inputs@produce", "expected_cyc", "actual_cyc", "loc", "note"],
-        [
-            [
-                r["stage"],
-                r["kind"],
-                r["signal"],
-                r["value"],
-            ]
-            + rel.tcells(r["produced"] if r["produced"] != "" else None)
-            + [
-                r["inputs"],
-                r["expected"],
-                r["actual"],
-                rel_loc(r["locs"], _cwd()),
-                r["note"],
-            ]
-            for r in rows
-        ],
-        a.max,
-    )
-    for ln in trunc:
-        sys.stdout.write(ln)
 
 
 def _window_reads(f, text):
@@ -1629,22 +1430,6 @@ def cmd_sva(f, clk, a):
     cmd_sample(f, clk, a)
 
 
-# ---------------------------------------------------------------- rc (moved to fsdbrc)
-
-
-def _clock_period(f, edges):
-    """Ticks between two rising edges of the clock (first ones in the dump)."""
-    b0, e0 = f.min_time(), f.max_time()
-    span = 1000
-    while True:
-        rising = edges.rising(b0, min(e0, b0 + span))
-        if len(rising) >= 2:
-            return rising[1] - rising[0]
-        if b0 + span >= e0:
-            return 1
-        span *= 10
-
-
 # Cancelling a --serve command: SIGUSR1 raises _Cancelled at the next bytecode,
 # except inside `with _NoCancel()`, where it waits for the block to end, so an
 # FSDB handle is never left half-registered.
@@ -1754,7 +1539,6 @@ CMDS = {
     "fanin": cmd_fanin,
     "xtrace": cmd_xtrace,
     "path": cmd_path,
-    "timeline": cmd_timeline,
     "sva": cmd_sva,
 }
 
@@ -1769,19 +1553,6 @@ def main(argv, sess):
 def prog_name():
     """How the caller ran fsdbq (try: lines start with it)."""
     return os.environ.get("FSDBQ_PROG") or "fsdbq"
-
-
-def fsdbrc_prog():
-    """fsdbrc as the caller would type it: beside fsdbq in a flat tool
-    directory, in ../fsdb-rc in the skills (beside fsdbq when neither exists)."""
-    d = os.path.dirname(prog_name())
-    if not d:
-        return "fsdbrc"
-    base = os.environ.get("FSDBQ_CWD", os.getcwd())
-    for cand in (os.path.join(d, "fsdbrc"), os.path.normpath(os.path.join(d, "..", "fsdb-rc", "fsdbrc"))):
-        if os.path.isfile(os.path.join(base, os.path.expanduser(cand))):
-            return cand
-    return os.path.join(d, "fsdbrc")
 
 
 def objq_prog():
@@ -1802,8 +1573,8 @@ def _run(argv, sess):
         return 1
     if os.environ.get("FSDBQ_FAULT") == "internal":  # test hook: the internal-error path
         raise RuntimeError("fault injected")
-    if a.cmd == "rc":  # removed: say what fsdbrc command does the same (spec 9.5)
-        raise core.rc_migration(argv, prog_name(), fsdbrc_prog())
+    if a.cmd == "rc":  # removed: fsdbrc writes the view
+        raise core.rc_migration(argv)
     moved = core.obj_migration(a, argv, prog_name(), objq_prog())  # before the license
     if moved is not None:
         raise moved

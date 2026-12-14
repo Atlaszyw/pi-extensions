@@ -1,0 +1,11 @@
+# fsdb /home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb scale 1ps begin 0ps end 5225000ps
+# at 2094999ps clk tb_top.clk
+signal	value
+tb_top.dut.out_data	16'h97d1
+tb_top.dut.u_rob.rob_data[23]	16'h97d1
+tb_top.dut.u_rob.rd_slot	5'h17
+# fsdb /home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb scale 1ps begin 0ps end 5225000ps
+# at 1915000ps clk tb_top.clk
+signal	value
+tb_top.dut.u_xform.x_data	16'h6793
+tb_top.dut.u_xform.u_lut_hi.val	8'h68

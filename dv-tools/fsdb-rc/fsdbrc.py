@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """fsdbrc -- write a Verdi signal.rc from fsdbq's text output.
 
-Reads what the debug loop tee'd: `fsdbq timeline` TSVs (their '# fsdb' and
-'# at ... period' lines give the FSDB path, time scale, dump range, clock and
-period; the `loc` column names the root-cause statement) and any `fsdbq
-value` / `sample` / `changes` output (--seen: names checked to exist, and
-widths). It reads no log: the first error is a --marker, the signals it
-names a --group.
-It never opens the FSDB or KDB, takes no license and starts no process.
+Reads fsdbq value / sample / changes output (--seen: tee'd, or saved by the
+dv-tools MCP tools): its '# fsdb' line gives the FSDB path, time scale and
+dump range, a '# at ... clk C' line the clock; its tables say which names
+exist and how wide they are. It shows the groups you name (--group) under
+CLK_RST, the markers (the first error, the divergence) and the notes. It
+reads no log or timeline, never opens the FSDB or KDB, takes no license
+and starts no process.
 
-stdout: key/value lines (rc, fsdb, groups, signals, markers, notes, dropped,
+stdout: key/value lines (rc, fsdb, groups, signals, markers, notes,
 unverified), '# note:' lines before them. Exit codes: 0 ok, 1 an input or
 option problem (stderr says what to fix; a try: line is the corrected
 command), 4 internal failure. Python 3.6, standard library only.
@@ -24,7 +24,7 @@ import sys
 
 EXIT_OK, EXIT_USAGE, EXIT_ENV = 0, 1, 4
 USAGE = (
-    "fsdbrc --timeline TSV [--timeline TSV2]... [--seen FILE]... [--rst SIG] "
+    "fsdbrc --seen FILE [--seen FILE2]... [--clk C] [--rst SIG] "
     "[--group NAME=s1,s2]... [--marker T:LABEL]... [--note WHERE TEXT]... [--color COLOR=s1,s2]... -o OUT"
 )
 UNITS_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12, "s": 10**15}
@@ -166,9 +166,9 @@ def parse_time(text, scale, begin, end, what):
 
 # ---------------------------------------------------------------- inputs
 
-Meta = collections.namedtuple("Meta", "fsdb scale begin end clk period")
+Meta = collections.namedtuple("Meta", "fsdb scale begin end clk")
 _FSDB_LINE = re.compile(r"^# fsdb (?P<fsdb>.+) scale (?P<scale>\S+) begin (?P<b>\S+) end (?P<e>\S+)$")
-_AT_LINE = re.compile(r"^# at (?P<at>\S+) clk (?P<clk>\S+) period (?P<p>\S+)$")
+_AT_LINE = re.compile(r"^# at (?P<at>\S+)(?: clk (?P<clk>\S+))?")
 
 
 def read_file(path):
@@ -208,23 +208,6 @@ def read_tables(path):
     return comments, tables
 
 
-def split_top(text, sep=","):
-    """Split at sep outside braces: struct values hold commas."""
-    out, depth, cur = [], 0, []
-    for c in text:
-        if c == "{":
-            depth += 1
-        elif c == "}":
-            depth -= 1
-        if c == sep and depth == 0:
-            out.append("".join(cur))
-            cur = []
-        else:
-            cur.append(c)
-    out.append("".join(cur))
-    return out
-
-
 def value_width(text):
     """Bits of an R2 value: 16'h97d1 -> 16, 1/0/x/z -> 1, a struct/array -> 0,
     anything else (string, real, '-') -> None."""
@@ -239,53 +222,30 @@ def value_width(text):
     return None
 
 
-def read_meta(comments, path):
-    fl = next((_FSDB_LINE.match(c) for c in comments if _FSDB_LINE.match(c)), None)
-    al = next((_AT_LINE.match(c) for c in comments if _AT_LINE.match(c)), None)
-    if fl is None or al is None:
-        raise RcError(
-            "%s: no '# fsdb' line (written by an older fsdbq): rerun fsdbq timeline FSDB SIG @T --clk C | tee %s"
-            % (path, path)
-        )
-    scale = Scale(fl.group("scale"))
-    return Meta(
-        fl.group("fsdb"),
-        scale,
-        r1_ticks(fl.group("b"), scale),
-        r1_ticks(fl.group("e"), scale),
-        al.group("clk"),
-        r1_ticks(al.group("p"), scale),
-    )
-
-
-def read_timeline(path):
-    """-> (Meta, rows); a row: stage, signal, value, produced (ticks or None),
-    inputs [(name, value)], loc."""
-    comments, tables = read_tables(path)
-    meta = read_meta(comments, path)
-    rows = []
-    for hdr, trows in tables:
-        if not ("stage" in hdr and "signal" in hdr and "produced" in hdr):
-            continue
-        for r in trows:
-            if not r["stage"].strip().isdigit():
-                continue
-            ins = []
-            for item in split_top(r.get("inputs@produce", "-")):
-                name, _, val = item.partition("=")
-                if name.strip() and name.strip() != "-":
-                    ins.append((name.strip(), val))
-            rows.append(
-                {
-                    "stage": int(r["stage"]),
-                    "signal": r["signal"],
-                    "value": r.get("value", ""),
-                    "produced": r1_ticks(r.get("produced", "-"), meta.scale),
-                    "inputs": ins,
-                    "loc": r.get("loc", "-"),
-                }
-            )
-    return meta, rows
+def read_meta(paths):
+    """--seen files -> (Meta, [anchor ticks]): every '# fsdb' line must
+    agree; the clock is the first '# at ... clk C' line's; the anchors are
+    the times of the '# at' lines (for the first view)."""
+    fsdb, first, clk, ats = None, None, None, []
+    for p in paths:
+        for c in read_tables(p)[0]:
+            fl = _FSDB_LINE.match(c)
+            if fl:
+                key = (fl.group("fsdb"), fl.group("scale"), fl.group("b"), fl.group("e"))
+                if fsdb is None:
+                    fsdb, first = key, p
+                elif key != fsdb:
+                    raise RcError("%s: '# fsdb' differs from %s" % (p, first))
+            al = _AT_LINE.match(c)
+            if al:
+                ats.append(al.group("at"))
+                clk = clk or al.group("clk")
+    if fsdb is None:
+        raise RcError("no '# fsdb' line in the --seen files (fsdbq value, sample and changes print one; "
+                      "an older fsdbq did not): rerun one of them and tee it")
+    scale = Scale(fsdb[1])
+    meta = Meta(fsdb[0], scale, r1_ticks(fsdb[2], scale), r1_ticks(fsdb[3], scale), clk)
+    return meta, [t for t in (r1_ticks(a, scale) for a in ats) if t is not None]
 
 
 def read_seen(paths):
@@ -605,36 +565,11 @@ def resolve_note_anchor(note_, groups, known):
     )
 
 
-def root_cause_title(signal, loc):
-    """ROOT CAUSE group name from a timeline loc ('rtl/a.sv:41', or several
-    'a.sv:27,33,...(+248)'); None when loc is '-'."""
-    if not loc or loc == "-":
-        return None
-    n, out, cur_file = 0, [], None
-    for tok in loc.split(","):
-        m = re.match(r"^\.\.\.\(\+(\d+)\)$", tok)
-        if m:
-            n += int(m.group(1))
-            out.append(tok)
-            continue
-        if ":" in tok:
-            fn, ln = tok.rsplit(":", 1)
-            cur_file = os.path.basename(fn)
-            out.append("%s:%s" % (cur_file, ln))
-        else:
-            out.append(tok)
-        n += 1
-    if n == 1:
-        return "ROOT CAUSE %s" % out[0]
-    return "ROOT CAUSE %s (%d stmts: %s)" % (signal, n, ",".join(out))
-
-
-def gen_rc(o, meta, tls, seen, markers):
-    """The rc text and the summary for parsed options o. tls: [rows] per
-    timeline; seen: name -> width; markers: [(t, label)]."""
+def gen_rc(o, meta, ats, seen, markers):
+    """The rc text and the summary for parsed options o. ats: the '# at'
+    times of the inputs; seen: name -> width; markers: [(t, label)]."""
     scale = meta.scale
     notes = parse_notes(o.note, meta)
-    period = meta.period or 1
     prio = {"first_error": 0, "divergence": 1}
     markers = sorted(markers, key=lambda x: prio.get(x[1], 2))
     if len(markers) > 3:
@@ -644,26 +579,13 @@ def gen_rc(o, meta, tls, seen, markers):
         )
         markers = markers[:3]
     mt = dict((lab, t) for t, lab in reversed(markers))
-
     widths = dict(seen)
 
-    def known(name, w):  # an unknown width (None: a --seen table without values) never hides a known one
-        if widths.get(name) is None:
-            widths[name] = w
+    groups = []  # [name, [signal names]]; a signal may be in several groups, once in each
 
-    for rows in tls:
-        for r in rows:
-            known(r["signal"], value_width(r["value"]))
-            for n, v in r["inputs"]:
-                known(n, value_width(v))
-
-    groups = []  # [name, [signal names], red?, trimmable stage inputs]
-    # A signal may appear in several groups (a group never loses a signal it
-    # owns); only repeats inside one group are removed.
-
-    def add_group(name, sigs, red=False, opt=()):
+    def add_group(name, sigs):
         out = []
-        for s in list(sigs) + list(opt):
+        for s in sigs:
             if s not in out:
                 out.append(s)
         if not out:
@@ -671,97 +593,24 @@ def gen_rc(o, meta, tls, seen, markers):
         n, k = name, 2
         while any(g[0] == n for g in groups):
             n, k = "%s #%d" % (name, k), k + 1
-        groups.append([n, out, red, set(opt) - set(sigs)])
+        groups.append([n, out])
 
-    def inputs_of(r):
-        return [n for n, _ in r["inputs"]]
-
-    add_group("CLK_RST", [meta.clk] + ([o.rst] if o.rst else []))
-
-    allrows = [r for rows in tls for r in rows]
-    div_stage, div_rows = None, []
-    if "divergence" in mt:
-        hit = [r for r in allrows if r["produced"] == mt["divergence"]]
-        if hit:
-            div_stage = max(r["stage"] for r in hit)
-            div_rows = [r for r in allrows if r["stage"] == div_stage]
-        else:
-            note(
-                "divergence marker @%s matches no timeline row's produced "
-                "time; DIVERGENCE and ROOT CAUSE groups omitted" % scale.fmt(mt["divergence"])
-            )
-            seen_s, cand = set(), []
-            for r in sorted((r for r in allrows if r["produced"] is not None), key=lambda r: -r["produced"]):
-                if r["signal"] not in seen_s:
-                    seen_s.add(r["signal"])
-                    cand.append("%s@%s" % (r["signal"], scale.fmt(r["produced"])))
-            if cand:
-                note("rows produced: %s%s" % (" ".join(cand[:8]), " ..." if len(cand) > 8 else ""))
-            note(
-                "set the marker to the divergence signal's produced time above (a value held wrong "
-                "keeps its earlier time); if its row is missing or produced too early, tee a timeline "
-                "of it, rerun drivers/value on it, then fsdbrc"
-            )
-
-    for rows in tls:
-        for st in sorted(set(r["stage"] for r in rows), reverse=True):
-            sr = [r["signal"] for r in rows if r["stage"] == st]
-            scopes = []
-            for s in sr:
-                sc = s.rsplit(".", 1)[0] if "." in s else s
-                if sc not in scopes:
-                    scopes.append(sc)
-            ins = [i for r in rows if r["stage"] == st for i in inputs_of(r)]
-            add_group("STAGE %d %s" % (st, ",".join(scopes)), sr, opt=ins)
-
-    if div_rows:
-        sigs = []
-        for r in div_rows:
-            sigs.append(r["signal"])
-            sigs += inputs_of(r)
-        add_group(">> DIVERGENCE stage %d" % div_stage, sigs, red=True)
-        title = None
-        for r in div_rows:
-            if r["produced"] != mt["divergence"]:
-                continue
-            title = root_cause_title(r["signal"], r["loc"])
-            if title:
-                break
-        if title:
-            add_group(title, sigs)
-        else:
-            note("ROOT CAUSE skipped: the divergence row has no driver statement (loc -)")
-
+    clk = o.clk or meta.clk
+    add_group("CLK_RST", ([clk] if clk else []) + ([o.rst] if o.rst else []))
     extra = []
     for g in o.group or []:
         if "=" not in g:
             raise RcError("bad --group %r (use NAME=sig1,sig2)" % g)
         nm, sl = g.split("=", 1)
         extra.append((nm, [s.strip() for s in sl.split(",") if s.strip()]))
-    extra.sort(key=lambda x: 0 if x[0].startswith("ROOT CAUSE") else 1)
     for nm, sl in extra:
         add_group(nm, sl)
-
-    # Cap at RC_MAX_SIGNALS unique signals. Mandatory: everything except
-    # stage inputs that no group lists as its own, cut from the end.
-    dropped = []
-    mand = set()
-    for g in groups:
-        mand.update(s for s in g[1] if s not in g[3])
-    trim = list(collections.OrderedDict.fromkeys(s for g in groups for s in g[1] if s in g[3] and s not in mand))
-    total = len(mand) + len(trim)
+    total = len(set(s for g in groups for s in g[1]))
     if total > RC_MAX_SIGNALS:
-        dropped = trim[max(0, RC_MAX_SIGNALS - len(mand)) :]
-        for g in groups:
-            g[1] = [x for x in g[1] if x not in dropped]
-        groups = [g for g in groups if g[1]]
-        if dropped:
-            note("%d signals > %d, dropped %d: %s" % (total, RC_MAX_SIGNALS, len(dropped), " ".join(dropped)))
-        if len(mand) > RC_MAX_SIGNALS:
-            note("%d mandatory signals exceed %d, kept all" % (len(mand), RC_MAX_SIGNALS))
+        note("%d signals > %d: all kept; the view reads better with fewer" % (total, RC_MAX_SIGNALS))
 
-    # names some input shows exist: timeline rows and inputs, --seen, the clock
-    inputs = set(widths) | set([meta.clk])
+    # names an input shows exist: the --seen tables, and the clock their '# at' line names
+    inputs = set(widths) | (set([meta.clk]) if meta.clk else set())
     known = inputs | set(s for g in groups for s in g[1])
     anchors = [resolve_note_anchor(n, groups, known) for n in notes]
     if notes:
@@ -769,15 +618,17 @@ def gen_rc(o, meta, tls, seen, markers):
         for kind, key in anchors:
             if kind == "added" and key not in added:
                 added.append(key)
-        groups.insert(0, ["BUG STORY", added, False, set()])
+        groups.insert(0, ["BUG STORY", added])
     colors = parse_colors(o.color, groups)
 
-    # zoom / cursor
-    prod = [r["produced"] for r in allrows if r["produced"] is not None]
-    prod += [t for n in notes for t in (n.t0, n.t1) if t is not None]
-    lo = min(prod) if prod else meta.begin
-    hi = max([t for t, _ in markers] + prod) if (markers or prod) else meta.end
-    z0, z1 = max(meta.begin, lo - 5 * period), hi + 5 * period
+    # first view: the markers, notes and '# at' times, with a margin; else the whole dump
+    times = [t for t, _ in markers] + [t for n in notes for t in (n.t0, n.t1) if t is not None] + list(ats)
+    if times:
+        lo, hi = min(times), max(times)
+        margin = max((hi - lo) // 4, (meta.end - meta.begin) // 100, 1)
+        z0, z1 = max(meta.begin, lo - margin), min(meta.end, hi + margin)
+    else:
+        z0, z1 = meta.begin, meta.end
     cur = mt.get("first_error", 0)
 
     fsdb = meta.fsdb
@@ -805,7 +656,7 @@ def gen_rc(o, meta, tls, seen, markers):
             out.append(note_rows_text(_note_legend(*key), nrows[key]))
 
     first = True
-    for gi, (name, sigs, red, _) in enumerate(groups):
+    for gi, (name, sigs) in enumerate(groups):
         out.append('addGroup "%s"\n' % name)
         if first:
             out.append('activeDirFile "" "%s"\n' % fsdb)
@@ -814,19 +665,17 @@ def gen_rc(o, meta, tls, seen, markers):
         if story:
             emit_notes(("story", None))
         for s in sigs:
-            cid = colors.get(s) or (RC_RED if red else None)
+            cid = colors.get(s)
             opt = ("-c %s -ls solid -lw 1 " % cid) if cid else ""
             bus = (widths.get(s) or 0) > 1
             out.append("addSignal %s-h 25 %s%s\n" % (opt, "-UNSIGNED -HEX " if bus else "", "/" + s.replace(".", "/")))
             emit_notes(("added", s) if story else ("signal", s))
         if not story:
             emit_notes(("group", name))
-    if dropped:
-        out.append("; dropped (more than %d signals): %s\n" % (RC_MAX_SIGNALS, " ".join(dropped)))
     out.append(RC_TAIL)
 
     rc_sigs = list(collections.OrderedDict.fromkeys(s for g in groups for s in g[1]))
-    asked = [s for _, sl in extra for s in sl] + ([o.rst] if o.rst else [])
+    asked = [s for _, sl in extra for s in sl] + ([o.rst] if o.rst else []) + ([o.clk] if o.clk else [])
     unverified = [s for s in collections.OrderedDict.fromkeys(asked) if s not in inputs]
     summary = collections.OrderedDict(
         [
@@ -834,7 +683,6 @@ def gen_rc(o, meta, tls, seen, markers):
             ("signals", str(len(rc_sigs))),
             ("markers", " ".join("%s@%s" % (lab, scale.fmt(t)) for t, lab in markers) or "(none)"),
             ("notes", str(len(notes))),
-            ("dropped", " ".join(dropped) or "(none)"),
             ("unverified", " ".join(unverified) or "(none)"),
         ]
     )
@@ -852,8 +700,9 @@ class _Parser(argparse.ArgumentParser):
 def build_parser():
     p = _Parser(prog="fsdbrc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                 allow_abbrev=False)
-    p.add_argument("--timeline", action="append", metavar="TSV", help="fsdbq timeline output (repeatable)")
-    p.add_argument("--seen", action="append", metavar="FILE", help="fsdbq value/sample/changes output (repeatable)")
+    p.add_argument("--seen", action="append", metavar="FILE",
+                   help="fsdbq value/sample/changes output (repeatable): the FSDB, its time scale, the names and widths")
+    p.add_argument("--clk", help="clock of the CLK_RST group (default: the clk of a '# at ... clk' line)")
     p.add_argument("--rst", help="reset signal for the CLK_RST group")
     p.add_argument("--group", action="append", metavar="NAME=s1,s2", help="extra group, names written verbatim")
     p.add_argument("--marker", action="append", metavar="T:LABEL",
@@ -865,7 +714,6 @@ def build_parser():
     p.add_argument("-o", dest="out", metavar="OUT", help="the rc file to write")
     # options of the old `fsdbq rc`, answered with what to do instead (spec 9.2)
     p.add_argument("fsdb", nargs="?", help=argparse.SUPPRESS)
-    p.add_argument("--clk", help=argparse.SUPPRESS)
     p.add_argument("--log", help=argparse.SUPPRESS)
     p.add_argument("--check", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--verify", help=argparse.SUPPRESS)
@@ -880,7 +728,7 @@ def legacy(o, argv):
         raise RcError("fsdbrc only writes the rc; it never starts Verdi")
     for opt in ("--kdb", "--tb", "--vif", "--dut"):
         if getattr(o, opt[2:]):
-            raise RcError("%s is not needed: fsdbq timeline already read it" % opt)
+            raise RcError("%s is not needed: fsdbrc reads fsdbq output only" % opt)
     if o.log:
         words = list(argv)
         i = words.index("--log") if "--log" in words else None
@@ -897,28 +745,15 @@ def run(argv):
     legacy(o, argv)
     if os.environ.get("FSDBRC_FAULT") == "internal":  # test hook: the internal-error path
         raise RuntimeError("fault injected")
-    if not o.timeline:
-        raise RcError("give at least one --timeline TSV (fsdbq timeline ... | tee TSV)", usage=True)
+    if not o.seen:
+        raise RcError("give at least one --seen FILE (fsdbq value/sample/changes output)", usage=True)
     if not o.out:
         raise RcError("give -o OUT, the rc file to write", usage=True)
-    tls, meta = [], None
-    for path in o.timeline:
-        m, rows = read_timeline(path)
-        if meta is None:
-            meta, first = m, path
-        elif (m.fsdb, m.scale.text, m.begin, m.end) != (meta.fsdb, meta.scale.text, meta.begin, meta.end):
-            raise RcError("%s: '# fsdb' differs from %s" % (path, first))
-        elif (m.clk, m.period) != (meta.clk, meta.period):
-            raise RcError("%s: '# at' clock differs from %s" % (path, first))
-        tls.append(rows)
-    if o.clk:
-        if o.clk != meta.clk:
-            raise RcError("--clk %s differs from the timeline clock %s" % (o.clk, meta.clk))
-        note("clock comes from the timeline")
+    meta, ats = read_meta(o.seen)
     if o.fsdb:
         if os.path.abspath(o.fsdb) != meta.fsdb:
-            raise RcError("FSDB %s differs from the timeline's %s" % (o.fsdb, meta.fsdb))
-        note("the FSDB comes from the timeline")
+            raise RcError("FSDB %s differs from the --seen files' %s" % (o.fsdb, meta.fsdb))
+        note("the FSDB comes from the --seen files")
     seen = read_seen(o.seen)
     markers = []
     for spec in o.marker or []:
@@ -932,7 +767,7 @@ def run(argv):
                 ex.fix = (spec, [c + ":" + label for c in ex.bare])
             raise
         markers.append((tick, label.strip().replace(" ", "_")))
-    text, summary = gen_rc(o, meta, tls, seen, markers)
+    text, summary = gen_rc(o, meta, ats, seen, markers)
     out = os.path.abspath(o.out)
     try:
         with open(out, "w") as fh:

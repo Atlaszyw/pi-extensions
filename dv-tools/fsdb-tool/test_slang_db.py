@@ -372,15 +372,6 @@ class TestIndex(unittest.TestCase):
         self.assertIn(mark("a_act"), [r[1] for r in self.rows("loads", "top.x")])
         self.assertIsNotNone(self.ix.assertion("a_act"))
 
-    def test_coverpoint(self):
-        c = self.ix.coverpoint(mark("cp_mode"), "cp_mode")
-        self.assertEqual(c["expr"], "sel")
-        self.assertEqual(c["iff"], "en")
-        self.assertEqual(c["bins"]["hi"], "[2:3]")
-        self.assertEqual(c["bins"]["lo"], "0, 1")
-        self.assertIn("posedge clk", c["event"])
-        self.assertIsNone(self.ix.coverpoint(mark("cp_mode"), "nope"))
-
     def test_fsm(self):
         f = self.ix.fsm("top.st")
         self.assertEqual(f["reset"], "IDLE")
@@ -390,28 +381,6 @@ class TestIndex(unittest.TestCase):
         self.assertIn(("BUSY", "DONE", "", mark("fsm_busy")), trans)
         self.assertIsNone(self.ix.fsm("top.cnt"))
         self.assertIsNone(self.ix.fsm("top.lut"))
-
-    def test_condition_at(self):
-        self.assertEqual(self.ix.condition_at(mark("cnt_en")), (["!(!rst_n)"], "en"))
-        self.assertIsNone(self.ix.condition_at(mark("sub_q")))
-
-    def test_cond_value(self):
-        self.assertIs(self.ix.cond_value("top.gc[0].u", "ld"), False)
-        self.assertIs(self.ix.cond_value("top.gc[0].u", "!(ld)"), True)
-        self.assertIs(self.ix.cond_value("top.gc[0].u", "!ld"), True)
-        self.assertIs(self.ix.cond_value("top.u_tie", "ld == 1'b1"), True)
-        self.assertIsNone(self.ix.cond_value("top.gc[1].u", "ld"))
-        self.assertIsNone(self.ix.cond_value("top", "a && b"))
-
-    def test_unreachable(self):
-        self.assertIn("constant", self.ix.unreachable("top", mark("dead")))
-        r = self.ix.unreachable("top.gc[0].u", mark("sub_r"))
-        self.assertIn("ld", r)
-        self.assertIn("1'b0", r)
-        self.assertIsNone(self.ix.unreachable("top.gc[1].u", mark("sub_r")))
-        self.assertIsNone(self.ix.unreachable("top", mark("cnt_inc")))
-        # for a branch item only what encloses the if counts, never its own condition
-        self.assertIsNone(self.ix.unreachable("top.gc[0].u", mark("sub_r"), enclosing_only=True))
 
     def test_own_drivers(self):
         own = self.ix.own_drivers("top.w0")
@@ -681,12 +650,6 @@ class TestReviewFixes(unittest.TestCase):
         self.assertIsNone(self.ix.tied("top.pa"))
         self.assertIsNone(self.ix.tied("top.fe"))
         self.assertEqual(self.ix.tied("top.tz"), "1'b0")
-
-    def test_two_arms_on_one_line_are_not_judged(self):
-        self.assertIsNone(self.ix.unreachable("top", self.m("r_twoarm")))
-
-    def test_function_argument_is_not_the_module_signal(self):
-        self.assertIsNone(self.ix.unreachable("top", self.m("r_fnarg")))
 
     def test_clock_only_from_edges_and_never_guessed(self):
         self.assertIsNone(self.ix.clock("top.y"))

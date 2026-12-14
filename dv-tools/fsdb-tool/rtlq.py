@@ -30,8 +30,6 @@ COLS = {
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "depends": ["step", "signal", "file:line", "statement"],
-    "fsm": ["register", "states", "reset", "transitions", "closed", "file:line"],
-    "fsm-reg": ["from", "to", "cond", "file:line"],
     "clocks": ["clock", "edge", "registers", "resets", "file:line"],
 }
 
@@ -44,13 +42,12 @@ USAGE = {
     "drivers": "rtlq drivers SIG SOURCES",
     "loads": "rtlq loads SIG SOURCES",
     "depends": "rtlq depends SIG FROM [--through-regs] SOURCES",
-    "fsm": "rtlq fsm [INST|REG] SOURCES",
     "clocks": "rtlq clocks [INST] SOURCES",
 }
 
 # (least, most) positional arguments of each command
 _ARITY = {"tree": (0, 1), "ports": (1, 1), "params": (0, 1), "signals": (1, 1), "procs": (1, 1),
-          "drivers": (1, 1), "loads": (1, 1), "depends": (2, 2), "fsm": (0, 1), "clocks": (0, 1)}
+          "drivers": (1, 1), "loads": (1, 1), "depends": (2, 2), "clocks": (0, 1)}
 
 _SRC_ARG = ("-f", "-F", "-y", "-v", "-top", "--top")
 _SRC_PREFIX = ("+incdir+", "+define+", "+libext+", "-timescale=")
@@ -329,22 +326,6 @@ def registers(ix, inst=None):
     return sorted(n for n in ix.names if _under(n, inst) and ix.clock(n))
 
 
-def rows_fsm(ix, inst=None):
-    out = []
-    for reg in ix.fsms():
-        if not _under(reg, inst):
-            continue
-        f = ix.fsm(reg)
-        d = ix.decl(reg)
-        out.append((reg, ",".join(f["states"]), f["reset"], len(f["trans"]),
-                    "yes" if ix.fsm_closed(reg) else "no", d["loc"] if d else None))
-    return out
-
-
-def rows_fsm_reg(ix, reg):
-    return [(t[0], t[1], t[2], t[3]) for t in ix.fsm(reg)["trans"]]
-
-
 def rows_clocks(ix, inst=None):
     """[(clock source, edges, registers, reset sources, first process)]."""
     dom = {}
@@ -451,7 +432,6 @@ _POS = {"tree": [("instance", "?", "the instance to list below (default: every t
         "drivers": [("signal", None, "the signal (full hierarchical name; a unique short name works)")],
         "loads": [("signal", None, "the signal (full hierarchical name; a unique short name works)")],
         "depends": [("signal", None, "the signal that may depend"), ("from_signal", None, "the signal it may read")],
-        "fsm": [("name", "?", "an instance to list the state machines under, or a state register for its transitions")],
         "clocks": [("instance", "?", "the instance (default: the whole design)")]}
 
 
@@ -517,8 +497,7 @@ def run(cmd, args, opt, ix, out, dropped=()):
     notes += ix.notes
     names = []
     for a in args:
-        kinds = (("instance",) if cmd in ("tree", "ports", "params", "signals", "procs", "clocks")
-                 else ("instance", "signal") if cmd == "fsm" else ("signal",))
+        kinds = ("instance",) if cmd in ("tree", "ports", "params", "signals", "procs", "clocks") else ("signal",)
         r = resolve(ix, a, kinds)
         if r != a and r != S.base(a):
             notes.append("%s is %s" % (a, r))
@@ -543,13 +522,6 @@ def run(cmd, args, opt, ix, out, dropped=()):
             notes.append("%s does not depend on %s%s" % (
                 names[0], names[1], "" if opt["through"] else
                 " combinationally (--through-regs also follows registers)"))
-    elif cmd == "fsm":
-        if names and names[0] in ix.fsms():
-            cmd, rows = "fsm-reg", rows_fsm_reg(ix, names[0])
-        elif names and names[0] not in ix.instances():
-            raise NotFound("%s is not a state machine register (rtlq fsm lists them)" % names[0])
-        else:
-            rows = rows_fsm(ix, names[0] if names else None)
     elif cmd == "clocks":
         rows = rows_clocks(ix, names[0] if names else None)
     for n in notes:

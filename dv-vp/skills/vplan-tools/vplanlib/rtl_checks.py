@@ -1,10 +1,10 @@
-"""scan-rtl's cdc and uninit-q analyses over rtlq's slang index (dv-tools).
+"""scan-rtl's fsm, cdc and uninit-q analyses over rtlq's slang index (dv-tools).
 
 rtlq only reads the design (instances, ports, signals, drivers and loads,
-clocks, state machines); the checks that judge it for a verification plan
-live here, with the scan that uses them. rq is the rtlq module
-(scan._rtlq()): its index (rq.S.load_sources), registers() and
-clock_source(). Python 3.6 compatible, standard library only.
+clocks); the checks that judge it for a verification plan live here, with
+the scan that uses them. rq is the rtlq module (scan._rtlq()): its index
+(rq.S.load_sources, whose fsms()/fsm() record the case statements that set
+a register), registers() and clock_source(). Python 3.6 compatible, standard library only.
 """
 import re
 
@@ -156,3 +156,22 @@ def rows_uninit(rq, ix, inst=None):
             continue
         out.append((n, clk, rst, "unknown" if None in verdicts else "not-reset", first))
     return out
+
+
+def rows_fsm(rq, ix, inst=None):
+    """State registers (a case selects on the register or its next state and sets it):
+    [(register, states, reset state, transition count, yes|no closed, file:line)]."""
+    out = []
+    for reg in ix.fsms():
+        if not _under(reg, inst):
+            continue
+        f = ix.fsm(reg)
+        d = ix.decl(reg)
+        out.append((reg, ",".join(f["states"]), f["reset"], len(f["trans"]),
+                    "yes" if ix.fsm_closed(reg) else "no", d["loc"] if d else None))
+    return out
+
+
+def rows_fsm_reg(rq, ix, reg):
+    """One state register's transitions: [(from, to, condition, file:line)]."""
+    return [(t[0], t[1], t[2], t[3]) for t in ix.fsm(reg)["trans"]]

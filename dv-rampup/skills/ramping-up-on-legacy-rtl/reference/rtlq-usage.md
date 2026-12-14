@@ -16,7 +16,7 @@ columns, real example output) is `$DV_TOOLS/fsdb-tool/rtlq.md`.
 | Port inventory, resolved parameter values (`$clog2` evaluated, overrides applied) | ✅ `ports`, `params` | fallback only |
 | Signal catalog (every declared signal, kind, width, how it is written) | ✅ `signals` — Phase 4 Pass 1 needs every signal | error-prone by eye |
 | always / always_ff / always_comb / assign list with clock and reset | ✅ `procs` | manual |
-| State registers: states, reset state, transitions with file:line | ✅ `fsm` | manual |
+| State registers: states, reset state, transitions with file:line | the case statements in `procs`, then read them | manual |
 | Clock domains; each process's clock and reset (crossings and missing resets are yours to judge from them) | ✅ `clocks`, `procs`, `loads` | manual |
 | Every statement that writes / reads a signal | ✅ `drivers`, `loads` | grep guesses |
 | "Does X depend on Y?" (handshake, backpressure) | ✅ `depends` | manual tracing |
@@ -72,14 +72,13 @@ slang could not size the type; read the declaration.
 
 ```bash
 $RQ procs <inst> $SRC     # process file:line, kind, clock, reset, the signals it writes
-$RQ fsm <inst> $SRC       # state registers: states, reset state, transition count, closed
-$RQ fsm <reg> $SRC        # one machine: from, to, condition, file:line per transition
+$RQ drivers <inst>.<reg> $SRC   # every statement that writes a register: its states and transitions
 ```
 
-`fsm` finds a state register even when it is not named `state` (a `case` selects on it, or on its
-next-state signal, and the case items set it). `closed = no` means some write of the register is
-outside the case: read those writes. A `case` that is not a state machine (a decoder, a mux) does
-not appear; find those with `grep -n 'case\s*('`.
+rtlq does not decide which registers are state machines. Find the `case` statements
+(`grep -n 'case\s*(' <file>`), and for a register that a `case` selects on (or on its next-state
+signal) and whose items set it, `drivers` lists every write: the case items are its transitions,
+the reset branch its reset state, a write outside the case one to read.
 
 ## Clocks, resets, crossings (Phase 1 clock/reset domains, Phase 2 CDC patterns)
 
@@ -118,7 +117,7 @@ or read the `params` value they are built from.
 
 | Ramp-up phase | rtlq output feeds |
 |---|---|
-| Phase 1 (structural topology) | `tree`, `ports`, `params`, `procs`, `fsm`, `clocks` |
-| Phase 2 (patterns) | `clocks`, `procs`, `loads` (synchronizer chains, resets), `fsm` (states, closed or not) |
+| Phase 1 (structural topology) | `tree`, `ports`, `params`, `procs`, `clocks` |
+| Phase 2 (patterns) | `clocks`, `procs`, `loads` (synchronizer chains, resets), `drivers` (state machines) |
 | Phase 3 (behavior) | `depends`, `drivers`, `loads` for handshake and backpressure claims |
 | Phase 4 (audit) | Pass 1 `signals` (COVERED/GAP/DEAD), Pass 2 `procs`, Pass 3f `depends` |

@@ -534,68 +534,12 @@ class Index(object):
             hit = [a for a in self._asserts if a["name"].endswith("." + name)]
         return dict(hit[0]) if len(hit) == 1 else None
 
-    def coverpoint(self, loc, name):
-        """{name, expr, iff, event, bins: {bin: values}} of the coverpoint
-        declared at loc, or None."""
-        c = self._cps.get("%s|%s" % (loc, name))
-        return dict(c) if c else None
-
     def fsm(self, name):
         """A register a case statement selects on and assigns in its items:
         {reset, states, trans: [(from, to, condition, file:line)]}, or None."""
         f = self._fsm.get(self.known(name) or base(name))
         return {"reset": f["reset"], "states": list(f["states"]),
                 "trans": [tuple(t) for t in f["trans"]]} if f else None
-
-    def condition_at(self, loc):
-        """(enclosing conditions, the condition) of the if/case/while that
-        starts at loc, or None."""
-        v = self._cond_at.get(loc)
-        return (list(v[0]), v[1]) if v else None
-
-    def _oks(self, loc):
-        return [] if loc in self._amb else list(self._conds_ok.get(loc, []))
-
-    def cond_value(self, instance, cond):
-        """True/False when cond (one of the texts conditions() gives) only
-        tests signals tied to constants in instance: 'x', '!x', '!(x)',
-        'x == C', 'x != C'; else None."""
-        c, neg = cond.strip(), False
-        m = re.match(r"^!\((.*)\)$", c)
-        if m:
-            c, neg = m.group(1).strip(), True
-        m = re.match(r"^(!\s*)?([A-Za-z_]\w*)$", c)
-        if m:
-            v = self.tied("%s.%s" % (instance, m.group(2)))
-            if v is None or not _CONST.match(v):
-                return None
-            return (not _is_zero(v)) != (bool(m.group(1)) != neg)
-        m = re.match(r"^([A-Za-z_]\w*)\s*(==|!=)\s*(\S+)$", c)
-        if m:
-            v = self.tied("%s.%s" % (instance, m.group(1)))
-            a, b = _const_int({"constant": v}), _const_int({"constant": m.group(3)})
-            if a is None or b is None:
-                return None
-            return ((a == b) == (m.group(2) == "==")) != neg
-        return None
-
-    def unreachable(self, instance, loc, enclosing_only=False):
-        """Why the statement at loc can never run in instance: a constant
-        condition (slang folded it), or an enclosing condition that only tests
-        tied signals and is false; None when it may run. enclosing_only: for
-        the if/case starting at loc, only the conditions around it (a branch
-        item, whose arm is unknown)."""
-        if self.pruned_at(instance, loc):
-            return "under a condition that is constant in this instance"
-        conds, oks = self.conditions(loc), self._oks(loc)
-        at = self._cond_at.get(loc)
-        if at and (enclosing_only or not conds):  # an if/case line: what encloses it, not its own condition
-            conds, oks = list(at[0]), list(at[2])
-        for c, ok in zip(conds, oks):
-            if ok and self.cond_value(instance, c) is False:
-                sig = re.findall(r"[A-Za-z_]\w*", c)[0]
-                return "%s is false here: %s.%s is tied to %s" % (c, instance, sig, self.tied("%s.%s" % (instance, sig)))
-        return None
 
     def fsm_closed(self, name):
         """The state machine of name can be judged for reachability: every

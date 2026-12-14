@@ -64,6 +64,17 @@ class TestCdc(ChecksCase):
                          [("fix.y", "fix.clk_a", "fix.clk_b")])   # through always_comb's if (a_q)
 
 
+class TestFsm(ChecksCase):
+    def test_fsm(self):
+        ix = self.ix(CDC)
+        rows = rtl_checks.rows_fsm(rtlq, ix)
+        self.assertEqual([r[0] for r in rows], ["top.st_q"])
+        self.assertEqual(rows[0][1:5], ("S_IDLE,S_RUN,S_END", "S_IDLE", 4, "yes"))
+        tr = rtl_checks.rows_fsm_reg(rtlq, ix, "top.st_q")
+        self.assertIn(("S_IDLE", "S_RUN", "go"), [t[:3] for t in tr])
+        self.assertEqual(rtl_checks.rows_fsm(rtlq, ix, "top.u_s"), [])
+
+
 class TestUninit(ChecksCase):
     def test_uninit(self):
         st = dict((reg, status) for reg, clk, rst, status, loc in rtl_checks.rows_uninit(rtlq, self.ix(CDC)))

@@ -16,7 +16,7 @@ signalSpacing 5
 
 ; windowTimeUnit is used for zoom, cursor & marker
 ; waveform viewport range
-zoom 0.000000 140000.000000
+zoom 25000.000000 115000.000000
 cursor 0.000000
 marker 0.000000
 
@@ -51,39 +51,29 @@ addGroup "BUG STORY"
 activeDirFile "" "/home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb"
 CMT_NODE_BEGIN
 -legendcmt  "story"  -color ID_ORANGE5 -h 56
-CMT_BOX  -txt  "story note"  -t ATTACHED  -l 57800 -r 80200 -dy 41 -h 36 -a 55000 -ady 28 -lock on
+CMT_BOX  -txt  "story note"  -t ATTACHED  -l 56800 -r 71200 -dy 41 -h 36 -a 55000 -ady 28 -lock on
 CMT_NODE_END
-addSignal -h 25 -UNSIGNED -HEX /fixture/cnt[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/cnt
 CMT_NODE_BEGIN
 -legendcmt  "^ cnt"  -color ID_ORANGE5 -h 56
-CMT_BOX  -txt  "added note"  -t ATTACHED  -l 72800 -r 95200 -dy 41 -h 36 -a 70000 -ady 28 -lock on
+CMT_BOX  -txt  "added note"  -t ATTACHED  -l 71800 -r 86200 -dy 41 -h 36 -a 70000 -ady 28 -lock on
 CMT_NODE_END
 addGroup "CLK_RST"
 addSignal -h 25 /fixture/clk
 addSignal -h 25 /fixture/rst_n
-addGroup "STAGE 2 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p0[7:0]
-addGroup "STAGE 1 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
+addGroup "CHAIN"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p3
+addSignal -h 25 -UNSIGNED -HEX /fixture/p2
 CMT_NODE_BEGIN
 -legendcmt  "^ p2"  -color ID_ORANGE5 -h 56
 CMT_BOX  -txt  "p2 note"  -t SQUARE  -l 40000 -r 90000 -dy 41 -h 36 -lock on
 CMT_NODE_END
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+addSignal -h 25 -UNSIGNED -HEX /fixture/p1
+addSignal -h 25 -UNSIGNED -HEX /fixture/p0
 CMT_NODE_BEGIN
 -legendcmt  "note"  -color ID_ORANGE5 -h 56
-CMT_BOX  -txt  "group note"  -t ATTACHED  -l 57800 -r 80200 -dy 41 -h 36 -a 55000 -ady 28 -lock on
+CMT_BOX  -txt  "group note"  -t ATTACHED  -l 56800 -r 71200 -dy 41 -h 36 -a 55000 -ady 28 -lock on
 CMT_NODE_END
-addGroup "STAGE 0 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p3[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addGroup ">> DIVERGENCE stage 1"
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
-addGroup "ROOT CAUSE fixture.sv:71"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
 
 ; getSignalForm Scope Hierarchy Status
 ; active file of getSignalForm

@@ -72,19 +72,24 @@ STALE = [
     r"missing signal or KDB",
     r"TB or interface signal",            # slang follows interface port connections
     r"FSDB and KDB loaded",
+    # analyses retired: the tools read, the agent judges
+    r"\bfsdb_(timeline|errors|state|hs)\b",
+    r"\$Q (timeline|errors|state|hs)\b",
+    r"\bfsdbq (timeline|errors|state|hs)\b",
+    r"\brtl_(fsm|cdc|uninit)\b",
+    r"\bcov_why\b",
+    r"`cause`",
+    r"inputs@produce",
+    r"--timeline\b",
+    r"--errors\b",
 ]
 # (doc, column word, command): the word must be in fsdbq_core.COLS[command]
 # ('objq <cmd>': objq.COLS[cmd]).
 COLUMN_REFS = [
-    ("debugging-with-waveforms/SKILL.md", "inputs@produce", "timeline"),
-    ("debugging-with-waveforms/SKILL.md", "actual_cyc", "timeline"),
     ("debugging-with-waveforms/hang.md", "last_change", "last-activity"),
-    ("fsdb-tool/SKILL.md", "produced", "timeline"),
     ("fsdb-class-objects/SKILL.md", "born", "objq list"),
     ("fsdb-tool/SKILL.md", "rel", "changes"),
-    ("fsdb-tool/SKILL.md", "produced_rel", "timeline"),
     ("debugging-with-waveforms/SKILL.md", "rel", "sample"),
-    ("fsdb-tool/SKILL.md", "loc", "timeline"),
 ]
 # Doc texts that must stay (they state an exit code's meaning).
 MUST_SAY = [

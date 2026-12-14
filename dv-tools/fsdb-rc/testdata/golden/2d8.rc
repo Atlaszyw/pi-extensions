@@ -16,7 +16,7 @@ signalSpacing 5
 
 ; windowTimeUnit is used for zoom, cursor & marker
 ; waveform viewport range
-zoom 1865000.000000 2145000.000000
+zoom 1862750.000000 2147250.000000
 cursor 2095000.000000
 marker 0.000000
 
@@ -52,60 +52,14 @@ addGroup "CLK_RST"
 activeDirFile "" "/home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb"
 addSignal -h 25 /tb_top/clk
 addSignal -h 25 /tb_top/dut/rst_n
-addGroup "STAGE 6 tb_top.dut.u_xform,tb_top.dut.u_xform.u_lut_hi"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/x_data[15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/val[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/hi_sub[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/lo_sub[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/a_tag[3:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/idx[7:0]
-addGroup "STAGE 5 tb_top.dut.g_lane[3].u_lane"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[0][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[1][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[2][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[3][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/in_data[15:0]
-addGroup "STAGE 4 tb_top.dut.g_lane[3].u_lane"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[1][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[0][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[2][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[3][15:0]
-addGroup "STAGE 3 tb_top.dut.g_lane[3].u_lane"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[2][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[0][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[1][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[3][15:0]
-addGroup "STAGE 2 tb_top.dut.g_lane[3].u_lane"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[3][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[0][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[1][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[2][15:0]
-addGroup "STAGE 1 tb_top.dut.u_rob,tb_top.dut.g_lane[3].u_lane"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/rob_data[23][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/out_data[15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/w_data[0][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/w_data[1][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/w_data[2][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/w_data[3][15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/g_lane[3]/u_lane/d_q[3][15:0]
-addGroup "STAGE 0 tb_top.dut"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/out_data[15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/rd_slot[4:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/rob_data[23][15:0]
-addGroup ">> DIVERGENCE stage 6"
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/x_data[15:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/hi_sub[7:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/lo_sub[7:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/a_tag[3:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/val[7:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/idx[7:0]
-addGroup "ROOT CAUSE tb_top.dut.u_xform.u_lut_hi.val (256 stmts: soc_lut.sv:8,9,10,11,12,13,14,15,...(+248))"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/x_data[15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/hi_sub[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/lo_sub[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/a_tag[3:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/val[7:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/idx[7:0]
+addGroup "ERROR"
+addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/out_data
+addGroup "CHAIN"
+addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/out_data
+addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_rob/rob_data[23]
+addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/x_data
+addGroup "DIVERGENCE"
+addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/val
 
 ; getSignalForm Scope Hierarchy Status
 ; active file of getSignalForm

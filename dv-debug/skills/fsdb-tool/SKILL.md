@@ -85,14 +85,13 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 | Which RTL line drives sig (file:line) | `drivers F sig` (several: `drivers F sigA sigB`) |
 | Which RTL lines read sig | `loads F sig` |
 | Which signals drive sig, and how each changed in a window | `fanin F sig -b 1us -e 2us` |
-| Follow an X back to its source, and why it holds X | `xtrace F sig @T` (`--depth N`, default 20); the `cause` column of the SOURCE row: `no-driver`, `tied <const>`, `tb-driven`, `multi-driver`, `no-reset` |
+| Follow an X back to its source | `xtrace F sig @T` (`--depth N`, default 20); the SOURCE row's file:line is where to read why it holds X |
 | Static register path upstream of sig (stage = register count) | `path F sig` (`--to SIG` for the count) |
-| One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @T --clk C` (`--follow X`, `--stop X`) |
 | An assertion that failed: its clock, disable iff, property and every signal it reads, sampled | `sva F tb_top.a_out_hold @T` (the full name from the failure line in run.log, or a unique suffix; window `-8cyc`..`+1cyc`) |
 | Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
 | Value of a class variable (UVM component member, transaction field) | the fsdb-class-objects skill (`obj_*` tools / `objq`, no license) |
 
-`drivers`/`loads`/`fanin`/`xtrace`/`path`/`timeline` read the design from `simv.daidir/` next to the FSDB
+`drivers`/`loads`/`fanin`/`xtrace`/`path` read the design from `simv.daidir/` next to the FSDB
 (`--kdb DIR` names another): see "Design database". Array elements: `tb_top.dut.u_core.regs[16]`. Bit slices: `tb_top.dut.cnt[3:0]`.
 
 ## Design database
@@ -130,26 +129,20 @@ row per signal is its value at `-b`. An array read lists its index and every ele
 level further, run `fanin` on a driver. For a register, the value written at edge t comes from
 the driver rows *before* t, not from driver rows stamped t (those feed the next edge).
 
-`--clk` may be left out of `timeline` and `sample`: fsdbq takes the clock of the signal's register
+`--clk` may be left out of `sample`: fsdbq takes the clock of the signal's register
 (of the nearest register upstream for logic) from the design and says so,
 `# note: --clk <clk> (the clock of <register>)`; without a design (or with the KDB) it
 stays a usage error. A name that is not in the FSDB (exit 2) gets
 `# note: <name> is in the design but not in the FSDB …` (not dumped) or
-`# note: <name> is a parameter: <value>`. `sva` and the `cause` column need slang's
-index (with `FSDBQ_ENGINE=kdb`, `sva` exits 3 and `cause` is `-`).
+`# note: <name> is a parameter: <value>`. `sva` needs slang's index (with `FSDBQ_ENGINE=kdb`
+it exits 3).
 
 No FSDB yet, only RTL? `rtlq` (MCP `rtl_*`; reference `$DV_TOOLS/fsdb-tool/rtlq.md`) asks
 slang the same driver/load questions, plus the instance tree, ports, parameters, signal widths,
 state machines and clock domains, from RTL files, a directory, a filelist or a compile command.
 
-`timeline`: `produced` = when that stage's current value was written (its last change at or
-before the probe time); `produced_rel` = cycles from @T to that write; `inputs@produce` = the
-statement's reads just before that edge (`reg`) or at it (`comb`). It walks **one** chain — by default the input equal to the row's value, else the
-latest produced; `--follow X` switches to input X where a stage reads it, `--stop X` ends there.
-`--follow`/`--stop` names must exist (exit 2); a `--follow` no stage reads prints a `# note:`.
-Value correctness is yours to judge. Same-value writes leave no edge, so a chain may reach an
-older transaction with the same value: check seq/tag. `loc` = file:line of the stage's data
-statement(s); the first lines `# fsdb …` and `# at … period …` are what fsdbrc reads.
+`value`, `changes` and `sample` start with `# fsdb <abs path> scale <unit> begin <t> end <t>`
+(then `# at …` when anchored): fsdbrc reads the FSDB, its time scale and the dump range from it.
 
 ## Timing rule (read this)
 

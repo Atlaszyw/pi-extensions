@@ -752,21 +752,8 @@ COLS = {
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "fanin": ["time", "rel", "signal", "value", "role", "file:line"],
-    "xtrace": ["depth", "signal", "changed", "rel", "file:line", "cause"],
+    "xtrace": ["depth", "signal", "changed", "rel", "file:line"],
     "path": ["stage", "kind", "signal", "file:line", "statement", "ctrl"],
-    "timeline": [
-        "stage",
-        "kind",
-        "signal",
-        "value",
-        "produced",
-        "produced_rel",
-        "inputs@produce",
-        "expected_cyc",
-        "actual_cyc",
-        "loc",
-        "note",
-    ],
 }
 
 
@@ -821,8 +808,6 @@ USAGE = {
     "fanin": "fsdbq fanin FSDB SIG [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "xtrace": "fsdbq xtrace FSDB SIG @T [--clk C] [--rel cyc|time|none] [--depth N] [--kdb DIR] [--max N]",
     "path": "fsdbq path FSDB SIG [--to SIG] [--max-stages N] [--kdb DIR] [--max N]",
-    "timeline": "fsdbq timeline FSDB SIG @T [--clk C] [--follow SIG]... [--stop SIG]... "
-    "[--max-stages N] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "rc": "fsdbq rc ...  (removed: fsdbrc writes the signal.rc, see the fsdb-rc skill)",
     "sva": "fsdbq sva FSDB ASSERTION [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
 }
@@ -844,7 +829,6 @@ USES = {  # the common options each FSDB command uses
     "loads": ["--max", "--kdb"],
     "path": ["--max", "--kdb"],
     "xtrace": ["--max", "--clk", "--at", "--rel", "--kdb"],
-    "timeline": ["--max", "--bin", "--clk", "--at", "--rel", "--kdb"],
     "sva": COMMON,
 }
 
@@ -869,7 +853,6 @@ EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
     "fanin": ["fsdbq fanin F tb_top.dut.a -b 1us -e 2us"],
     "xtrace": ["fsdbq xtrace F tb_top.dut.a @2095000ps-1ps"],
     "path": ["fsdbq path F tb_top.dut.a --to tb_top.dut.b"],
-    "timeline": ["fsdbq timeline F tb_top.dut.out_data @2095000ps-1ps --clk tb_top.clk"],
     "sva": ["fsdbq sva F tb_top.a_out_hold @255000ps", "fsdbq sva F a_out_hold -b 1us -e 2us"],
 }
 
@@ -934,8 +917,8 @@ def build_parser(description=None):
     fcommon.add_argument("fsdb", help="FSDB file")
     fcommon.add_argument("--max", type=int, default=200, help="max data rows (0 = unlimited, default 200)")
     fcommon.add_argument("--bin", dest="radix", action="store_const", const="bin", default="hex", help="binary values")
-    fcommon.add_argument("--clk", help="clock: sample/timeline edges, cyc terms, the rel column "
-                         "(sample/timeline: default the clock of the signal's register, from the design)")
+    fcommon.add_argument("--clk", help="clock: sample edges, cyc terms, the rel column "
+                         "(sample: default the clock of the signal's register, from the design)")
     fcommon.add_argument("--at", metavar="T", help="the time (same as @T)")
     fcommon.add_argument("-b", help="window begin (e.g. 100ns; with @T, +/- is relative to it)")
     fcommon.add_argument("-e", help="window end")
@@ -1036,15 +1019,6 @@ def build_parser(description=None):
     sp.add_argument("--to", help="report register stages to this upstream signal")
     sp.add_argument("--max-stages", dest="max_stages", type=int, default=8)
     sp = add(
-        "timeline",
-        [fcommon],
-        help="one upstream chain of SIG at @T with produce times",
-    )
-    sp.add_argument("sig")
-    sp.add_argument("--follow", action="append", help="switch to this input where read")
-    sp.add_argument("--stop", action="append", help="end the chain at this signal")
-    sp.add_argument("--max-stages", dest="max_stages", type=int, default=8)
-    sp = add(
         "sva",
         [fcommon],
         help="an assertion (full name or a unique suffix): its clock, disable iff and property, "
@@ -1095,48 +1069,15 @@ def build_parser(description=None):
     return p
 
 
-# options of the removed `fsdbq rc` that take a value (--note takes two)
-_RC_VALUED = ("--timeline", "--clk", "--rst", "--log", "--group", "--marker", "--color", "-o", "--verify",
-              "--kdb", "--tb", "--vif", "--dut", "--max")
-_RC_DROP = ("--clk", "--kdb", "--tb", "--vif", "--dut", "--max", "--check", "--bin")
+# The removed `fsdbq rc`: fsdbrc writes the view from other inputs (no timeline,
+# no log), so no try line can repeat an old request.
+RC_MOVED = ("rc moved to fsdbrc (no license, no Verdi): it takes fsdbq value/sample/changes output (--seen) "
+            "and the signals to show (--group); see the fsdb-rc skill")
 
 
-def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
-    """`fsdbq rc ...` -> QError (exit 1) whose try: lines are the same request
-    for fsdbrc: no FSDB argument, no --clk/--check/--kdb/--tb/--vif/--dut;
-    --log is dropped (fsdbrc reads no log: the message says to mark the
-    first error with --marker);
-    a note range T1-T2 becomes T1..T2 (spec 9.2, 9.5)."""
-    msg = "rc moved to fsdbrc (no license, no Verdi)"
-    words, i, log, verify = [], 1, None, False
-    while i < len(argv):
-        w = argv[i]
-        name, eq, val = w.partition("=")
-        if name == "--note" and i + 2 < len(argv):
-            where = re.sub(r"^([^@+-]+)-([^@+-]+)", r"\1..\2", argv[i + 1])
-            words += ["--note", where, argv[i + 2]]
-            i += 3
-            continue
-        if name in _RC_VALUED or name in _RC_DROP:
-            v = val if eq else (argv[i + 1] if name in _RC_VALUED and i + 1 < len(argv) else None)
-            i += 1 if (eq or name not in _RC_VALUED) else 2
-            if name == "--log":
-                log = v
-            elif name == "--verify":
-                verify = True
-            elif name not in _RC_DROP:
-                words += [name, v]
-            continue
-        if not w.startswith("-") and not words and i == 1:
-            i += 1  # the FSDB argument: fsdbrc reads it from the timeline
-            continue
-        words.append(w)
-        i += 1
-    if verify:
-        return QError(EXIT_USAGE, msg + "; rc --verify is gone: fsdbrc never starts Verdi")
-    if log:
-        msg += "; it reads no log: give the first error as --marker <T>:first_error"
-    return QError(EXIT_USAGE, msg, tries=[" ".join([fsdbrc_prog] + [shell_quote(w) for w in words])])
+def rc_migration(argv):
+    """`fsdbq rc ...` -> QError (exit 1) saying where the rc went."""
+    return QError(EXIT_USAGE, RC_MOVED)
 
 
 _OBJ_NAME = re.compile(r"@\d+\.")  # <obj>@<n>.<field>, [<pkg>::]: a class object field
@@ -1194,7 +1135,7 @@ def obj_migration(a, argv, fsdbq_prog, objq_prog):
     (objs: list, or fields of OBJ @T; value/changes/find/sample when every
     name, --when's included, is an object field and --clk is not: the same
     words, less the options the fsdbq command ignores, which objq refuses).
-    The signature is rc_migration's; no rule here needs fsdbq_prog."""
+    No rule here needs fsdbq_prog."""
     if a.cmd == "objs":
         if len(a.items) > 1:
             return QError(EXIT_USAGE, "give at most one object", usage=True)

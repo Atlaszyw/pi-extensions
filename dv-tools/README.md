@@ -8,9 +8,9 @@ dv-tools 是一组仿真调试和 RTL 查询的命令行工具，外加一个 MC
 | `objq` | `obj_*` | FSDB 里的类对象（UVM 组件、事务），不需要 Verdi license |
 | `covq` | `cov_*` | VCS 覆盖率库：洞、哪条测试覆盖了某项、增量、豁免文件 |
 | `fsdbrc` | `fsdb_rc` | 生成 Verdi 的 signal.rc 视图 |
-| `rtlq` | `rtl_*` | 只读 RTL、不需要仿真：层次、端口、参数、信号位宽、驱动/读取、组合依赖、状态机、时钟域；用 slang 分析 |
+| `rtlq` | `rtl_*` | 只读 RTL、不需要仿真：层次、端口、参数、信号位宽、驱动/读取、组合依赖、时钟域；用 slang 分析 |
 
-一共 46 个 MCP 工具。各工具的完整说明：`fsdb-tool/rtlq.md`（rtlq）；其余工具的用法在 dv-debug 的 skill 文档里。
+一共 43 个 MCP 工具。各工具的完整说明：`fsdb-tool/rtlq.md`（rtlq）；其余工具的用法在 dv-debug 的 skill 文档里。
 
 ## 需要
 
@@ -29,7 +29,7 @@ pi install <仓库>/dv-tools
 - 把 `dv-tools/bin` 放到 pi 执行的 shell 命令的 PATH 里，所以可以直接运行 `fsdbq`、`rtlq` 等命令；
 - 把 `DV_TOOLS` 设为本目录。
 
-`/mcp` 里应该显示 `dv-tools: connected, 46 tools (deferred)`。如果不想注册 server，设 `DV_TOOLS_MCP=0`。
+`/mcp` 里应该显示 `dv-tools: connected, 43 tools (deferred)`。如果不想注册 server，设 `DV_TOOLS_MCP=0`。
 
 ## 在 Claude Code 里
 

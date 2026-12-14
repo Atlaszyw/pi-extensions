@@ -140,10 +140,10 @@ class TestBasic(RtlqCase):
 
 
 class TestNoAnalyses(unittest.TestCase):
-    def test_no_cdc_or_uninit(self):
-        # rtlq reads the design; crossing and reset checks are dv-vp scan-rtl's (vplanlib/rtl_checks)
+    def test_no_checks(self):
+        # rtlq reads the design; state-machine, crossing and reset checks are dv-vp scan-rtl's (vplanlib/rtl_checks)
         import rtlq
-        for cmd in ("cdc", "uninit"):
+        for cmd in ("cdc", "uninit", "fsm"):
             with self.assertRaises(rtlq.Usage) as cm:
                 rtlq.parse([cmd, "x.sv"])
             self.assertEqual(str(cm.exception), "unknown command " + cmd)
@@ -158,16 +158,6 @@ class TestAnalyses(RtlqCase):
         b = [r for r in rows if r["clock"] == "top.clk_b"][0]
         self.assertEqual((b["edge"], b["resets"]), ("posedge", "top.rst_n"))
         self.assertEqual(b["registers"], "7")   # b_s1 b_s2 b_y b_sum go_meta u_s.q1 u_s.q (b_w is a port's)
-
-    def test_fsm(self):
-        rows = table(self.rtlq("fsm", CDC))
-        self.assertEqual([r["register"] for r in rows], ["top.st_q"])
-        r = rows[0]
-        self.assertEqual((r["states"], r["reset"], r["transitions"], r["closed"]),
-                         ("S_IDLE,S_RUN,S_END", "S_IDLE", "4", "yes"))
-        tr = table(self.rtlq("fsm", "top.st_q", CDC))
-        self.assertIn(("S_IDLE", "S_RUN", "go"), [(t["from"], t["to"], t["cond"]) for t in tr])
-        self.assertEqual(table(self.rtlq("fsm", "top.u_s", CDC)), [])
 
 
 

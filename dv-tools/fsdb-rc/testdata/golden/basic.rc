@@ -6,7 +6,7 @@ viewPort 0 29 1920 489 496 34
 
 ; File list:
 ; openDirFile [-d delimiter] [-s time_offset] [-rf auto_bus_rule_file] path_name file_name
-openDirFile -d / "" "@FSDB@"
+openDirFile -d / "" "/home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb"
 
 ; file time scale:
 ; fileTimeScale ### s|ms|us|ns|ps
@@ -16,12 +16,13 @@ signalSpacing 5
 
 ; windowTimeUnit is used for zoom, cursor & marker
 ; waveform viewport range
-zoom 0.000000 105000.000000
-cursor 0.000000
+zoom 43750.000000 111250.000000
+cursor 100000.000000
 marker 0.000000
 
 ; user define markers
 ; userMarker time_pos marker_name color linestyle
+userMarker 100000 first_error ID_YELLOW5 long_dashed
 userMarker 55000 divergence ID_RED5 long_dashed
 
 ; visible top row signal index
@@ -48,24 +49,14 @@ curSTATUS ByChange
 
 
 addGroup "CLK_RST"
-activeDirFile "" "@FSDB@"
+activeDirFile "" "/home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb"
 addSignal -h 25 /fixture/clk
 addSignal -h 25 /fixture/rst_n
-addGroup "STAGE 2 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p0[7:0]
-addGroup "STAGE 1 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
-addGroup "STAGE 0 fixture"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p3[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addGroup ">> DIVERGENCE stage 1"
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addSignal -c ID_RED5 -ls solid -lw 1 -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
-addGroup "ROOT CAUSE fixture.sv:71"
-addSignal -h 25 -UNSIGNED -HEX /fixture/p2[7:0]
-addSignal -h 25 -UNSIGNED -HEX /fixture/p1[7:0]
+addGroup "CHAIN"
+addSignal -h 25 -UNSIGNED -HEX /fixture/p3
+addSignal -h 25 -UNSIGNED -HEX /fixture/p2
+addSignal -h 25 -UNSIGNED -HEX /fixture/p1
+addSignal -h 25 -UNSIGNED -HEX /fixture/p0
 
 ; getSignalForm Scope Hierarchy Status
 ; active file of getSignalForm

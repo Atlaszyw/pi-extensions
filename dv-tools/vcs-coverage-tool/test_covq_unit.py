@@ -511,5 +511,13 @@ class Remap(unittest.TestCase):
         self.assertEqual(covq.remap_cells(e), ('Block 17 "3928107587" "y = 2\'d2;"', "a b"))
 
 
+class NoWhy(unittest.TestCase):
+    def test_no_why(self):
+        # covq reads the database; judging a hole (static or what it needs) is the reader's
+        sub = [a for a in covq.build_parser()._actions if a.dest == "cmd"][0]
+        self.assertNotIn("why", sub.choices)
+        self.assertNotIn("why", covq.DB_COMMANDS)
+
+
 if __name__ == "__main__":
     unittest.main()

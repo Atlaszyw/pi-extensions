@@ -1,10 +1,20 @@
+# fsdb /home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb scale 1ps begin 0ps end 160000ps
+# at 100000ps clk fixture.clk
+signal	value
+fixture.p3	8'hdd
+fixture.p2	8'h22
+fixture.p1	8'h22
+fixture.p0	8'h22
+# fsdb /home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb scale 1ps begin 0ps end 160000ps
 # at 70000ps
 signal	value
 fixture.cnt	8'h06
 fixture.q0	8'h55
+# fsdb /home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb scale 1ps begin 0ps end 160000ps
 edge	time	fixture.p0
 0	5000ps	8'h11
 1	15000ps	8'h11
+# fsdb /home/user/Projects/fsdb_debug_lab/fixture/fixture.fsdb scale 1ps begin 0ps end 160000ps
 time	signal	value
 0ps	fixture.valid	0
 0ps	fixture.ready	0
