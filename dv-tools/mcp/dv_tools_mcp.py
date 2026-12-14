@@ -9,7 +9,7 @@ exactly what the command does (same output, same exit codes), and fsdbq keeps
 its background server (one Verdi license for fsdbq and covq, the FSDB and the
 design database kept loaded).
 
-The outputs fsdbrc reads (timeline, errors, value, sample, changes) and covq
+The outputs fsdbrc reads (timeline, value, sample, changes) and covq
 items tables are saved under DV_TOOLS_OUT: fsdb_rc uses them when its inputs
 are not given and cov_delta compares two items tables, so nothing needs a
 `| tee` or `> file`.
@@ -49,11 +49,11 @@ SRC = {
 }
 
 INSTRUCTIONS = """\
-Simulation debug and RTL queries, each tool one command of a command-line tool: FSDB waveforms (fsdb_*, `fsdbq`: values, changes, clock-by-clock tables, handshakes, X sources, the RTL statements that drive a signal), class objects in an FSDB without a Verdi license (obj_*, `objq`), VCS coverage databases (cov_*, `covq`), Verdi signal.rc views (fsdb_rc, `fsdbrc`), and RTL structure and data flow from the sources alone, no simulation (rtl_*, `rtlq`, using slang).
+Simulation debug and RTL queries, each tool one command of a command-line tool: FSDB waveforms (fsdb_*, `fsdbq`: values, changes, clock-by-clock tables, X sources, the RTL statements that drive a signal), class objects in an FSDB without a Verdi license (obj_*, `objq`), VCS coverage databases (cov_*, `covq`), Verdi signal.rc views (fsdb_rc, `fsdbrc`), and RTL structure and data flow from the sources alone, no simulation (rtl_*, `rtlq`, using slang).
 Calls: fsdb_value = `fsdbq value`, obj_value = `objq value`, cov_items = `covq items`, rtl_tree = `rtlq tree`, fsdb_rc = `fsdbrc`. Positional words are the parameters fsdb/signals/signal/scope/vdb/log/instance/sources, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
 Names are full hierarchical names (tb_top.dut.u_core.cnt_q); times carry a unit (1234ns, 1233999ps); fsdb_sigs, obj_list and rtl_tree find names. rtl_* take the RTL as sources (files, directories, -f lists) or cmd (a whole compile command); slang must be installed.
 Output is TSV with a header; `#` lines come first: `# note:` lines change how to read the result (an incomplete design, a name resolved to another). A failed call starts with `exit N` and its meaning: 2 = a name is not there (the message lists candidates), 3 = a missing database or tool (slang, Verdi, the KDB). A `try:` line is the corrected call written as a command: map its words to parameters the same way.
-timeline, errors, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/errors/seen are not given, and cov_delta takes two saved items tables.
+timeline, value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its timeline/seen are not given, and cov_delta takes two saved items tables.
 In pi, the dv-debug skills hold the debugging procedures."""
 
 # Tool descriptions: the question each one answers (the skills' question tables).
@@ -67,16 +67,13 @@ DESCRIBE = {
     "fsdb_find": "First time (or every time with all) a signal equals a value (eq) or holds X/Z (x).",
     "fsdb_xscan": "Signals under a scope holding X/Z at `at`, oldest first.",
     "fsdb_last_activity": "Last change time per signal under a scope, oldest first: which signals stopped first (hang).",
-    "fsdb_hs": "valid/ready handshake statistics on clk: throughput, longest stall, stuck at the end.",
     "fsdb_drivers": "RTL statements (file:line) that drive a signal; reads the design from simv.daidir next to the FSDB (any VCS compile, no -kdb needed).",
     "fsdb_loads": "RTL statements (file:line) that read a signal.",
     "fsdb_fanin": "One level of fan-in: the signals the driver statements read (role data/ctrl) and the signal itself, every change in begin/end merged in time order.",
     "fsdb_xtrace": "Follow an X on a signal at `at` back through its drivers to the source.",
     "fsdb_path": "Static register path upstream of a signal (stage = register count), from the design.",
     "fsdb_timeline": "One upstream chain of a signal's value at `at`: per stage the value, when it was produced, the inputs then, and cycles from `at`.",
-    "fsdb_errors": "UVM/SVA errors of a run.log, their counts, and the DUT signals they name.",
-    "fsdb_sva": "One assertion (the id of an fsdb_errors SVA row, or a unique suffix): its clock, disable iff and property, and every signal it reads sampled on its clock around `at` (-8cyc..+1cyc).",
-    "fsdb_state": "State machines, counters and pointers under a scope with their values at `at` (default: the end): what a hang is stuck in.",
+    "fsdb_sva": "One assertion (its full name, as an SVA failure line in run.log gives it, or a unique suffix): its clock, disable iff and property, and every signal it reads sampled on its clock around `at` (-8cyc..+1cyc).",
     "fsdb_daemon": "The background server fsdb_* and cov_* calls share, which holds one Verdi license while it lives: status (time until it exits), or stop to free the license now.",
     "cov_tests": "The tests (-cm_name of each run) in a coverage database (simv.vdb).",
     "cov_summary": "Covered/coverable per metric.",
@@ -105,8 +102,6 @@ DESCRIBE = {
     "rtl_depends": "Whether signal depends on from_signal in the same cycle (assign/always_comb/ports): the shortest chain of statements, or (none); through_regs also follows registers.",
     "rtl_fsm": "State machines of RTL (states, reset state, transitions, closed), or with a state register as name, its transitions (from, to, condition, file:line).",
     "rtl_clocks": "Clock domains of RTL: each clock traced through ports, buffers and gates to its source, edges, register count, resets.",
-    "rtl_cdc": "Clock-domain crossings in RTL: a register of one domain read by a register of another, directly or through logic; sync = 2-flop when two copying registers stand between.",
-    "rtl_uninit": "RTL registers with no reset value: not-reset (never assigned in the reset branch), no-reset (no reset event), unknown (a reset test not evaluated).",
     "cov_remap": "Waiver (.el) entries that no longer apply in this vdb, each matched to what it is now (matched, ambiguous, now_covered, gone, ...); draft writes the matched ones as an id<TAB>reason file for cov_exclude, every reason marked UNCONFIRMED until checked against the new RTL.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session (timeline stages, first error, divergence, evidence, colors, notes) from saved fsdbq outputs; starts no Verdi.",
 }
@@ -115,7 +110,7 @@ DESCRIBE = {
 POS_NAMES = {"items": "signals", "sigs": "signals", "sig": "signal"}
 OPT_NAMES = {"-b": "begin", "-e": "end", "-o": "out", "--re": "regex"}
 # Outputs fsdbrc reads, saved for fsdb_rc: command -> fsdbrc option.
-SAVED = {"timeline": "timeline", "errors": "errors", "value": "seen", "sample": "seen", "changes": "seen"}
+SAVED = {"timeline": "timeline", "value": "seen", "sample": "seen", "changes": "seen"}
 EXIT_MEANING = {
     "fsdbq": {1: "the call is written wrong", 2: "a name is not in the FSDB",
               3: "no design database (slang and the KDB both unavailable)",
@@ -275,10 +270,9 @@ def build_tools():
         add(Tool(name, "rtlq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
     rc_params = params_of(fsdbrc.build_parser())
     for p in rc_params:
-        if p.name in ("timeline", "errors", "seen", "out"):
+        if p.name in ("timeline", "seen", "out"):
             p.schema["description"] = p.schema.get("description", "") + {
                 "timeline": " (default: every timeline saved from this cwd)",
-                "errors": " (default: the last errors output saved from this cwd)",
                 "seen": " (default: every value/sample/changes output saved from this cwd)",
                 "out": " (default: signal.rc in the session's output directory)"}[p.name]
     add(Tool("fsdb_rc", "fsdbrc", [], rc_params, DESCRIBE["fsdb_rc"], dict(WRITES, idempotentHint=True)))
@@ -544,11 +538,6 @@ class Server(object):
                 if paths:
                     args[key] = paths
                     used.append("%s %s" % (key, " ".join(paths)))
-        if args.get("errors") is None:
-            paths = [p for k, p in mine if k == "errors"]
-            if paths:
-                args["errors"] = paths[-1]
-                used.append("errors %s" % paths[-1])
         if args.get("out") is None and outdir:
             args["out"] = os.path.join(outdir, "signal.rc")
         return ["# inputs (saved): " + "; ".join(used)] if used else []

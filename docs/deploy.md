@@ -42,7 +42,7 @@ cd ~/pi-extensions
 然后：
 
 - 配好服务器上能用的模型 provider（仓库里不带任何 key），再用 `/compaction-model` 选一个压缩用的模型（personalize 包提供）。
-- dv-tools 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-tools: connected, 51 tools (deferred)`。
+- dv-tools 的 MCP 需要 Verdi：环境变量或 `~/.bashrc` 里要有 `VERDI_HOME`（或 `NOVAS_HOME`）。启动 pi 后，`/mcp` 应显示 `dv-tools: connected, 46 tools (deferred)`。
 - 从旧版本升级：MCP server 从 dv-debug 搬到了 dv-tools，名字改成 `dv-tools`。`mcp.json` 里如果有名为 `dv-debug` 的条目，要改名，路径改为 `dv-tools/mcp/dv-tools-mcp`。服务器上要装上 dv-tools 包（`./install.sh` 会装；单独装就是 `pi install <仓库>/dv-tools`）。没装时，dv 系列 skill 调用的命令会报 `command not found`，MCP 工具也不会出现。
 - 需要一个平铺的工具目录时（`DV_TOOLS_TOOL_DIR`），执行 `dv-tools/scripts/install-tools.sh [目录]`，默认装到 `~/Tools/fsdb_tool`。
 

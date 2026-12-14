@@ -75,7 +75,7 @@ CASES = {  # golden name -> fsdbrc args: make_golden.sh's scenario, new spelling
     "big": ["--timeline", IN + "/tl_p3.tsv", "--marker", "55ns:divergence",
             "--group", "BIG=" + ",".join("fixture.f%d" % i for i in range(41))],
     "m2": ["--timeline", IN + "/tl_m.tsv", "--group", "BIG=" + ",".join("fixture.g%d" % i for i in range(40))],
-    "2d8": ["--timeline", IN + "/tl_2d8.tsv", "--errors", IN + "/err_2d8.tsv", "--rst", "tb_top.dut.rst_n",
+    "2d8": ["--timeline", IN + "/tl_2d8.tsv", "--rst", "tb_top.dut.rst_n",
             "--marker", "2095ns:first_error", "--marker", read(GOLD + "/2d8.div").strip() + "ps:divergence"],
 }
 
@@ -177,9 +177,11 @@ class TestInputs(unittest.TestCase):
         self.expect(["--timeline", TL, "--timeline", clk, "-o", tmp("x")], 1,
                     "fsdbrc: error: %s: '# at' clock differs from %s" % (clk, TL))
 
-    def test_errors_other_fsdb(self):
-        self.expect(["--timeline", TL, "--errors", IN + "/err_2d8.tsv", "-o", tmp("x")], 1,
-                    "fsdbrc: error: %s: '# fsdb' differs from %s" % (IN + "/err_2d8.tsv", TL))
+    def test_no_errors_input(self):
+        # fsdbrc reads no log or error list: the first error is a --marker, its signals a --group
+        c, out, err = run(["--timeline", TL, "--errors", "err.tsv", "-o", tmp("x")])
+        self.assertEqual(c, 1, err)
+        self.assertIn("fsdbrc: error: unrecognized arguments: --errors", err.splitlines())
 
     def test_seen_missing(self):
         self.expect(["--timeline", TL, "--seen", "/nonexistent.tsv", "-o", tmp("x")], 1,
@@ -214,7 +216,7 @@ class TestInputs(unittest.TestCase):
                         "fsdbrc: error: fsdbrc only writes the rc; it never starts Verdi")
         for opt in ("--kdb", "--tb", "--vif", "--dut"):
             self.expect(["--timeline", TL, "-o", tmp("x"), opt, "v"], 1,
-                        "fsdbrc: error: %s is not needed: fsdbq timeline and errors already read it" % opt)
+                        "fsdbrc: error: %s is not needed: fsdbq timeline already read it" % opt)
         self.expect(["--timeline", TL, "-o", tmp("x"), "--clk", "fixture.clk"], 0, "# note: clock comes from the timeline")
         self.expect(["--timeline", TL, "-o", tmp("x"), "--clk", "tb_top.clk"], 1,
                     "fsdbrc: error: --clk tb_top.clk differs from the timeline clock fixture.clk")
@@ -222,17 +224,15 @@ class TestInputs(unittest.TestCase):
         self.expect(["/x/other.fsdb", "--timeline", TL, "-o", tmp("x")], 1,
                     "fsdbrc: error: FSDB /x/other.fsdb differs from the timeline's %s" % FSDB_FIX)
 
-    def test_log_moved(self):
+    def test_log_not_read(self):
         d = os.path.join(TMP, "logrun")
         os.makedirs(d)
         args = ["--timeline", IN + "/tl_2d8.tsv", "--log", "run.log", "-o", d + "/s.rc"]
-        err = self.expect(args, 1, "fsdbrc: error: --log moved to fsdbq errors", env={"FSDBRC_PROG": "fsdbrc"})
+        err = self.expect(args, 1, "fsdbrc: error: fsdbrc reads no log: give the first error as --marker <T>:first_error",
+                          env={"FSDBRC_PROG": "fsdbrc"})
         tries = [ln[5:] for ln in err.splitlines() if ln.startswith("try: ")]
-        self.assertEqual(tries[0], "fsdbq errors run.log > %s/err.tsv" % d)
-        self.assertEqual(tries[1], "fsdbrc --timeline %s/tl_2d8.tsv -o %s/s.rc --errors %s/err.tsv" % (IN, d, d))
-        shutil.copy(IN + "/err_2d8.tsv", d + "/err.tsv")  # what the first try line writes
-        words = tries[1].split()
-        c, out, e = run(words[1:])
+        self.assertEqual(tries, ["fsdbrc --timeline %s/tl_2d8.tsv -o %s/s.rc" % (IN, d)])
+        c, out, e = run(tries[0].split()[1:])
         self.assertEqual(c, 0, e)
 
     def test_cannot_write(self):

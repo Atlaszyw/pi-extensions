@@ -139,29 +139,19 @@ class TestBasic(RtlqCase):
         self.assertIn("... ", out)
 
 
+class TestNoAnalyses(unittest.TestCase):
+    def test_no_cdc_or_uninit(self):
+        # rtlq reads the design; crossing and reset checks are dv-vp scan-rtl's (vplanlib/rtl_checks)
+        import rtlq
+        for cmd in ("cdc", "uninit"):
+            with self.assertRaises(rtlq.Usage) as cm:
+                rtlq.parse([cmd, "x.sv"])
+            self.assertEqual(str(cm.exception), "unknown command " + cmd)
+            self.assertNotIn(cmd, rtlq.USAGE)
+            self.assertFalse(hasattr(rtlq, "rows_" + cmd))
+
+
 class TestAnalyses(RtlqCase):
-    def test_cdc(self):
-        rows = table(self.rtlq("cdc", CDC))
-        got = [(r["signal"], r["from_clock"], r["to_clock"], r["sync"]) for r in rows]
-        self.assertIn(("top.a_q", "top.clk_a", "top.clk_b", "2-flop"), got)
-        self.assertIn(("top.u_s.d", "top.clk_a", "top.clk_b", "2-flop"), got)   # the synchronizer module
-        self.assertIn(("top.a_cnt", "top.clk_a", "top.clk_b", "-"), got)
-        self.assertIn(("top.a_w", "top.clk_a", "top.clk_b", "-"), got)          # through assign a_w = a_q & en
-        sigs = [r["signal"] for r in rows]
-        self.assertNotIn("top.u_s.q1", sigs)   # u_s.clk is clk_b through the port: one domain
-        self.assertNotIn("top.b_s1", sigs)
-        self.assertFalse([r for r in rows if r["to_clock"] == r["from_clock"]])
-        r = [r for r in rows if r["signal"] == "top.a_cnt"][0]
-        self.assertEqual(r["read_at"], "testdata/slang/rtl_cdc/cdc.sv:60")
-
-    def test_uninit(self):
-        st = dict((r["register"], r["status"]) for r in table(self.rtlq("uninit", CDC)))
-        self.assertEqual(st.get("top.r_nr"), "not-reset")
-        self.assertEqual(st.get("top.d_q"), "no-reset")
-        self.assertEqual(st.get("top.go_meta"), "no-reset")
-        for reset in ("top.b_s1", "top.a_cnt", "top.st_q", "top.u_s.q1"):
-            self.assertNotIn(reset, st)
-
     def test_clocks(self):
         rows = table(self.rtlq("clocks", CDC))
         self.assertEqual(sorted(r["clock"] for r in rows), ["top.clk_a", "top.clk_b"])
@@ -178,10 +168,6 @@ class TestAnalyses(RtlqCase):
         tr = table(self.rtlq("fsm", "top.st_q", CDC))
         self.assertIn(("S_IDLE", "S_RUN", "go"), [(t["from"], t["to"], t["cond"]) for t in tr])
         self.assertEqual(table(self.rtlq("fsm", "top.u_s", CDC)), [])
-
-    def test_instance_filter(self):
-        rows = table(self.rtlq("uninit", "top.u_s", CDC))
-        self.assertEqual(rows, [])
 
 
 
@@ -203,18 +189,9 @@ ERRR = "testdata/slang/rtl_err"
 
 
 class TestReviewFixes(RtlqCase):
-    def test_reset_styles(self):
-        st = dict((r["register"], r["status"]) for r in table(self.rtlq("uninit", "fix", FIXR)))
-        for reg in ("fix.a1", "fix.a2", "fix.arr", "fix.a3", "fix.a4"):
-            self.assertNotIn(reg, st, reg)
-        self.assertEqual(st.get("fix.a_q"), "not-reset")
-
     def test_gated_clocks_are_their_source(self):
         clocks = [r["clock"] for r in table(self.rtlq("clocks", "fix", FIXR))]
         self.assertEqual(sorted(clocks), ["fix.clk_a", "fix.clk_b"])
-        rows = table(self.rtlq("cdc", "fix", FIXR))
-        self.assertEqual([(r["signal"], r["from_clock"], r["to_clock"]) for r in rows],
-                         [("fix.y", "fix.clk_a", "fix.clk_b")])   # through always_comb's if (a_q)
 
     def test_generate_signals(self):
         self.assertIn("g_lane[0].r", [r["signal"] for r in table(self.rtlq("signals", "fix", FIXR))])
@@ -232,19 +209,6 @@ class TestReviewFixes(RtlqCase):
     def test_dropped_design_option_note(self):
         out = self.rtlq("tree", "--cmd", "vcs -sverilog -pvalue+top.u_core.W=4 %s/pkg.sv %s/core.sv +incdir+%s/inc" % (RTL, RTL, RTL))
         self.assertIn("-pvalue+top.u_core.W=4", out)
-
-
-class TestHolds(unittest.TestCase):
-    def test_reset_branch_forms(self):
-        sys.path.insert(0, HERE)
-        import rtlq
-        h = rtlq._holds
-        cases = [("!rst_n", 0, True), ("!(!rst_n)", 0, False), ("rst_n", 0, False), ("rst", 1, True),
-                 ("rst_n == 1'b0", 0, True), ("rst_n != 0", 0, False), ("!rst_n || clr", 0, True),
-                 ("!rst_n && en", 0, None), ("rst_n && en", 0, False), ("!(rst_n) || (clr)", 0, True),
-                 ("!(!(rst_n) || (clr))", 1, None), ("!(rst_n || clr)", 1, False), ("cnt == 3", 0, None)]
-        for cond, active, want in cases:
-            self.assertIs(h(cond, "rst" if cond == "rst" else "rst_n", active), want, cond)
 
 
 if __name__ == "__main__":

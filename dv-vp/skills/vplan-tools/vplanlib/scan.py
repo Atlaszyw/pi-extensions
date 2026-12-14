@@ -6,7 +6,8 @@ Replaces scan_rtl.sh. Two modes:
 
 Engines (--engine=auto|slang|grep, default auto): with slang (rtlq from the
 dv-tools package, found by dvtools_path), the fsm, param, uninit-q and cdc classes and the survey's EXACT
-inventory come from slang's elaboration of the design; fallback, error and
+inventory come from slang's elaboration of the design (uninit-q and cdc judged
+here, in vplanlib/rtl_checks.py: rtlq only reads); fallback, error and
 timing (text and comments) and CDC waiver comments stay grep. auto falls back
 to grep with a note on stderr when slang cannot index the sources.
 """
@@ -14,6 +15,8 @@ to grep with a note on stderr when slang cannot index the sources.
 import os
 import re
 import sys
+
+from . import rtl_checks
 
 VALID_KINDS = ("fsm", "fallback", "param", "error", "uninit-q", "timing", "cdc")
 
@@ -427,7 +430,7 @@ def _slang_hits(ix, kinds):
             hits.append((loc, "param", "%s %s = %s" % (kind, leaf, _names(vals))))
     if "uninit-q" in kinds:
         by = {}
-        for reg, clk, rst, status, loc in rtlq.rows_uninit(ix):
+        for reg, clk, rst, status, loc in rtl_checks.rows_uninit(rtlq, ix):
             why = ("never assigned in the reset branch of %s" % rst if status == "not-reset"
                    else "clocked by %s, no reset event" % clk)
             by.setdefault((loc, status, why), []).append(reg)
@@ -435,7 +438,7 @@ def _slang_hits(ix, kinds):
             hits.append((loc, "uninit-q", "%s %s: %s" % (_names(regs), status, why)))
     if "cdc" in kinds:
         items = []
-        for sig, a, b, loc, sync in rtlq.rows_cdc(ix):
+        for sig, a, b, loc, sync in rtl_checks.rows_cdc(rtlq, ix):
             items.append((loc, "%s crosses %s -> %s, %s" % (
                 sig, a, b, "2-flop synchronizer" if sync == "2-flop" else "no synchronizer")))
         hits += [(loc, "cdc", "; ".join(t)) for loc, t in _group(items) if loc]

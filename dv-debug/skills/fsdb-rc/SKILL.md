@@ -10,10 +10,9 @@ text output: no FSDB, no license, no Verdi. Open the result with `verdi -ssf <F>
 
 ## Inputs
 
-Through the dv-tools MCP tools nothing needs a tee: every `fsdb_errors`, `fsdb_timeline`,
-`fsdb_value`, `fsdb_sample` and `fsdb_changes` result is saved (its last line is `# saved: <file>`),
-and `fsdb_rc` reads the ones saved from its `cwd` when `timeline`, `errors` and `seen` are not
-given; its first line, `# inputs (saved): …`, names them. Pass them yourself only to leave one
+Through the dv-tools MCP tools nothing needs a tee: every `fsdb_timeline`, `fsdb_value`,
+`fsdb_sample` and `fsdb_changes` result is saved (its last line is `# saved: <file>`), and
+`fsdb_rc` reads the ones saved from its `cwd` when `timeline` and `seen` are not given; its first line, `# inputs (saved): …`, names them. Pass them yourself only to leave one
 out, e.g. a timeline of another failure checked from the same directory.
 
 The tools are the dv-tools package's: install it (in pi, `pi install <repo>/dv-tools` puts its MCP
@@ -23,7 +22,6 @@ From a shell, tee them while you debug:
 
 ```bash
 cd <dir>; Q=fsdbq; R=fsdbrc; O=~/fsdbq_out/$(basename $PWD); mkdir -p $O
-$Q errors run.log | tee $O/err.tsv                                  # the ERROR group
 $Q timeline novas.fsdb <sig> @<T>-1ps --clk tb_top.clk | tee $O/tl.tsv  # stages, clock, FSDB path
 $Q value novas.fsdb <signals> @<t> | tee -a $O/ev.tsv               # names you checked, with widths
 ```
@@ -34,14 +32,14 @@ $Q value novas.fsdb <signals> @<t> | tee -a $O/ev.tsv               # names you 
 session's output directory) and each `--note WHERE TEXT` is a `note` item `{where, text}`:
 
 ```
-fsdb_rc cwd=<dir> group=[EVIDENCE=<signals you queried that the timeline lacks>] marker=[<T>:first_error, <divergence produced>:divergence] color=[purple=<handshake signals>, green=<data>, yellow=<control>] note=[{where: <T>, text: <what the checker saw>}, {where: <produced>@<divergence signal>, text: <what went wrong there>}]
+fsdb_rc cwd=<dir> group=[ERROR=<the signals the first error is about>, EVIDENCE=<signals you queried that the timeline lacks>] marker=[<T>:first_error, <divergence produced>:divergence] color=[purple=<handshake signals>, green=<data>, yellow=<control>] note=[{where: <T>, text: <what the checker saw>}, {where: <produced>@<divergence signal>, text: <what went wrong there>}]
 ```
 
 The same from a shell, with the tee'd files:
 
 ```bash
-$R --timeline $O/tl.tsv --errors $O/err.tsv --seen $O/ev.tsv -o $O/signal.rc \
-  --group EVIDENCE=<signals you queried that the timeline lacks> \
+$R --timeline $O/tl.tsv --seen $O/ev.tsv -o $O/signal.rc \
+  --group ERROR=<the signals the first error is about> --group EVIDENCE=<signals you queried that the timeline lacks> \
   --marker <T>:first_error --marker <divergence produced>:divergence \
   --color purple=<handshake signals> --color green=<data> --color yellow=<control> \
   --note '<T>' '<what the checker saw>' --note '<produced>@<divergence signal>' '<what went wrong there>'
@@ -50,10 +48,10 @@ $R --timeline $O/tl.tsv --errors $O/err.tsv --seen $O/ev.tsv -o $O/signal.rc \
 - `--timeline` (repeatable): tee'd `fsdbq timeline` output; its `# fsdb …` and `# at … period …`
   lines give the FSDB, time unit, clock and period, its `loc` column the ROOT CAUSE group's name.
   A TSV from an older fsdbq (no `# fsdb` line) exits 1: rerun the timeline.
-- `--errors`: tee'd `fsdbq errors` output; row 1 and its signals make the ERROR group.
 - `--seen` (repeatable): tee'd `value`/`sample` output, or `changes` of several signals (a one-signal
   `changes` table names no signal); it proves names exist and gives widths.
-- `--group NAME=s1,s2`, `--rst SIG`: names written as given. `--marker T:LABEL`: at most 3;
+- `--group NAME=s1,s2`, `--rst SIG`: names written as given. fsdbrc reads no log: the first
+  error is `--marker <T>:first_error`, the signals it is about an `ERROR` group. `--marker T:LABEL`: at most 3;
   `first_error` and `divergence` are special (a `divergence` marker equal to a row's `produced` adds
   the DIVERGENCE and ROOT CAUSE groups). At most 40 signals.
 - Times as fsdbq prints them, with a unit (`2095000ps`, `2085000ps-1ps`); no `cyc` (no clock edges here).
@@ -62,7 +60,7 @@ $R --timeline $O/tl.tsv --errors $O/err.tsv --seen $O/ev.tsv -o $O/signal.rc \
 or `T1..T2` (box over the range), then `@SIG` (row under that signal), `@GROUP` (group-name prefix:
 row at its end) or nothing (top `BUG STORY` group). TEXT: one short ASCII sentence.
 
-`--color COLOR=s1,s2` colors signals already in the rc: timeline rows and `--group`/`--errors` lists.
+`--color COLOR=s1,s2` colors signals already in the rc: timeline rows and `--group` lists.
 Any other signal exits 1: add it to a `--group` first. Convention: `purple` =
 handshake (valid/ready, req/ack, gnt), `green` = data/payload on the chain, `yellow` = control and
 state (FSM state, counters, pointers, flags). Red marks DIVERGENCE and orange the notes: do not use them.
@@ -72,7 +70,7 @@ state (FSM state, counters, pointers, flags). Red marks DIVERGENCE and orange th
 ```
 rc	/home/…/fsdbq_out/case_x/signal.rc
 fsdb	/home/…/case_x/novas.fsdb
-groups	5	CLK_RST | ERROR SCB @2095000ps | STAGE 1 tb_top.dut | >> DIVERGENCE stage 1 | ROOT CAUSE rob.sv:41
+groups	6	CLK_RST | STAGE 1 tb_top.dut | >> DIVERGENCE stage 1 | ROOT CAUSE rob.sv:41 | ERROR | EVIDENCE
 signals	21
 markers	first_error@2095000ps divergence@1925000ps
 notes	3

@@ -48,7 +48,6 @@ from fsdbq_core import (  # noqa: F401
     When,
     emit,
     fmt_comp,
-    fmt_fs,
     fmt_val,
     has_x,
     none_in,
@@ -657,51 +656,6 @@ def cmd_last_activity(f, clk, a):
         ([n] + rel.tcells(t) + [fmt_val(v, a.radix)] for t, n, v in found),
         a.max,
     )
-
-
-def cmd_hs(f, clk, a):
-    _need_clk(f, a, [a.valid])
-    clock = _edges(f, a)
-    valid, ready = (open_sig(f, n) for n in (a.valid, a.ready))
-    anchor, b, e = core.times(f, clk, a, clock)
-    rel = core.window_rel(clk, a, anchor, clock, b, e)
-    pr = Prober()
-    xfer = []
-    best = (0, None, None)  # (cycles, begin, end)
-    run_n, run_b = 0, None
-    last_pending = 0
-    try:
-        for t in clock.rising(b, e):
-            v = pr.at(valid, t - 1) == "1"
-            r = pr.at(ready, t - 1) == "1"
-            last_pending = int(v and not r)
-            if v and r:
-                xfer.append(t)
-            if v and not r:
-                if run_n == 0:
-                    run_b = t
-                run_n += 1
-                if run_n > best[0]:
-                    best = (run_n, run_b, t)
-            else:
-                run_n = 0
-    finally:
-        pr.close()
-
-    def tt(t):
-        return rel.tcells(t)
-
-    rows = [
-        ["transfers", len(xfer)],
-        ["first_transfer"] + tt(xfer[0] if xfer else None),
-        ["last_transfer"] + tt(xfer[-1] if xfer else None),
-        ["longest_stall_cycles", best[0]],
-        ["longest_stall_begin"] + tt(best[1]),
-        ["longest_stall_end"] + tt(best[2]),
-        ["pending_at_end", last_pending],
-    ]
-    for r in rows:
-        sys.stdout.write("\t".join(str(c) for c in r) + "\n")
 
 
 # ---------------------------------------------------------------- KDB trace
@@ -1637,238 +1591,8 @@ def cmd_fanin(f, clk, a):
 
 # ---------------------------------------------------------------- main
 
-# ---------------------------------------------------------------- errors
-
-# log times: bare numbers are ps; $timeformat stamps carry a unit and decimals
-_T = r"(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|s)?"
-_RE_UVM = re.compile(
-    r"^(?:#\s*)?(UVM_ERROR|UVM_FATAL) (?:(\S+)\((\d+)\) )?@\s*"
-    + _T
-    + r"\s*: (\S+) \[([^\]]+)\] ?(.*)$"
-)
-_RE_UVM_ANY = re.compile(r"^(?:#\s*)?UVM_(ERROR|FATAL)\b")
-_RE_UVM_SUMMARY = re.compile(r"^(?:#\s*)?UVM_(ERROR|FATAL)\s*:\s*\d+\s*$")
-_RE_IDENT = re.compile(r"(?<![\w.$])[A-Za-z_]\w*(?![\w(])")
-_SV_WORDS = frozenset(
-    """iff throughout within intersect first_match and or not
-    if else posedge negedge disable inside dist""".split()
-)
-_RE_HIER = re.compile(r"\b[A-Za-z_]\w*(?:\.\w+)+")
-_RE_SVA = re.compile(
-    r'^"(\S+)", (\d+): (\S+): started at ' + _T + r" failed at " + _T + r"\s*$"
-)
-_RE_OFF = re.compile(r"^\s*Offending '(.*)'\s*$")
-# a virtual-interface handle in checker source: vif.x, m_vif.x, cfg.vif.cb.x
-_RE_VIF = re.compile(r"\b\w*vif((?:\.\w+)+)")
-_RE_KV = re.compile(r"(\w+)=(\S+)")
-
-
-def _tb_names(a):
-    """(vif scope + '.', dut instance) from --tb/--vif/--dut."""
-    tb = getattr(a, "tb", None) or "tb_top"
-    vif = getattr(a, "vif", None) or tb + ".vif"
-    dut = getattr(a, "dut", None) or tb + ".dut"
-    return vif + ".", dut
-
-
-def _vif_members(chain):
-    """'.cb.out_data' -> ['cb.out_data', 'out_data'] (clocking block or not)."""
-    parts = chain.strip(".").split(".")
-    out = [".".join(parts)]
-    if len(parts) > 1:
-        out.append(parts[-1])
-    return out
-
-
-def _log_fs(num, unit):
-    """Log time stamp -> femtoseconds (no unit: ps, VCS's default print)."""
-    return int(round(float(num) * _UNIT_FS[unit or "ps"]))
-
-
-def _log_text(fs, clk):
-    """Femtoseconds -> '245000ps': in the FSDB's unit, or ps without an FSDB."""
-    if clk is not None:
-        return clk.fmt(int(round(fs / clk.unit_fs)))
-    return fmt_fs(fs)
-
-
-def _log_time(fs, clk):
-    """Femtoseconds -> FSDB ticks, or ps (int when whole) without an FSDB."""
-    if clk is not None:
-        return int(round(fs / clk.unit_fs))
-    return fs // 1000 if fs % 1000 == 0 else fs / 1000.0
-
-
-def parse_log(lines, clk=None, unparsed=None):
-    """run.log lines -> list of error dicts (UVM_ERROR/UVM_FATAL/SVA); "time"
-    is in FSDB ticks (ps without clk), "fs" in femtoseconds. The UVM_ERROR
-    [SVA] line the simulator prints right after an SVA failure is not a
-    separate row; its message becomes the SVA row's message. UVM_ERROR /
-    UVM_FATAL lines that match no format are appended to `unparsed`."""
-    errs = []
-    i = 0
-    while i < len(lines):
-        ln = lines[i].rstrip("\n")
-        m = _RE_SVA.match(ln)
-        if m:
-            off = ""
-            if i + 1 < len(lines):
-                mo = _RE_OFF.match(lines[i + 1].rstrip("\n"))
-                if mo:
-                    off = mo.group(1)
-                    i += 1
-            fail = _log_fs(m.group(6), m.group(7))
-            fields = ["started=%s" % _log_text(_log_fs(m.group(4), m.group(5)), clk)]
-            if off:
-                fields.append("offending=%s" % off)
-            errs.append(
-                {
-                    "time": _log_time(fail, clk),
-                    "fs": fail,
-                    "sev": "SVA",
-                    "id": m.group(3),
-                    "comp": "-",
-                    "file": m.group(1),
-                    "line": int(m.group(2)),
-                    "fields": " ".join(fields),
-                    "kv": {},
-                    "off": off,
-                    "msg": "",
-                }
-            )
-            if i + 1 < len(lines):
-                mu = _RE_UVM.match(lines[i + 1].rstrip("\n"))
-                if (
-                    mu
-                    and mu.group(7) == "SVA"
-                    and _log_fs(mu.group(4), mu.group(5)) == fail
-                ):
-                    errs[-1]["msg"] = mu.group(8)
-                    i += 1
-            i += 1
-            continue
-        m = _RE_UVM.match(ln)
-        if m:
-            msg = m.group(8)
-            kv = collections.OrderedDict()
-            mn = re.search(r"#(\d+)", msg)
-            if mn:
-                kv["n"] = mn.group(1)
-            for k, v in _RE_KV.findall(msg):
-                kv[k] = v
-            fs = _log_fs(m.group(4), m.group(5))
-            errs.append(
-                {
-                    "time": _log_time(fs, clk),
-                    "fs": fs,
-                    "sev": m.group(1),
-                    "id": m.group(7),
-                    "comp": m.group(6),
-                    "file": m.group(2),
-                    "line": int(m.group(3)) if m.group(3) else 0,
-                    "msg": msg,
-                    "fields": " ".join("%s=%s" % kv_ for kv_ in kv.items()),
-                    "kv": kv,
-                    "off": "",
-                }
-            )
-        elif (
-            unparsed is not None
-            and _RE_UVM_ANY.match(ln)
-            and not _RE_UVM_SUMMARY.match(ln)
-        ):
-            unparsed.append(ln)
-        i += 1
-    return errs
-
-
-def _dut_map(f, a):
-    """(HighConn FullName -> LowConn FullName for the ports of tb_top.dut,
-    the engine that gave it) from the design database (S1); ({}, None) when
-    no database or no such instance."""
-    try:
-        d = load_design(a, f)
-    except QError:
-        return {}, None
-    return d.ports(_tb_names(a)[1]), d.engine
-
-
-def _map_signals(f, clk, a, err, logdir):
-    """[(vif_signal, fsdb_path, dut_signal, via, dut_via)] for one error."""
-    _VIF, _DUT = _tb_names(a)
-    found = collections.OrderedDict()  # fsdb path -> (vif name or "-", via)
-    scope_only = set()  # resolved in the checker scope only
-
-    def add(path, vif, via):
-        if path not in found and resolve_sig(f, path) is not None:
-            found[path] = (vif, via)
-
-    if err["file"]:
-        try:
-            with open(os.path.join(logdir, err["file"])) as fh:
-                sl = fh.read().split("\n")
-            for ln in sl[max(0, err["line"] - 6) : err["line"]]:
-                for chain in _RE_VIF.findall(ln):
-                    for n in _vif_members(chain):
-                        add(_VIF + n, n, "src")
-        except (IOError, OSError):
-            pass
-    for n in _RE_HIER.findall(err["off"]):
-        if n.startswith(_VIF):
-            add(n, n[len(_VIF) :], "src")
-        elif _RE_VIF.match(n):
-            for v in _vif_members(_RE_VIF.match(n).group(1)):
-                add(_VIF + v, v, "src")
-        else:
-            add(n, "-", "src")
-    if err["sev"] == "SVA" and "." in err["id"]:
-        # unqualified names resolve in the assertion scope, then in the
-        # instance the checker is bound into
-        ascope = err["id"].rsplit(".", 1)[0]
-        parent = ascope.rsplit(".", 1)[0] if "." in ascope else None
-        rest = _RE_HIER.sub(" ", err["off"])
-        for n in _RE_IDENT.findall(rest):
-            if n in _SV_WORDS:
-                continue
-            ppath = "%s.%s" % (parent, n) if parent else None
-            if ppath and resolve_sig(f, ppath) is not None:
-                add(ppath, "-", "src")
-            elif resolve_sig(f, "%s.%s" % (ascope, n)) is not None:
-                add("%s.%s" % (ascope, n), "-", "src")
-                scope_only.add("%s.%s" % (ascope, n))
-    for k in err["kv"]:
-        add(_VIF + k, k, "name")
-    got = err["kv"].get("got")
-    if got and re.match(r"^[0-9a-fA-F]+$", got):
-        want = int(got, 16)
-        t = int(round(err["fs"] / clk.unit_fs)) - 1
-        vsc = f.scope_by_name(_VIF[:-1])
-        for s in scope_sigs(f, vsc, 0) if vsc is not None else []:
-            if s.hdl.range_size() <= 1 or s.name in found:
-                continue
-            v = to_int(value_at(s, max(t, 0)))
-            if v is not None and v == want:
-                found[s.name] = (s.name[len(_VIF) :], "value")
-    dmap, engine = _dut_map(f, a)
-    rows = []
-    for path, (vif, via) in found.items():
-        dut, dvia = dmap.get(path), engine
-        if dut is None:
-            dut, dvia = None, "name"
-            if path in scope_only:
-                dut = None
-            elif path.startswith(_DUT + "."):
-                dut = path
-            elif vif != "-":
-                dut = _DUT + "." + vif
-            if dut is None or resolve_sig(f, dut) is None:
-                dut, dvia = "-", "-"
-        rows.append((vif, path, dut, via, dvia))
-    return rows
-
-
 def _slang_only(a, f, what):
-    """The slang design: sva and state read what only slang's index has."""
+    """The slang design: sva reads what only slang's index has."""
     d = load_design(a, f)
     if not isinstance(d, SlangDesign):
         raise QError(EXIT_NO_DEP, "%s needs slang's index (the KDB has no %s)" % (a.cmd, what))
@@ -1903,95 +1627,6 @@ def cmd_sva(f, clk, a):
         a.b, a.e = "-8cyc", "+1cyc"
     a.sigs, a.post, a.when = sigs, False, None
     cmd_sample(f, clk, a)
-
-
-def cmd_state(f, clk, a):
-    root = open_scope(f, a.scope)
-    ix = _slang_only(a, f, "state machines").ix
-    cs = _edges(f, a)
-    end = core.times(f, clk, a, cs).anchor if a.at else f.max_time()
-    core.anchor_comment(clk, end, a)
-    pre = a.scope + "."
-    found = []
-    for n in sorted(x for x in ix.names if x.startswith(pre)):
-        kind = _state_kind(ix, n)
-        s = resolve_sig(f, n) if kind else None
-        if s is None:
-            continue
-        vct = s.hdl.create_vct()
-        try:
-            if vct.goto_time(end):
-                found.append((n, kind, vct.time(), s.read(vct)))
-        finally:
-            vct.release()
-    order = {"fsm": 0, "pointer": 1, "counter": 2}
-    found.sort(key=lambda x: (order[x[1]], x[0]))
-    rel = core.Rel(clk, a, end, cs, min([x[2] for x in found] + [end]), end)
-    emit(
-        ["signal", "kind"] + rel.cols("last_change") + ["value"],
-        ([n, k] + rel.tcells(t) + [fmt_val(v, a.radix)] for n, k, t, v in found),
-        a.max,
-    )
-
-
-def _state_kind(ix, n):
-    return ix.state_kind(n)
-
-def cmd_errors(f, clk, a):
-    base = os.environ.get("FSDBQ_CWD", os.getcwd())
-    log = os.path.join(base, a.log)
-    if not os.path.isfile(log):
-        raise QError(EXIT_USAGE, "no such log: %s" % log)
-    unparsed = []
-    with open(log, errors="replace") as fh:
-        errs = parse_log(fh.readlines(), clk, unparsed)
-    w = sys.stdout.write
-    if f is not None:
-        fsdb_comment(f, clk, os.path.join(base, a.fsdb))
-    if clk is None:
-        core.note("no FSDB, log times assumed in ps")
-    if unparsed:
-        core.note(
-            "%d UVM_ERROR/FATAL lines not parsed (first: %s)"
-            % (len(unparsed), unparsed[0].strip())
-        )
-
-    def show(e):
-        """R1: in the FSDB's unit, or (no FSDB) the log's stamp in ps/fs."""
-        return clk.fmt(e["time"]) if clk is not None else fmt_fs(e["fs"])
-
-    emit(
-        ["row", "time", "sev", "id", "component", "checker", "fields", "message"],
-        (
-            [
-                n,
-                show(e),
-                e["sev"],
-                e["id"],
-                e["comp"],
-                "%s:%d" % (e["file"], e["line"]) if e["file"] else "-",
-                e["fields"],
-                e["msg"],
-            ]
-            for n, e in enumerate(errs[: a.first], 1)
-        ),
-        0,
-    )
-    w("\n")
-    ids = collections.OrderedDict()
-    for e in errs:
-        ids.setdefault(e["id"], []).append(e)
-    emit(
-        ["id", "count", "first", "last"],
-        (
-            [k, len(es), show(min(es, key=lambda x: x["fs"])), show(max(es, key=lambda x: x["fs"]))]
-            for k, es in ids.items()
-        ),
-        0,
-    )
-    w("\n")
-    rows = _map_signals(f, clk, a, errs[0], os.path.dirname(log)) if f is not None and errs else []
-    emit(["vif_signal", "fsdb_path", "dut_signal", "via", "dut_via"], rows, 0)
 
 
 # ---------------------------------------------------------------- rc (moved to fsdbrc)
@@ -2114,16 +1749,13 @@ CMDS = {
     "find": cmd_find,
     "xscan": cmd_xscan,
     "last-activity": cmd_last_activity,
-    "hs": cmd_hs,
     "drivers": cmd_drivers,
     "loads": cmd_loads,
     "fanin": cmd_fanin,
     "xtrace": cmd_xtrace,
     "path": cmd_path,
     "timeline": cmd_timeline,
-    "errors": cmd_errors,
     "sva": cmd_sva,
-    "state": cmd_state,
 }
 
 
@@ -2180,22 +1812,6 @@ def _run(argv, sess):
     for opt in core.ignored(a):
         core.note("%s ignores %s" % (a.cmd, opt))
     base = os.environ.get("FSDBQ_CWD", os.getcwd())
-    if getattr(a, "log_tool", False):
-        # log tool: the FSDB is optional
-        given = a.fsdb
-        cand = a.fsdb or os.path.join(os.path.dirname(a.log), "novas.fsdb")
-        a.fsdb = cand
-        f = None
-        if os.path.isfile(os.path.join(base, cand)):
-            if not sess.start():
-                raise QError(EXIT_ENV, "cannot start NPI (license or VERDI_HOME?)")
-            f = sess.fsdb(os.path.join(base, cand))
-            if f is None:
-                core.note("cannot open FSDB %s; signal block left empty" % cand)
-        elif given:
-            raise QError(EXIT_USAGE, "no such FSDB: %s" % given)
-        fn(f, Clock(f.scale_unit()) if f is not None else None, a)
-        return 0
     path = os.path.join(base, a.fsdb)
     if not os.path.isfile(path):
         raise QError(EXIT_USAGE, "no such FSDB: %s" % path)

@@ -153,8 +153,11 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 51)
+        self.assertEqual(len(tools), 46)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
+        for gone in ("fsdb_hs", "fsdb_errors", "fsdb_state", "rtl_cdc", "rtl_uninit"):  # scenario analyses
+            self.assertNotIn(gone, tools)
+        self.assertNotIn("errors", tools["fsdb_rc"]["inputSchema"]["properties"])
         # fsdbq's exit meanings are fsdbq_core's (2-4; 1 says "call" for a tool call)
         core = load("fsdbq_core", os.path.join(SKILLS, "fsdb-tool", "fsdbq_core.py"))
         for code, what, _ in core.EXIT_DOC:
@@ -225,11 +228,10 @@ class ServerTest(unittest.TestCase):
         tl = call("fsdb_timeline", {"fsdb": "F", "signal": "tb.q", "at": "100ns"})
         ev1 = call("fsdb_value", {"fsdb": "F", "signals": ["tb.a"], "at": "90ns"})
         ev2 = call("fsdb_sample", {"fsdb": "F", "signals": ["tb.b"], "clk": "tb.clk"})
-        er = call("fsdb_errors", {"log": "run.log"})
         call("fsdb_drivers", {"fsdb": "F", "signals": ["tb.a"]})  # not an fsdbrc input
         call("fsdb_value", {"fsdb": "F", "signals": ["tb.z"], "at": "1ns"}, cwd=self.tmp)  # another case
         saved = {}
-        for name, r in (("tl", tl), ("ev1", ev1), ("ev2", ev2), ("er", er)):
+        for name, r in (("tl", tl), ("ev1", ev1), ("ev2", ev2)):
             last = text(r).splitlines()[-1]
             self.assertTrue(last.startswith("# saved: "), text(r))
             saved[name] = last[len("# saved: "):]
@@ -241,10 +243,10 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(text(rc).startswith("# inputs (saved): timeline "), text(rc))
         out = os.path.join(self.tmp, "out", "signal.rc")
         self.assertEqual(words(rc)["argv"], [
-            "--timeline=" + saved["tl"], "--errors=" + saved["er"], "--seen=" + saved["ev1"],
+            "--timeline=" + saved["tl"], "--seen=" + saved["ev1"],
             "--seen=" + saved["ev2"], "--group=EVIDENCE=tb.a", "--note", "55ns", "story", "-o=" + out])
         given = self.c.call("fsdb_rc", {"timeline": ["mine.tsv"], "out": "x.rc", "cwd": self.work})
-        self.assertEqual(words(given)["argv"], ["--timeline=mine.tsv", "--errors=" + saved["er"],
+        self.assertEqual(words(given)["argv"], ["--timeline=mine.tsv",
                                                 "--seen=" + saved["ev1"], "--seen=" + saved["ev2"], "-o=x.rc"])
 
     def test_tool_failure(self):
@@ -503,7 +505,7 @@ class TestPackaging(unittest.TestCase):
         self.assertEqual(out(env), os.path.join(new, "fsdbq"))
 
 
-RTL_CMDS = ("tree", "ports", "params", "signals", "procs", "drivers", "loads", "depends", "fsm", "clocks", "cdc", "uninit")
+RTL_CMDS = ("tree", "ports", "params", "signals", "procs", "drivers", "loads", "depends", "fsm", "clocks")
 FSDBQ_DIR = os.path.join(PKG, "fsdb-tool")
 
 
@@ -518,7 +520,7 @@ class TestRtlTools(unittest.TestCase):
 
     def test_tool_count(self):
         tools = mcp.build_tools()
-        self.assertEqual(len(tools), 51)
+        self.assertEqual(len(tools), 46)
         self.assertEqual(sorted(n for n in tools if n.startswith("rtl_")), sorted("rtl_" + c for c in RTL_CMDS))
         self.assertEqual(tools["rtl_depends"].spec()["inputSchema"]["required"], ["signal", "from_signal"])
 

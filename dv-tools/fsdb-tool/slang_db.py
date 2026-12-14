@@ -27,7 +27,7 @@ def _here(name):
 COMPAT = _here("vcs-compat.f")
 # Bump when index_from_ast changes what it records: cached indexes of an older
 # format are rebuilt.
-FORMAT = 13
+FORMAT = 14
 
 
 def find_slang():
@@ -305,7 +305,6 @@ class Index(object):
         self._asserts = []    # labeled concurrent assertions (dicts, see assertion())
         self._cps = {}        # "file:line|name" -> coverpoint dict
         self._fsm = {}        # state register -> {"reset", "states", "trans"}
-        self._idx = set()     # signals used inside a select: as an array index or a slice bound
         self._cond_at = {}    # if/case/while file:line -> [enclosing conditions, its own condition, oks]
         self._conds_ok = {}   # statement file:line -> per enclosing condition: it reads only signals
                               # of the instance (no function argument, no block local)
@@ -614,30 +613,6 @@ class Index(object):
                 return False
         return True
 
-    def state_kind(self, name):
-        """fsm (a case selects on it and sets it, or its next state), pointer
-        (a counter used as an index), counter (a clocked register that adds to
-        or subtracts from itself), or None."""
-        n = self.known(name) or base(name)
-        if n in self._fsm:
-            return "fsm"
-        if not self.clock(n):
-            return None
-        leaf = re.escape(n.rsplit(".", 1)[-1])
-        for r in self._drv.get(n, ()):
-            if r[0] != "data" or n not in [base(x) for x in r[3].split(",") if x]:
-                continue
-            text = r[2]
-            rhs = re.split(r"<=|(?<![=!<>])=(?!=)", text, maxsplit=1)[-1]
-            if (re.search(r"\b%s\b(\s*\[[^\]]*\])*\s*[-+](?![-+=])" % leaf, rhs)
-                    or re.search(r"\b%s\b\s*(\+\+|--|[-+]=)" % leaf, text)):
-                return "pointer" if self.is_index(n) else "counter"
-        return None
-
-    def is_index(self, name):
-        """name is used inside a select somewhere (mem[wp], arr[rd_ptr[1:0]])."""
-        return (self.known(name) or base(name)) in self._idx
-
     def conditions(self, loc):
         """What must hold for the statement at loc to run: the enclosing
         conditions, outermost first ('!(c)' in an else, 'sel == L' in a case
@@ -662,7 +637,7 @@ class Index(object):
                 "dims": self._dims, "params": self._params,
                 "pruned_in": sorted(list(x) for x in self._pruned_in),
                 "const": self._const, "conds": self._conds,
-                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm, "idx": sorted(self._idx),
+                "asserts": self._asserts, "cps": self._cps, "fsm": self._fsm,
                 "cond_at": self._cond_at, "conds_ok": self._conds_ok, "amb": sorted(self._amb),
                 "opaque": sorted(self._opaque), "callargs": sorted(self._callargs),
                 "decl": self._decl, "inst": self._inst, "tops": self._tops, "plist": self._plist,
@@ -691,7 +666,6 @@ class Index(object):
         ix._asserts = [dict(a, clock=tuple(a["clock"]) if a["clock"] else None) for a in d["asserts"]]
         ix._cps = d["cps"]
         ix._fsm = d["fsm"]
-        ix._idx = set(d["idx"])
         ix._cond_at = d["cond_at"]
         ix._conds_ok = d["conds_ok"]
         ix._amb = set(d["amb"])
@@ -887,7 +861,6 @@ class _Builder(object):
             while isinstance(b, dict) and b.get("kind") in _SEL:
                 tmp = []
                 self.reads([b.get("selector"), b.get("left"), b.get("right")], tmp, tmp)
-                self.ix._idx.update(base(x) for x in tmp)
                 side.extend(x for x in tmp if x not in side)
                 b = b.get("value")
             if isinstance(b, dict) and b.get("kind") in ("NamedValue", "HierarchicalValue") and self.sym(b):
@@ -943,7 +916,6 @@ class _Builder(object):
         elif k in _SEL:
             tmp = []
             self.reads([e.get("selector"), e.get("left"), e.get("right")], tmp, tmp)
-            self.ix._idx.update(base(x) for x in tmp)
             side.extend(x for x in tmp if x not in side)
             self.targets(e.get("value"), out, side)
         elif k == "MemberAccess":

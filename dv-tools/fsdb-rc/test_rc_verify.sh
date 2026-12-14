@@ -66,9 +66,8 @@ sleep 1
 if [ -n "$CASES" ]; then
   cd $CASES/case_2d8 || exit 1
   $Q timeline novas.fsdb tb_top.dut.out_data @2094999ps --clk tb_top.clk > $OUT/soc.tsv 2>/dev/null
-  $Q errors run.log > $OUT/err.tsv 2>/dev/null
   $Q value novas.fsdb tb_top.dut.u_rob.rd_slot @2095000ps > $OUT/sev.tsv 2>/dev/null
-  $R --timeline $OUT/soc.tsv --errors $OUT/err.tsv --seen $OUT/sev.tsv --rst tb_top.dut.rst_n \
+  $R --timeline $OUT/soc.tsv --seen $OUT/sev.tsv --rst tb_top.dut.rst_n \
      --marker 2095ns:first_error -o $OUT/soc.rc >/dev/null 2>&1
   expect_row "2d8 rc resolves" $'unresolved\t(none)' $V $OUT/soc.rc novas.fsdb
   grep -qE '^addSignal .*/rob_data\[[0-9]+\]$' $OUT/soc.rc && pass || fail "2d8 array element without a range"

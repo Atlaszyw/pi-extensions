@@ -1,6 +1,6 @@
 ---
 name: fsdb-tool
-description: Use when you need signal values, transitions, clock-by-clock tables, valid/ready handshake statistics, X/Z sources, or the RTL statement (file:line) that drives a signal, from an FSDB waveform — instead of fsdb2vcd, fsdbreport, or writing a VCD parser.
+description: Use when you need signal values, transitions, clock-by-clock tables, X/Z sources, or the RTL statement (file:line) that drives a signal, from an FSDB waveform — instead of fsdb2vcd, fsdbreport, or writing a VCD parser.
 ---
 
 # fsdb-tool (`fsdbq`)
@@ -62,8 +62,8 @@ full signal paths, numbers, `== != && || ! ( )` — not `and`/`or`/`not`, and an
 With `@T`, output starts with `# at <T>` (`clk C` added with `--clk`) and each time column is followed
 by `rel`: the rising edges of `--clk` from T (`-9cyc`, `0cyc`, `+3cyc`; an event between two edges
 counts to the earlier edge), or without `--clk` the time difference (`-90000ps`, which pastes as
-`<T>-90000ps`). `--rel cyc|time|none` chooses. Window commands (`changes` `find` `sample` `fanin`
-`hs`) take `@T` for this column only (`# note:` says so unless `-b`/`-e` is relative);
+`<T>-90000ps`). `--rel cyc|time|none` chooses. Window commands (`changes` `find` `sample` `fanin`)
+take `@T` for this column only (`# note:` says so unless `-b`/`-e` is relative);
 `last-activity` measures from the end of the dump unless `@T` is given.
 
 ## Question → subcommand
@@ -79,18 +79,16 @@ Every FSDB command takes `--max --bin --clk @T/--at -b -e --rel --kdb`; one it d
 | Clock-by-clock table | `sample F --clk tb_top.clk sigA sigB -b 1us -e 2us` |
 | Only cycles where a handshake fired | `sample F --clk tb_top.clk --when 'tb_top.dut.v && tb_top.dut.r' sigs...` |
 | First time sig == value / has X | `find F sig --eq "16'h1a2b"` / `find F sig --x` (`--all` for every hit) |
-| Valid/ready throughput, longest stall, stuck at end? | `hs F --clk C --valid V --ready R` |
+| Cycles where valid waited for ready (stalls) | `sample F --clk C --when 'V && !R' V R` |
 | Which signals stopped changing first (hang) | `last-activity F tb_top.dut.u_core` (`--depth N`, `--recursive` for all levels) |
 | Which signals are X at t, oldest first | `xscan F tb_top.dut @T` |
 | Which RTL line drives sig (file:line) | `drivers F sig` (several: `drivers F sigA sigB`) |
 | Which RTL lines read sig | `loads F sig` |
 | Which signals drive sig, and how each changed in a window | `fanin F sig -b 1us -e 2us` |
 | Follow an X back to its source, and why it holds X | `xtrace F sig @T` (`--depth N`, default 20); the `cause` column of the SOURCE row: `no-driver`, `tied <const>`, `tb-driven`, `multi-driver`, `no-reset` |
-| Errors in run.log, their counts, and the DUT signals they name | `errors run.log` (`--vif`/`--dut` if not `tb_top.vif`/`tb_top.dut`; `\| tee $O/err.tsv` for fsdbrc) |
 | Static register path upstream of sig (stage = register count) | `path F sig` (`--to SIG` for the count) |
 | One chain of the value at t: per stage value, produced, inputs, cycles | `timeline F sig @T --clk C` (`--follow X`, `--stop X`) |
-| An assertion that failed: its clock, disable iff, property and every signal it reads, sampled | `sva F tb_top.a_out_hold @T` (the `id` of an `errors` SVA row, or a unique suffix; window `-8cyc`..`+1cyc`) |
-| What a hang is stuck in: state machines, counters, pointers under a scope | `state F tb_top.dut @T` (columns `signal kind last_change rel value`; `kind` `fsm`/`pointer`/`counter`) |
+| An assertion that failed: its clock, disable iff, property and every signal it reads, sampled | `sva F tb_top.a_out_hold @T` (the full name from the failure line in run.log, or a unique suffix; window `-8cyc`..`+1cyc`) |
 | Verdi signal.rc view of the session | the fsdb-rc skill (`fsdbrc`, no license, no Verdi) |
 | Value of a class variable (UVM component member, transaction field) | the fsdb-class-objects skill (`obj_*` tools / `objq`, no license) |
 
@@ -132,18 +130,17 @@ row per signal is its value at `-b`. An array read lists its index and every ele
 level further, run `fanin` on a driver. For a register, the value written at edge t comes from
 the driver rows *before* t, not from driver rows stamped t (those feed the next edge).
 
-`--clk` may be left out of `timeline`, `sample` and `hs`: fsdbq takes the clock of the signal's register
+`--clk` may be left out of `timeline` and `sample`: fsdbq takes the clock of the signal's register
 (of the nearest register upstream for logic) from the design and says so,
 `# note: --clk <clk> (the clock of <register>)`; without a design (or with the KDB) it
 stays a usage error. A name that is not in the FSDB (exit 2) gets
 `# note: <name> is in the design but not in the FSDB …` (not dumped) or
-`# note: <name> is a parameter: <value>`. `sva`, `state` and the `cause` column need slang's
-index (with `FSDBQ_ENGINE=kdb`, `sva`/`state` exit 3 and `cause` is `-`).
+`# note: <name> is a parameter: <value>`. `sva` and the `cause` column need slang's
+index (with `FSDBQ_ENGINE=kdb`, `sva` exits 3 and `cause` is `-`).
 
 No FSDB yet, only RTL? `rtlq` (MCP `rtl_*`; reference `$DV_TOOLS/fsdb-tool/rtlq.md`) asks
 slang the same driver/load questions, plus the instance tree, ports, parameters, signal widths,
-state machines, clock domains, crossings and registers without a reset, from RTL files, a
-directory, a filelist or a compile command.
+state machines and clock domains, from RTL files, a directory, a filelist or a compile command.
 
 `timeline`: `produced` = when that stage's current value was written (its last change at or
 before the probe time); `produced_rel` = cycles from @T to that write; `inputs@produce` = the

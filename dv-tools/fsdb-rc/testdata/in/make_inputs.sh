@@ -11,5 +11,4 @@ $Q sample fixture.fsdb --clk fixture.clk -e 20ns fixture.p0 >> $O/seen_fix.tsv
 $Q changes fixture.fsdb fixture.valid fixture.ready -e 30ns >> $O/seen_fix.tsv
 cd $CASES/case_2d8 || exit 1
 $Q timeline novas.fsdb tb_top.dut.out_data @2094999ps --clk tb_top.clk > $O/tl_2d8.tsv
-$Q errors run.log > $O/err_2d8.tsv
 echo ALL PASS

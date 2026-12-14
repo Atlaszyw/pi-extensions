@@ -3,9 +3,9 @@
 `rtlq` reads RTL with [slang](https://github.com/MikePopoloski/slang) and answers structural
 and data-flow questions in one command: the instance tree, ports, resolved parameters, every
 signal with its width and how it is written, the processes, drivers and loads, combinational
-dependencies, state machines, clock domains, clock-domain crossings, and registers without a
-reset value. It needs only the `slang` executable (`FSDBQ_SLANG`, else `slang` on `PATH`, else
-`~/.local/bin/slang`) and Python 3.6+; no simulator, no license, no FSDB.
+dependencies, state machines and clock domains. It needs only the `slang` executable
+(`FSDBQ_SLANG`, else `slang` on `PATH`, else `~/.local/bin/slang`) and Python 3.6+; no simulator,
+no license, no FSDB.
 
 Use it to *enumerate*; read the RTL to *interpret* what the enumerated things mean.
 
@@ -153,7 +153,7 @@ step	signal	file:line	statement
 3	top.u_core.vld	testdata/slang/rtl/core.sv:54	.vld(top.vld)
 ```
 
-## State machines, clocks, resets
+## State machines and clocks
 
 `fsm [INST]` — state registers (a case selects on the register, or on its next-state signal, and
 sets it): the states (case labels and assigned constants), the reset state, the number of
@@ -188,40 +188,8 @@ top.clk_a	posedge	5	top.rst_n	testdata/slang/rtl_cdc/cdc.sv:26
 top.clk_b	posedge	7	top.rst_n	testdata/slang/rtl_cdc/cdc.sv:6
 ```
 
-`cdc [INST]` — clock-domain crossings: a register of one domain read, directly or through
-combinational logic (assign, always_comb, conditions in them) and ports, by a register of another
-domain. `signal` is what the reading
-statement reads, `read_at` that statement. `sync` is `2-flop` when the reader copies it
-unchanged and is itself only copied by a register of its own domain; `-` otherwise (a bus read
-straight across, logic before the flop). Clock and reset reads are not crossings. A divided
-clock (a register) is its own domain. Waiver comments (`// cdc: false_path`) are not read: grep
-for them.
-
-```
-$ rtlq cdc testdata/slang/rtl_cdc
-signal	from_clock	to_clock	read_at	sync
-top.a_cnt	top.clk_a	top.clk_b	testdata/slang/rtl_cdc/cdc.sv:60	-
-top.a_q	top.clk_a	top.clk_b	testdata/slang/rtl_cdc/cdc.sv:57	2-flop
-top.a_w	top.clk_a	top.clk_b	testdata/slang/rtl_cdc/cdc.sv:59	-
-top.u_s.d	top.clk_a	top.clk_b	testdata/slang/rtl_cdc/cdc.sv:11	2-flop
-```
-
-`uninit [INST]` — registers with no reset value: `not-reset` (written in a process with a reset
-event, but never in its reset branch), `no-reset` (written by a clocked process without a reset
-event — often a datapath register on purpose), `unknown` (the reset test is a form rtlq does not
-evaluate: read the process). The reset branch is found by evaluating the first `if` with the
-reset at its active level (`negedge` → 0): `!rst_n`, `~rst_n`, `rst_n == 0`, `!rst_n || clr`, …
-
-```
-$ rtlq uninit testdata/slang/rtl_cdc
-register	clock	reset	status	file:line
-top.d_q	top.clk_a	-	no-reset	testdata/slang/rtl_cdc/cdc.sv:36
-top.go_meta	top.clk_b	-	no-reset	testdata/slang/rtl_cdc/cdc.sv:63
-top.r_nr	top.clk_a	top.rst_n	not-reset	testdata/slang/rtl_cdc/cdc.sv:33
-```
-
 ## What it does not do
 
 It reports what the compiler knows; it does not judge intent (what a signal means, whether an
-alignment is right). Questions about arbitrary syntax go to `slang --ast-json` directly. With an
+alignment is right) and runs no checks (crossings, missing resets: dv-vp's scan-rtl has its own). Questions about arbitrary syntax go to `slang --ast-json` directly. With an
 FSDB at hand, `fsdbq` answers the same driver questions against the simulated design.

@@ -84,6 +84,16 @@ class TestErrors(unittest.TestCase):
             C.parse_argv(["valeu", "f"])
         self.assertIn("value", cm.exception.near)
 
+    def test_no_scenario_commands(self):
+        # fsdbq reads signals: no valid/ready statistics, log parsing or state-machine guessing
+        for argv in (["hs", "f", "--clk", "c", "--valid", "v", "--ready", "r"], ["errors", "run.log"],
+                     ["state", "f", "tb.dut"]):
+            with self.assertRaises(C.QError) as cm:
+                C.parse_argv(argv)
+            self.assertEqual((cm.exception.code, cm.exception.msg), (1, "unknown command " + argv[0]))
+            for table in (C.COLS, C.USAGE, C.USES, C.EXAMPLES):
+                self.assertNotIn(argv[0], table)
+
     def test_parse_ok(self):
         a = C.parse_argv(["drivers", "f.fsdb", "a.b", "--kdb", "k"])
         self.assertEqual((a.cmd, a.fsdb, a.kdb), ("drivers", "f.fsdb", "k"))
@@ -177,10 +187,6 @@ class TestCells(unittest.TestCase):
         self.assertEqual(C.rel_path("/w/c/novas.fsdb", "/w/c"), "novas.fsdb")
         self.assertEqual(C.rel_path("/w/cd/novas.fsdb", "/w/c"), "/w/cd/novas.fsdb")
         self.assertEqual(C.rel_path("/x/n.fsdb", "/w/c"), "/x/n.fsdb")
-
-    def test_fmt_fs(self):
-        self.assertEqual(C.fmt_fs(215000000), "215000ps")
-        self.assertEqual(C.fmt_fs(1500500), "1500500fs")
 
 
 PS, P10, FS, NS = C.Clock("1ps"), C.Clock("10ps"), C.Clock("1fs"), C.Clock("1ns")
@@ -416,8 +422,7 @@ class TestCommon(unittest.TestCase):
 
     def test_every_fsdb_command_takes_common(self):
         for cmd in C.USES:
-            argv = [cmd, "f"] + (["x"] if cmd not in ("info", "scopes", "hs") else [])
-            argv += ["--valid", "v", "--ready", "r"] if cmd == "hs" else []
+            argv = [cmd, "f"] + (["x"] if cmd not in ("info", "scopes") else [])
             a = C.parse_argv(argv + ["--max", "1", "--bin", "--clk", "c", "@1ns", "-b", "0", "-e", "1ns", "--rel", "time", "--kdb", "k"])
             self.assertEqual(a.cmd, cmd)
 
@@ -438,8 +443,9 @@ class TestCommon(unittest.TestCase):
         self.assertEqual((e.code, e.msg), (1, "rc moved to fsdbrc (no license, no Verdi)"))
         self.assertEqual(e.tries, ["/t/fsdbrc --timeline tl.tsv -o o/s.rc --note 40ns..90ns@x 't t'"])
         e = C.rc_migration(["rc", "f.fsdb", "--timeline", "tl.tsv", "--log", "run.log", "-o", "o/s.rc"], "/t/fsdbq", "/t/fsdbrc")
-        self.assertEqual(e.tries, ["/t/fsdbq errors run.log > o/err.tsv",
-                                   "/t/fsdbrc --timeline tl.tsv -o o/s.rc --errors o/err.tsv"])
+        self.assertEqual(e.msg, "rc moved to fsdbrc (no license, no Verdi); it reads no log: "
+                                "give the first error as --marker <T>:first_error")
+        self.assertEqual(e.tries, ["/t/fsdbrc --timeline tl.tsv -o o/s.rc"])
         e = C.rc_migration(["rc", "f.fsdb", "--verify", "s.rc"], "fsdbq", "fsdbrc")
         self.assertIn("rc --verify is gone", e.msg)
         self.assertEqual(e.tries, [])
@@ -473,8 +479,7 @@ class TestCommon(unittest.TestCase):
                              (1, "read RTL signals with fsdbq and class object fields with objq: " + obj, []), argv)
         # every other command reads RTL only
         for argv, obj in ((["drivers", "u.fsdb", "my_sb@1.cnt"], "my_sb@1.cnt"),
-                          (["timeline", "u.fsdb", "my_sb@1.cnt", "@1ns", "--clk", "tb.clk"], "my_sb@1.cnt"),
-                          (["hs", "u.fsdb", "--clk", "tb.clk", "--valid", "my_sb@1.v", "--ready", "tb.r"], "my_sb@1.v")):
+                          (["timeline", "u.fsdb", "my_sb@1.cnt", "@1ns", "--clk", "tb.clk"], "my_sb@1.cnt")):
             e = mig(argv)
             self.assertEqual((e.code, e.msg, e.tries),
                              (1, "class object field has no RTL driver: %s (objq reads class objects)" % obj, []), argv)
@@ -586,7 +591,7 @@ class TestClientRouting(unittest.TestCase):
                      ["sample", "f", "--clk", "c.k", "--when=pa::item@1.v == 1", "t.x"]):
             self.assertTrue(Q.license_free(argv), argv)
         for argv in (["value", "u.fsdb", "tb.a", "@1.5ns"], ["value", "f", "tb.a", "--at=@1.5ns"],
-                     ["value", "f", "uvm_test_top.env.sb.cnt", "@1ns"], ["info", "f"], ["errors", "run.log"]):
+                     ["value", "f", "uvm_test_top.env.sb.cnt", "@1ns"], ["info", "f"]):
             self.assertFalse(Q.license_free(argv), argv)
 
     def test_fsdb_path_is_no_object_name(self):
@@ -595,7 +600,6 @@ class TestClientRouting(unittest.TestCase):
         import fsdbq_client as Q
         for argv in (["value", "run@1.fsdb", "tb.a", "@1ns"], ["info", "sim@2.out"],
                      ["changes", "d/run@1.x/novas.fsdb", "tb.a"],
-                     ["errors", "run.log", "--fsdb", "run@1.fsdb"], ["errors", "run.log", "--fsdb=run@1.fsdb"],
                      ["drivers", "novas.fsdb", "tb.a", "--kdb", "o/run@1.d/simv.daidir"]):
             self.assertFalse(Q.license_free(argv), argv)
         self.assertTrue(Q.license_free(["value", "run@1.fsdb", "my_sb@1.x", "@1ns"]))

@@ -1,9 +1,10 @@
 # Playbook: assertion / protocol violation
 
-1. From `errors` row 1 take the assertion name (`id`), `started=`, `time` (= failed at) and the
-   `offending` expression; block 3 maps its signals to DUT signals.
+1. From the first assertion failure in run.log take the assertion's full name, `started at`,
+   `failed at` and the `Offending` expression (VCS prints `"<file>", <line>: <name>: started at <t>
+   failed at <t>`, then `Offending '<expr>'`).
 2. Expand the assertion and tabulate its signals in one call:
-   `$Q sva $F <id> @<failed> -b <started>-2cyc -e <failed>+1cyc`
+   `$Q sva $F <name> @<failed> -b <started>-2cyc -e <failed>+1cyc`
    — the `#` lines give its clock, `disable iff` and property (named properties, default clocking
    and default disable included); the table samples every signal it reads on its own clock.
    Check the rule edge by edge (valid must stay high until ready; payload stable while

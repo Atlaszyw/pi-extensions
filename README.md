@@ -11,7 +11,7 @@
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 仿真调试的 skill：波形调试（FSDB）、覆盖率库查询（VCS vdb）、类对象查询、Verdi signal.rc 视图（5 个 skill）；用到的工具在 `dv-tools` | – |
-| `dv-tools` | 仿真调试和 RTL 查询的命令行工具 fsdbq、objq、covq、fsdbrc、rtlq，以及把它们包成 51 个 MCP 工具的 server；不依赖任何 skill 包，Claude Code 等其他 agent 也能直接用；说明见 `dv-tools/README.md` | – |
+| `dv-tools` | 仿真调试和 RTL 查询的命令行工具 fsdbq、objq、covq、fsdbrc、rtlq，以及把它们包成 46 个 MCP 工具的 server；不依赖任何 skill 包，Claude Code 等其他 agent 也能直接用；说明见 `dv-tools/README.md` | – |
 
 `dv-rampup` 和 `dv-vp` 互相引用对方的 skill，要一起装。`dv-debug`、`dv-vp`、`dv-rampup` 里调用的工具都在 `dv-tools`，用到工具时要装它。
 
@@ -44,10 +44,10 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
 
 ## dv-tools 的 MCP server
 
-`dv-tools/mcp/dv-tools-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、objq（类对象）、covq（覆盖率）、fsdbrc（signal.rc）、rtlq（只读 RTL）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`fsdb_sva`、`obj_value`、`cov_items`、`cov_why`、`cov_remap`、`fsdb_rc`、`rtl_tree`、`rtl_depends`、`rtl_cdc` 等，共 51 个。工具说明本身就够用，不需要先读 skill，所以 Claude Code 等其他 agent 也能直接调用。
+`dv-tools/mcp/dv-tools-mcp` 是一个 stdio MCP server，把 fsdbq（波形）、objq（类对象）、covq（覆盖率）、fsdbrc（signal.rc）、rtlq（只读 RTL）的每个子命令包成一个工具：`fsdb_value`、`fsdb_timeline`、`fsdb_sva`、`obj_value`、`cov_items`、`cov_why`、`cov_remap`、`fsdb_rc`、`rtl_tree`、`rtl_depends` 等，共 46 个。工具说明本身就够用，不需要先读 skill，所以 Claude Code 等其他 agent 也能直接调用。
 
 - 工具参数由命令行工具自己的参数定义生成，调用结果和命令行完全一致；fsdbq 的后台进程照常工作：FSDB 和设计库常驻，covq 的命令也在同一个后台里运行，两者共用一个 Verdi license，只有第一次调用需要签出（约 10 秒）。
-- timeline、errors、value、sample、changes、cov_items 的输出会自动保存：`fsdb_rc` 不传输入时直接用本会话保存的结果，`cov_delta` 用两份保存的 items 表做比较，不再需要 `| tee` 或 `> file`。
+- timeline、value、sample、changes、cov_items 的输出会自动保存：`fsdb_rc` 不传输入时直接用本会话保存的结果，`cov_delta` 用两份保存的 items 表做比较，不再需要 `| tee` 或 `> file`。
 - 只用 Python 标准库，Python 3.6 及以上即可（Verdi 自带的 Python 也行）。
 - **pi**：装上 dv-tools 包就会自动注册（exposure 为 `deferred`，调试时由 tool_search 按需加载），同时把 `dv-tools/bin` 放进 pi 执行命令的 PATH，skill 里直接写 `fsdbq`、`rtlq` 等命令。设置 `DV_TOOLS_MCP=0` 可以不注册。
 - **Verdi 在另一台机器上**：在 `~/.pi/agent/mcp.json` 里写一个同名条目，它会覆盖扩展的注册：

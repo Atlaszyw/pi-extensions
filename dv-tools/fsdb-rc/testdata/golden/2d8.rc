@@ -52,9 +52,6 @@ addGroup "CLK_RST"
 activeDirFile "" "/home/user/Projects/fsdb_debug_lab/cases/case_2d8/novas.fsdb"
 addSignal -h 25 /tb_top/clk
 addSignal -h 25 /tb_top/dut/rst_n
-addGroup "ERROR SCB @2095000ps"
-addSignal -h 25 -UNSIGNED -HEX /tb_top/vif/out_data[15:0]
-addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/out_data[15:0]
 addGroup "STAGE 6 tb_top.dut.u_xform,tb_top.dut.u_xform.u_lut_hi"
 addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/x_data[15:0]
 addSignal -h 25 -UNSIGNED -HEX /tb_top/dut/u_xform/u_lut_hi/val[7:0]

@@ -57,7 +57,7 @@ def license_free(argv):
     class object field names (moved to objq: fsdbq_core.obj_migration), and
     `rc` (moved to fsdbrc). Through the server they would start one, and its
     license, just to say so. A path is no field name: the word after the
-    command (the FSDB, or errors' LOG), a word ending in .fsdb (--fsdb=F) and
+    command (the FSDB), a word ending in .fsdb (--fsdb=F) and
     a word holding a / are not looked at, so run@1.fsdb is no object."""
     if argv[:1] in (["objs"], ["rc"]):
         return True

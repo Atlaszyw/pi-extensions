@@ -1,15 +1,16 @@
 # Playbook: scoreboard MISMATCH / wrong data
 
-1. From `errors` row 1 take `time` = T, `n`, `exp`, `got` (the first column is `row`; `n` is the
-   `n=` in `fields`). XOR exp and got: the differing bits
-   tell you which byte/field is wrong. Symptom = the block-3 `dut_signal` (e.g. `tb_top.dut.out_data`).
+1. From the first error in run.log take its time T and the item number, expected and actual
+   values its message prints (e.g. `MISMATCH output #10 exp=e7d5 got=b280`). XOR exp and got: the
+   differing bits tell you which byte/field is wrong. Symptom = the DUT output the checker compared
+   (e.g. `tb_top.dut.out_data`).
 2. Timeline the wrong value (loop step 2):
    `$Q timeline $F tb_top.dut.out_data @<T>-1ps --clk tb_top.clk | tee $O/tl.tsv`
    Each row is the stage that produced this value, upstream to a `src` leaf. Rows that carry the
    same value are stores and forwards (FIFO, lane, ROB): the value travelled unchanged — continue.
 3. Stop at the first row whose statement **computes** the value (transform, LUT, mux, arithmetic)
-   and judge it against the reference: the checker line `errors` printed shows how `exp` is
-   formed — read that window and apply it to the row's `inputs@produce`.
+   and judge it against the reference: the checker file:line on the error line shows how `exp`
+   is formed — read that window and apply it to the row's `inputs@produce`.
    - inputs right, output wrong → that row is the divergence; stop.
    - one input in `inputs@produce` is already wrong and the chain took another one →
      `--follow <that input>` (tee to `$O/tl2.tsv`) and judge again.

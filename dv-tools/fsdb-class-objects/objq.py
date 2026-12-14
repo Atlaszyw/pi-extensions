@@ -89,7 +89,7 @@ COLS = {
 }
 
 # Options fsdbq has too: defaults and help as in fsdbq_core.build_parser (--clk's help
-# without fsdbq's hs/timeline).
+# without fsdbq's timeline).
 _OPTS = {
     "--max": dict(type=int, default=200, help="max data rows (0 = unlimited, default 200)"),
     "--bin": dict(dest="radix", action="store_const", const="bin", default="hex", help="binary values"),

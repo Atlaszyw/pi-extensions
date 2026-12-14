@@ -3,9 +3,10 @@
 
 Reads what the debug loop tee'd: `fsdbq timeline` TSVs (their '# fsdb' and
 '# at ... period' lines give the FSDB path, time scale, dump range, clock and
-period; the `loc` column names the root-cause statement), the `fsdbq errors`
-output (the first error and the signals it names) and any `fsdbq value` /
-`sample` / `changes` output (--seen: names checked to exist, and widths).
+period; the `loc` column names the root-cause statement) and any `fsdbq
+value` / `sample` / `changes` output (--seen: names checked to exist, and
+widths). It reads no log: the first error is a --marker, the signals it
+names a --group.
 It never opens the FSDB or KDB, takes no license and starts no process.
 
 stdout: key/value lines (rc, fsdb, groups, signals, markers, notes, dropped,
@@ -23,7 +24,7 @@ import sys
 
 EXIT_OK, EXIT_USAGE, EXIT_ENV = 0, 1, 4
 USAGE = (
-    "fsdbrc --timeline TSV [--timeline TSV2]... [--errors ERR] [--seen FILE]... [--rst SIG] "
+    "fsdbrc --timeline TSV [--timeline TSV2]... [--seen FILE]... [--rst SIG] "
     "[--group NAME=s1,s2]... [--marker T:LABEL]... [--note WHERE TEXT]... [--color COLOR=s1,s2]... -o OUT"
 )
 UNITS_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12, "s": 10**15}
@@ -88,14 +89,6 @@ def format_error(err, argv=()):
             tries.insert(k, command(words))
     lines += ["try: " + t for t in tries[:2]]
     return "\n".join(lines) + "\n"
-
-
-def fsdbq_prog():
-    """The fsdbq next to this fsdbrc (try: lines that run fsdbq)."""
-    if os.environ.get("FSDBQ_PROG"):
-        return os.environ["FSDBQ_PROG"]
-    d = os.path.dirname(prog())
-    return os.path.join(d, "fsdbq") if d else "fsdbq"
 
 
 # ---------------------------------------------------------------- time
@@ -187,8 +180,7 @@ def read_file(path):
 
 # The first column of every fsdbq table: a tab line starting with one of
 # these is a header (outputs appended to one file follow each other directly).
-TABLE_HEADS = ("signal", "time", "edge", "stage", "kind", "row", "id", "vif_signal", "scope", "object",
-               "field", "depth")
+TABLE_HEADS = ("signal", "time", "edge", "stage", "kind", "scope", "object", "field", "depth")
 
 
 def read_tables(path):
@@ -212,7 +204,7 @@ def read_tables(path):
         elif hdr is not None and len(f) == len(hdr):
             tables[-1][1].append(dict(zip(hdr, f)))
         else:
-            hdr = None  # not a table fsdbrc knows (hs, info key/value lines)
+            hdr = None  # not a table fsdbrc knows (info key/value lines)
     return comments, tables
 
 
@@ -294,29 +286,6 @@ def read_timeline(path):
                 }
             )
     return meta, rows
-
-
-Errors = collections.namedtuple("Errors", "fsdb first signals")
-
-
-def read_errors(path, scale):
-    """-> Errors(fsdb path or None, (ticks, id) of row 1 or None, [names])."""
-    comments, tables = read_tables(path)
-    fl = next((_FSDB_LINE.match(c) for c in comments if _FSDB_LINE.match(c)), None)
-    first, sigs = None, []
-    for hdr, trows in tables:
-        if "row" in hdr and "time" in hdr and "id" in hdr and trows:
-            r = trows[0]
-            if r["row"].strip().isdigit():
-                m = re.match(r"^(\d+)(fs|ps|ns|us|ms|s)$", r["time"])
-                if m:
-                    first = (int(m.group(1)) * UNITS_FS[m.group(2)] // scale.unit_fs, r["id"])
-        if "fsdb_path" in hdr and "dut_signal" in hdr:
-            for r in trows:
-                for n in (r["fsdb_path"], r["dut_signal"]):
-                    if n and n != "-" and n not in sigs:
-                        sigs.append(n)
-    return Errors(fl.group("fsdb") if fl else None, first, sigs)
 
 
 def read_seen(paths):
@@ -660,9 +629,9 @@ def root_cause_title(signal, loc):
     return "ROOT CAUSE %s (%d stmts: %s)" % (signal, n, ",".join(out))
 
 
-def gen_rc(o, meta, tls, err, seen, markers):
+def gen_rc(o, meta, tls, seen, markers):
     """The rc text and the summary for parsed options o. tls: [rows] per
-    timeline; err: Errors or None; seen: name -> width; markers: [(t, label)]."""
+    timeline; seen: name -> width; markers: [(t, label)]."""
     scale = meta.scale
     notes = parse_notes(o.note, meta)
     period = meta.period or 1
@@ -688,11 +657,11 @@ def gen_rc(o, meta, tls, err, seen, markers):
             for n, v in r["inputs"]:
                 known(n, value_width(v))
 
-    groups = []  # [name, [signal names], red?, mandatory?, trimmable stage inputs]
+    groups = []  # [name, [signal names], red?, trimmable stage inputs]
     # A signal may appear in several groups (a group never loses a signal it
     # owns); only repeats inside one group are removed.
 
-    def add_group(name, sigs, red=False, essential=True, opt=()):
+    def add_group(name, sigs, red=False, opt=()):
         out = []
         for s in list(sigs) + list(opt):
             if s not in out:
@@ -702,14 +671,12 @@ def gen_rc(o, meta, tls, err, seen, markers):
         n, k = name, 2
         while any(g[0] == n for g in groups):
             n, k = "%s #%d" % (name, k), k + 1
-        groups.append([n, out, red, essential, set(opt) - set(sigs)])
+        groups.append([n, out, red, set(opt) - set(sigs)])
 
     def inputs_of(r):
         return [n for n, _ in r["inputs"]]
 
     add_group("CLK_RST", [meta.clk] + ([o.rst] if o.rst else []))
-    if err is not None and err.first is not None:
-        add_group("ERROR %s @%s" % (err.first[1], scale.fmt(err.first[0])), err.signals, essential=False)
 
     allrows = [r for rows in tls for r in rows]
     div_stage, div_rows = None, []
@@ -775,17 +742,13 @@ def gen_rc(o, meta, tls, err, seen, markers):
     for nm, sl in extra:
         add_group(nm, sl)
 
-    # Cap at RC_MAX_SIGNALS unique signals. Mandatory: everything except the
-    # ERROR group (tier 1, trimmed first) and stage inputs that no mandatory
-    # group lists (tier 2, trimmed next); both are cut from the end.
+    # Cap at RC_MAX_SIGNALS unique signals. Mandatory: everything except
+    # stage inputs that no group lists as its own, cut from the end.
     dropped = []
     mand = set()
     for g in groups:
-        if g[3]:
-            mand.update(s for s in g[1] if s not in g[4])
-    tier2 = [s for g in groups if g[3] for s in g[1] if s in g[4] and s not in mand]
-    tier1 = [s for g in groups if not g[3] for s in g[1] if s not in mand]
-    trim = list(collections.OrderedDict.fromkeys(tier2 + tier1))
+        mand.update(s for s in g[1] if s not in g[3])
+    trim = list(collections.OrderedDict.fromkeys(s for g in groups for s in g[1] if s in g[3] and s not in mand))
     total = len(mand) + len(trim)
     if total > RC_MAX_SIGNALS:
         dropped = trim[max(0, RC_MAX_SIGNALS - len(mand)) :]
@@ -797,8 +760,8 @@ def gen_rc(o, meta, tls, err, seen, markers):
         if len(mand) > RC_MAX_SIGNALS:
             note("%d mandatory signals exceed %d, kept all" % (len(mand), RC_MAX_SIGNALS))
 
-    # names some input shows exist: timeline rows and inputs, errors, --seen, the clock
-    inputs = set(widths) | set([meta.clk]) | (set(err.signals) if err is not None else set())
+    # names some input shows exist: timeline rows and inputs, --seen, the clock
+    inputs = set(widths) | set([meta.clk])
     known = inputs | set(s for g in groups for s in g[1])
     anchors = [resolve_note_anchor(n, groups, known) for n in notes]
     if notes:
@@ -806,7 +769,7 @@ def gen_rc(o, meta, tls, err, seen, markers):
         for kind, key in anchors:
             if kind == "added" and key not in added:
                 added.append(key)
-        groups.insert(0, ["BUG STORY", added, False, True, set()])
+        groups.insert(0, ["BUG STORY", added, False, set()])
     colors = parse_colors(o.color, groups)
 
     # zoom / cursor
@@ -842,7 +805,7 @@ def gen_rc(o, meta, tls, err, seen, markers):
             out.append(note_rows_text(_note_legend(*key), nrows[key]))
 
     first = True
-    for gi, (name, sigs, red, _, _) in enumerate(groups):
+    for gi, (name, sigs, red, _) in enumerate(groups):
         out.append('addGroup "%s"\n' % name)
         if first:
             out.append('activeDirFile "" "%s"\n' % fsdb)
@@ -890,7 +853,6 @@ def build_parser():
     p = _Parser(prog="fsdbrc", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                 allow_abbrev=False)
     p.add_argument("--timeline", action="append", metavar="TSV", help="fsdbq timeline output (repeatable)")
-    p.add_argument("--errors", metavar="ERR", help="fsdbq errors output: the ERROR group")
     p.add_argument("--seen", action="append", metavar="FILE", help="fsdbq value/sample/changes output (repeatable)")
     p.add_argument("--rst", help="reset signal for the CLK_RST group")
     p.add_argument("--group", action="append", metavar="NAME=s1,s2", help="extra group, names written verbatim")
@@ -918,23 +880,16 @@ def legacy(o, argv):
         raise RcError("fsdbrc only writes the rc; it never starts Verdi")
     for opt in ("--kdb", "--tb", "--vif", "--dut"):
         if getattr(o, opt[2:]):
-            raise RcError("%s is not needed: fsdbq timeline and errors already read it" % opt)
+            raise RcError("%s is not needed: fsdbq timeline already read it" % opt)
     if o.log:
-        d = os.path.dirname(o.out or "") or "."
         words = list(argv)
         i = words.index("--log") if "--log" in words else None
         if i is not None:
             del words[i : i + 2]
         else:  # --log=X
             words = [w for w in words if not w.startswith("--log=")]
-        err_tsv = os.path.join(d, "err.tsv")
-        raise RcError(
-            "--log moved to fsdbq errors",
-            tries=[
-                "%s errors %s > %s" % (fsdbq_prog(), shell_quote(o.log), shell_quote(err_tsv)),
-                command(words + ["--errors", err_tsv]),
-            ],
-        )
+        raise RcError("fsdbrc reads no log: give the first error as --marker <T>:first_error",
+                      tries=[command(words)])
 
 
 def run(argv):
@@ -964,9 +919,6 @@ def run(argv):
         if os.path.abspath(o.fsdb) != meta.fsdb:
             raise RcError("FSDB %s differs from the timeline's %s" % (o.fsdb, meta.fsdb))
         note("the FSDB comes from the timeline")
-    err = read_errors(o.errors, meta.scale) if o.errors else None
-    if err is not None and err.fsdb is not None and err.fsdb != meta.fsdb:
-        raise RcError("%s: '# fsdb' differs from %s" % (o.errors, first))
     seen = read_seen(o.seen)
     markers = []
     for spec in o.marker or []:
@@ -980,7 +932,7 @@ def run(argv):
                 ex.fix = (spec, [c + ":" + label for c in ex.bare])
             raise
         markers.append((tick, label.strip().replace(" ", "_")))
-    text, summary = gen_rc(o, meta, tls, err, seen, markers)
+    text, summary = gen_rc(o, meta, tls, seen, markers)
     out = os.path.abspath(o.out)
     try:
         with open(out, "w") as fh:

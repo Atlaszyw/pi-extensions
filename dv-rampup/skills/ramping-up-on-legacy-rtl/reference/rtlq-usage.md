@@ -17,7 +17,7 @@ columns, real example output) is `$DV_TOOLS/fsdb-tool/rtlq.md`.
 | Signal catalog (every declared signal, kind, width, how it is written) | ✅ `signals` — Phase 4 Pass 1 needs every signal | error-prone by eye |
 | always / always_ff / always_comb / assign list with clock and reset | ✅ `procs` | manual |
 | State registers: states, reset state, transitions with file:line | ✅ `fsm` | manual |
-| Clock domains, crossings, registers with no reset value | ✅ `clocks`, `cdc`, `uninit` | manual |
+| Clock domains; each process's clock and reset (crossings and missing resets are yours to judge from them) | ✅ `clocks`, `procs`, `loads` | manual |
 | Every statement that writes / reads a signal | ✅ `drivers`, `loads` | grep guesses |
 | "Does X depend on Y?" (handshake, backpressure) | ✅ `depends` | manual tracing |
 | Syntax / lint diagnostics | the slang-lint skill, or `slang -f files.f` | — |
@@ -85,9 +85,13 @@ not appear; find those with `grep -n 'case\s*('`.
 
 ```bash
 $RQ clocks $SRC           # each clock traced to its source net, edges, register count, resets
-$RQ cdc $SRC              # register of one domain read in another: read_at, sync = 2-flop or -
-$RQ uninit $SRC           # registers with no reset value: not-reset / no-reset / unknown (read it)
+$RQ procs <inst> $SRC     # each process: kind, clock, reset, what it writes
+$RQ loads <inst>.<reg> $SRC   # every statement that reads a register, with its process
 ```
+
+rtlq judges neither crossings nor resets. A register written by a process with no reset (`procs`
+reset `-`), or read by a process clocked from another source (`loads`, then that process in
+`procs`), is a candidate: read the RTL around it (a two-flop chain, a reset branch) to decide.
 
 ## Data flow and dependencies (Phase 3 handshakes, Phase 4 Pass 3f)
 
@@ -115,6 +119,6 @@ or read the `params` value they are built from.
 | Ramp-up phase | rtlq output feeds |
 |---|---|
 | Phase 1 (structural topology) | `tree`, `ports`, `params`, `procs`, `fsm`, `clocks` |
-| Phase 2 (patterns) | `cdc` (synchronizer chains), `uninit`, `fsm` (states, closed or not) |
+| Phase 2 (patterns) | `clocks`, `procs`, `loads` (synchronizer chains, resets), `fsm` (states, closed or not) |
 | Phase 3 (behavior) | `depends`, `drivers`, `loads` for handshake and backpressure claims |
 | Phase 4 (audit) | Pass 1 `signals` (COVERED/GAP/DEAD), Pass 2 `procs`, Pass 3f `depends` |

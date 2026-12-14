@@ -571,11 +571,6 @@ def rel_mode(given, has_anchor, has_clk):
     return given or ("cyc" if has_clk else "time")
 
 
-def fmt_fs(fs):
-    """Femtoseconds -> R1 text without an FSDB: ps when whole, else fs."""
-    return "%dps" % (fs // 1000) if fs % 1000 == 0 else "%dfs" % fs
-
-
 def none_in(b, e, clock):
     """The no-rows line of a window command (R4)."""
     return "(none in %s..%s)" % (clock.fmt(b), clock.fmt(e))
@@ -754,16 +749,6 @@ COLS = {
     "xscan": ["signal", "x_since", "rel", "value"],
     "last-activity": ["signal", "last_change", "rel", "value"],
     "sva": ["edge", "time", "rel"],
-    "state": ["signal", "kind", "last_change", "rel", "value"],
-    "hs": [
-        "transfers",
-        "first_transfer",
-        "last_transfer",
-        "longest_stall_cycles",
-        "longest_stall_begin",
-        "longest_stall_end",
-        "pending_at_end",
-    ],
     "drivers": ["signal", "kind", "file:line", "statement", "reads"],
     "loads": ["signal", "kind", "file:line", "statement", "drives"],
     "fanin": ["time", "rel", "signal", "value", "role", "file:line"],
@@ -781,11 +766,6 @@ COLS = {
         "actual_cyc",
         "loc",
         "note",
-    ],
-    "errors": [
-        "row", "time", "sev", "id", "component", "checker", "fields", "message",
-        "count", "first", "last",
-        "vif_signal", "fsdb_path", "dut_signal", "via", "dut_via",
     ],
 }
 
@@ -835,7 +815,6 @@ USAGE = {
     "find": "fsdbq find FSDB SIG (--eq V | --x) [@T] [--all] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
     "xscan": "fsdbq xscan FSDB SCOPE @T [--clk C] [--rel cyc|time|none] [--depth N] [--bin] [--max N]",
     "last-activity": "fsdbq last-activity FSDB SCOPE [@T] [--depth N | --recursive] [--clk C] [--rel cyc|time|none] [--bin] [--max N]",
-    "hs": "fsdbq hs FSDB [--clk C] --valid V --ready R [@T] [-b T] [-e T] [--rel cyc|time|none]",
     "objs": "fsdbq objs ...  (removed: objq reads class objects, see the fsdb-class-objects skill)",
     "drivers": "fsdbq drivers FSDB SIG... [--kdb DIR] [--max N]",
     "loads": "fsdbq loads FSDB SIG... [--kdb DIR] [--max N]",
@@ -845,9 +824,7 @@ USAGE = {
     "timeline": "fsdbq timeline FSDB SIG @T [--clk C] [--follow SIG]... [--stop SIG]... "
     "[--max-stages N] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
     "rc": "fsdbq rc ...  (removed: fsdbrc writes the signal.rc, see the fsdb-rc skill)",
-    "errors": "fsdbq errors LOG [--fsdb FSDB] [--kdb DIR] [--tb TB] [--vif VIF] [--dut DUT] [--first N]",
     "sva": "fsdbq sva FSDB ASSERTION [@T] [-b T] [-e T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
-    "state": "fsdbq state FSDB SCOPE [@T] [--clk C] [--rel cyc|time|none] [--kdb DIR] [--bin] [--max N]",
 }
 
 COMMON = ["--max", "--bin", "--clk", "--at", "-b", "-e", "--rel", "--kdb"]
@@ -863,14 +840,12 @@ USES = {  # the common options each FSDB command uses
     "fanin": _W + ["--kdb"],
     "xscan": ["--max", "--bin", "--clk", "--at", "--rel"],
     "last-activity": ["--max", "--bin", "--clk", "--at", "--rel"],
-    "hs": ["--clk", "--at", "-b", "-e", "--rel"],
     "drivers": ["--max", "--kdb"],
     "loads": ["--max", "--kdb"],
     "path": ["--max", "--kdb"],
     "xtrace": ["--max", "--clk", "--at", "--rel", "--kdb"],
     "timeline": ["--max", "--bin", "--clk", "--at", "--rel", "--kdb"],
     "sva": COMMON,
-    "state": ["--max", "--bin", "--clk", "--at", "--rel", "--kdb"],
 }
 
 EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
@@ -889,16 +864,13 @@ EXAMPLES = {  # what -h ends with; test_fsdbq_core parses each
     "find": ["fsdbq find F tb_top.dut.d --eq \"16'h97d1\"", "fsdbq find F tb_top.dut.d --x"],
     "xscan": ["fsdbq xscan F tb_top.dut @2095000ps-1ps"],
     "last-activity": ["fsdbq last-activity F tb_top.dut --depth 1"],
-    "hs": ["fsdbq hs F --clk tb_top.clk --valid tb_top.dut.v --ready tb_top.dut.r"],
     "drivers": ["fsdbq drivers F tb_top.dut.a"],
     "loads": ["fsdbq loads F tb_top.dut.a"],
     "fanin": ["fsdbq fanin F tb_top.dut.a -b 1us -e 2us"],
     "xtrace": ["fsdbq xtrace F tb_top.dut.a @2095000ps-1ps"],
     "path": ["fsdbq path F tb_top.dut.a --to tb_top.dut.b"],
     "timeline": ["fsdbq timeline F tb_top.dut.out_data @2095000ps-1ps --clk tb_top.clk"],
-    "errors": ["fsdbq errors run.log"],
     "sva": ["fsdbq sva F tb_top.a_out_hold @255000ps", "fsdbq sva F a_out_hold -b 1us -e 2us"],
-    "state": ["fsdbq state F tb_top.dut @2095000ps"],
 }
 
 
@@ -962,8 +934,8 @@ def build_parser(description=None):
     fcommon.add_argument("fsdb", help="FSDB file")
     fcommon.add_argument("--max", type=int, default=200, help="max data rows (0 = unlimited, default 200)")
     fcommon.add_argument("--bin", dest="radix", action="store_const", const="bin", default="hex", help="binary values")
-    fcommon.add_argument("--clk", help="clock: sample/hs/timeline edges, cyc terms, the rel column "
-                         "(sample/hs/timeline: default the clock of the signal's register, from the design)")
+    fcommon.add_argument("--clk", help="clock: sample/timeline edges, cyc terms, the rel column "
+                         "(sample/timeline: default the clock of the signal's register, from the design)")
     fcommon.add_argument("--at", metavar="T", help="the time (same as @T)")
     fcommon.add_argument("-b", help="window begin (e.g. 100ns; with @T, +/- is relative to it)")
     fcommon.add_argument("-e", help="window end")
@@ -1024,9 +996,6 @@ def build_parser(description=None):
     sp.add_argument("scope")
     sp.add_argument("--depth", type=int, default=0, help="scope levels below SCOPE (default 0: SCOPE only)")
     sp.add_argument("--recursive", dest="depth", action="store_const", const=None, help="every level")
-    sp = add("hs", [fcommon], help="valid/ready handshake statistics")
-    sp.add_argument("--valid", required=True)
-    sp.add_argument("--ready", required=True)
     sp = add(
         "objs",
         [fcommon],
@@ -1083,12 +1052,6 @@ def build_parser(description=None):
     )
     sp.add_argument("name", metavar="ASSERTION")
     sp = add(
-        "state",
-        [fcommon],
-        help="state machines, counters and pointers under SCOPE (every level): value at @T (default: the end)",
-    )
-    sp.add_argument("scope")
-    sp = add(
         "rc",
         [common, kdb, tbn],
         help="removed: fsdbrc writes the signal.rc (no license, no Verdi); exits 1 with the fsdbrc command",
@@ -1129,16 +1092,6 @@ def build_parser(description=None):
         metavar="RCFILE",
         help="only verify an existing rc (exit 5 unresolved, 4 not run)",
     )
-    sp = add(
-        "errors",
-        [tbn],
-        help="UVM/SVA errors of a run.log and the vif signals involved",
-    )
-    sp.add_argument("log", help="simulation run.log")
-    sp.add_argument("--fsdb", help="FSDB (default: novas.fsdb next to the log)")
-    sp.add_argument("--kdb", help="simv.daidir (default: next to the FSDB)")
-    sp.add_argument("--first", type=int, default=5, help="error rows to list (default 5)")
-    sp.set_defaults(log_tool=True)
     return p
 
 
@@ -1151,10 +1104,11 @@ _RC_DROP = ("--clk", "--kdb", "--tb", "--vif", "--dut", "--max", "--check", "--b
 def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
     """`fsdbq rc ...` -> QError (exit 1) whose try: lines are the same request
     for fsdbrc: no FSDB argument, no --clk/--check/--kdb/--tb/--vif/--dut;
-    --log becomes `fsdbq errors LOG > <dir of -o>/err.tsv` plus --errors;
+    --log is dropped (fsdbrc reads no log: the message says to mark the
+    first error with --marker);
     a note range T1-T2 becomes T1..T2 (spec 9.2, 9.5)."""
     msg = "rc moved to fsdbrc (no license, no Verdi)"
-    words, i, log, out, verify = [], 1, None, None, False
+    words, i, log, verify = [], 1, None, False
     while i < len(argv):
         w = argv[i]
         name, eq, val = w.partition("=")
@@ -1171,8 +1125,6 @@ def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
             elif name == "--verify":
                 verify = True
             elif name not in _RC_DROP:
-                if name == "-o":
-                    out = v
                 words += [name, v]
             continue
         if not w.startswith("-") and not words and i == 1:
@@ -1182,13 +1134,9 @@ def rc_migration(argv, fsdbq_prog, fsdbrc_prog):
         i += 1
     if verify:
         return QError(EXIT_USAGE, msg + "; rc --verify is gone: fsdbrc never starts Verdi")
-    tries = []
     if log:
-        err_tsv = os.path.join(os.path.dirname(out or "") or ".", "err.tsv")
-        tries.append("%s errors %s > %s" % (fsdbq_prog, shell_quote(log), shell_quote(err_tsv)))
-        words += ["--errors", err_tsv]
-    tries.append(" ".join([fsdbrc_prog] + [shell_quote(w) for w in words]))
-    return QError(EXIT_USAGE, msg, tries=tries)
+        msg += "; it reads no log: give the first error as --marker <T>:first_error"
+    return QError(EXIT_USAGE, msg, tries=[" ".join([fsdbrc_prog] + [shell_quote(w) for w in words])])
 
 
 _OBJ_NAME = re.compile(r"@\d+\.")  # <obj>@<n>.<field>, [<pkg>::]: a class object field
@@ -1253,7 +1201,7 @@ def obj_migration(a, argv, fsdbq_prog, objq_prog):
         return QError(EXIT_USAGE, "class objects moved to objq (no license)",
                       tries=[" ".join([objq_prog] + [shell_quote(w) for w in _objs_words(a)])])
     names = []
-    for attr in ("items", "sigs", "sig", "valid", "ready"):
+    for attr in ("items", "sigs", "sig"):
         v = getattr(a, attr, None)
         names += [v] if isinstance(v, str) else (v or [])
     when = getattr(a, "when", None)

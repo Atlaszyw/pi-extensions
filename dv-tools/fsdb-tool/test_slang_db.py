@@ -391,11 +391,6 @@ class TestIndex(unittest.TestCase):
         self.assertIsNone(self.ix.fsm("top.cnt"))
         self.assertIsNone(self.ix.fsm("top.lut"))
 
-    def test_is_index(self):
-        self.assertTrue(self.ix.is_index("top.wp"))   # mem[wp] <= din
-        self.assertTrue(self.ix.is_index("top.rp"))   # assign mo = mem[rp]
-        self.assertFalse(self.ix.is_index("top.din"))
-
     def test_condition_at(self):
         self.assertEqual(self.ix.condition_at(mark("cnt_en")), (["!(!rst_n)"], "en"))
         self.assertIsNone(self.ix.condition_at(mark("sub_q")))
@@ -706,12 +701,6 @@ class TestReviewFixes(unittest.TestCase):
         d = self.ix.assertion("a_dflt")
         self.assertEqual(tuple(d["clock"]), ("posedge", "top.clk"))
         self.assertEqual(d["disable"], "err")
-
-    def test_state_kinds(self):
-        self.assertEqual(self.ix.state_kind("top.st_q"), "fsm")
-        self.assertEqual(self.ix.state_kind("top.ptr"), "pointer")
-        self.assertEqual(self.ix.state_kind("top.c8"), "counter")
-        self.assertIsNone(self.ix.state_kind("top.r2"))
 
     def test_dollar_tops_are_dropped(self):
         tmp = tempfile.mkdtemp(prefix="slang_db_rev2.")

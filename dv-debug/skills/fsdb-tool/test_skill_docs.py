@@ -78,11 +78,7 @@ STALE = [
 COLUMN_REFS = [
     ("debugging-with-waveforms/SKILL.md", "inputs@produce", "timeline"),
     ("debugging-with-waveforms/SKILL.md", "actual_cyc", "timeline"),
-    ("debugging-with-waveforms/SKILL.md", "dut_signal", "errors"),
-    ("debugging-with-waveforms/mismatch.md", "row", "errors"),
-    ("debugging-with-waveforms/mismatch.md", "fields", "errors"),
-    ("debugging-with-waveforms/hang.md", "pending_at_end", "hs"),
-    ("debugging-with-waveforms/hang.md", "longest_stall_begin", "hs"),
+    ("debugging-with-waveforms/hang.md", "last_change", "last-activity"),
     ("fsdb-tool/SKILL.md", "produced", "timeline"),
     ("fsdb-class-objects/SKILL.md", "born", "objq list"),
     ("fsdb-tool/SKILL.md", "rel", "changes"),

@@ -11,7 +11,8 @@
 #   big     p3 timeline; --marker 55ns:divergence --group BIG=fixture.f0..f40 (41 signals)
 #   m2      timeline fixture.m @100ns; --group BIG=fixture.g0..g39 (stage input q0 trimmed)
 #   2d8     case_2d8 timeline out_data @2094999; --rst --log run.log --marker 2095ns:first_error
-#           --marker <deepest stage's produced>:divergence (that time is in 2d8.div, in ps)
+#           --marker <deepest stage's produced>:divergence (that time is in 2d8.div, in ps).
+#           fsdbrc reads no log: the ERROR group --log added was cut from 2d8.rc by hand
 #   nonote  (copied from skills/fsdb-tool/testdata/rc_nonote_golden.rc: p3 timeline, --rst --marker 55ns:divergence)
 Q=$1 FIX=$2 CASES=$3 O=$4; F=$FIX/fixture.fsdb; K=$FIX/simv.daidir; mkdir -p $O; cd $FIX || exit 1
 for s in p3 ms m; do $Q timeline $F --kdb $K fixture.$s @100ns --clk fixture.clk > $O/tl_$s.old.tsv; done
