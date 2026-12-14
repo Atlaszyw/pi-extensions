@@ -72,7 +72,7 @@ class CovqDaemonTest(unittest.TestCase):
         # the dv-tools layout: fsdb-tool/ and vcs-coverage-tool/ side by side (fsdb_tool imports slang_db)
         for d, files in (("fsdb-tool", ("fsdbq", "fsdbq_client.py", "fsdb_tool.py", "fsdbq_core.py", "verdi_env.sh",
                                        "slang_db.py", "vcs-compat.f")),
-                         ("vcs-coverage-tool", ("covq", "covq.py"))):
+                         ("vcs-coverage-tool", ("covq", "covq.py", "covq_el.py"))):
             os.makedirs(os.path.join(self.tmp, "skills", d))
             for f in files:
                 shutil.copy2(os.path.join(SKILLS, d, f), os.path.join(self.tmp, "skills", d, f))
@@ -177,6 +177,28 @@ class CovqDaemonTest(unittest.TestCase):
         with open(path, "w") as f:
             f.write(text.replace('emit(["test"]', 'emit(["test_name"]'))
         self.assertEqual(self.run_covq("tests", "a.vdb"), (0, "test_name\nt_a\nt_b\n", ""))
+        self.assertEqual(self.server_pid(), pid)
+
+    def test_covq_module_update_is_reloaded_without_restart(self):
+        """covq_el.py is part of covq: an update to both files, then to covq_el.py
+        alone, is served by the running server."""
+        self.run_covq("tests", "a.vdb")
+        pid = self.server_pid()
+        d = os.path.join(self.tmp, "skills", "vcs-coverage-tool")
+        el = os.path.join(d, "covq_el.py")
+        with open(el) as f:
+            el_text = f.read()
+        with open(el, "w") as f:
+            f.write(el_text + '\nTEST_HEAD = "test_name"\n')
+        with open(os.path.join(d, "covq.py")) as f:
+            text = f.read()
+        with open(os.path.join(d, "covq.py"), "w") as f:
+            f.write(text.replace("from covq_el import (", "from covq_el import (\n    TEST_HEAD,", 1)
+                    .replace('emit(["test"]', "emit([TEST_HEAD]"))
+        self.assertEqual(self.run_covq("tests", "a.vdb"), (0, "test_name\nt_a\nt_b\n", ""))
+        with open(el, "w") as f:
+            f.write(el_text + '\nTEST_HEAD = "test_id"\n')
+        self.assertEqual(self.run_covq("tests", "a.vdb"), (0, "test_id\nt_a\nt_b\n", ""))
         self.assertEqual(self.server_pid(), pid)
 
 

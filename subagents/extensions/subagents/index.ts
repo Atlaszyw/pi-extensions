@@ -26,7 +26,6 @@
  * child started with --no-skills can still resolve the skills of agents it dispatches),
  * PI_SUBAGENT_RUN_ID.
  */
-import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -46,29 +45,37 @@ import { Type } from "typebox";
 import {
 	type AgentDef,
 	appendSystemFileFor,
-	applyEvent,
 	capText,
 	childArgs,
 	childTrust,
 	discoverAgents,
-	emptyProgress,
 	findSessionFile,
 	formatDuration,
 	formatUsage,
 	hasBinary,
-	LineSplitter,
 	nextRunId,
 	type ParseFrontmatter,
 	parseIntEnv,
-	type Progress,
 	type RunStatus,
 	safeName,
 	Semaphore,
 	sessionExists,
 	sessionNameFor,
 	shortDescription,
-	type Usage,
 } from "./core.ts";
+import { ephemeralRootFor, killGroup, spawnChild, waitOrKill } from "./run.ts";
+import {
+	type Details,
+	formatRunText,
+	isDone,
+	isFailed,
+	type Job,
+	plainLine,
+	progressLine,
+	type RunRecord,
+	type RunView,
+	slim,
+} from "./text.ts";
 
 const TOOL = "subagent";
 const ENTRY = "subagent-run";
@@ -94,118 +101,6 @@ const CLI_ARGS = (() => {
 const isTruthy = (v: string | undefined) => !!v && /^(1|true|yes)$/i.test(v);
 
 const parse = parseFrontmatter as unknown as ParseFrontmatter;
-
-interface RunView {
-	id: string;
-	agent: string;
-	task: string;
-	resumed: boolean;
-	status: RunStatus;
-	startedAt?: number;
-	endedAt?: number;
-	activity: string[];
-	output: string;
-	error?: string;
-	usage: Usage;
-	model?: string;
-	sessionFile?: string;
-}
-
-interface Details {
-	runs: RunView[];
-	/** Every run failed (or the call was refused): the tool result is marked as an error. */
-	failed?: boolean;
-}
-
-/** What a finished run leaves behind for resume (also saved as a session entry). */
-interface RunRecord {
-	id: string;
-	agent: string;
-	cwd: string;
-	sessionFile: string;
-}
-
-interface Job {
-	agent?: string;
-	resume?: string;
-	task: string;
-	cwd?: string;
-}
-
-/** How to start pi again: the same runtime and script, or the same single binary. */
-function piInvocation(args: string[]): { command: string; args: string[] } {
-	const script = process.argv[1];
-	const bunVirtual = !!script && (script.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(script));
-	if (script && !bunVirtual && existsSync(script)) return { command: process.execPath, args: [script, ...args] };
-	if (!/^(node|bun)(\.exe)?$/i.test(process.execPath.split(/[\\/]/).pop() ?? "")) return { command: process.execPath, args };
-	return { command: "pi", args };
-}
-
-function killGroup(proc: ChildProcess, signal: NodeJS.Signals): void {
-	if (proc.pid === undefined || proc.exitCode !== null || proc.signalCode !== null) return;
-	try {
-		process.kill(-proc.pid, signal);
-	} catch {
-		try {
-			proc.kill(signal);
-		} catch {
-			/* gone */
-		}
-	}
-}
-
-const isDone = (s: RunStatus) => s === "completed" || s === "failed" || s === "aborted";
-const isFailed = (s: RunStatus) => s === "failed" || s === "aborted";
-
-/**
- * Per pi process, shared by every instance of this extension (/reload makes a new one):
- * running children and the temp dir for sessions that are not saved. Both are cleaned up when
- * the process exits, also when it exits without a session_shutdown (a crash, a second signal).
- */
-interface ProcessState {
-	livePids: Set<number>;
-	ephemeralRoot?: string;
-}
-const STATE_KEY = Symbol.for("pi-subagents-lite.process");
-
-function processState(): ProcessState {
-	const g = globalThis as unknown as Record<symbol, ProcessState | undefined>;
-	const existing = g[STATE_KEY];
-	if (existing) return existing;
-	const st: ProcessState = { livePids: new Set() };
-	g[STATE_KEY] = st;
-	process.on("exit", () => {
-		for (const pid of st.livePids) {
-			try {
-				process.kill(-pid, "SIGTERM");
-			} catch {
-				/* gone */
-			}
-		}
-		if (st.ephemeralRoot) rmSync(st.ephemeralRoot, { recursive: true, force: true });
-	});
-	return st;
-}
-
-/** Resolves once every process has exited; what is left after graceMs gets SIGKILL. */
-function waitOrKill(procs: ChildProcess[], graceMs: number): Promise<void> {
-	const alive = (p: ChildProcess) => p.exitCode === null && p.signalCode === null;
-	const pending = procs.filter(alive);
-	if (pending.length === 0) return Promise.resolve();
-	return new Promise((done) => {
-		let left = pending.length;
-		const timer = setTimeout(() => {
-			for (const p of pending) if (alive(p)) killGroup(p, "SIGKILL");
-			done();
-		}, graceMs);
-		for (const p of pending)
-			p.once("exit", () => {
-				if (--left > 0) return;
-				clearTimeout(timer);
-				done();
-			});
-	});
-}
 
 interface EntryLike {
 	type?: string;
@@ -290,9 +185,7 @@ export default function subagents(pi: ExtensionAPI) {
 	/** Where this session's subagent sessions go. */
 	const baseDir = (): string => {
 		if (persistent) return join(getAgentDir(), "subagent-sessions", sessionKey);
-		const st = processState();
-		st.ephemeralRoot ??= mkdtempSync(join(tmpdir(), "pi-subagents-"));
-		return join(st.ephemeralRoot, sessionKey);
+		return ephemeralRootFor(sessionKey);
 	};
 
 	const rebuild = (ctx: ExtensionContext) => {
@@ -422,58 +315,21 @@ export default function subagents(pi: ExtensionAPI) {
 				PI_SUBAGENT_SKILLS: JSON.stringify(Object.fromEntries(skillFiles)),
 				PI_SUBAGENT_RUN_ID: view.id,
 			};
-			const progress: Progress = emptyProgress();
-			let stderr = "";
-			let aborted = false;
-			const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>((done) => {
-				const inv = piInvocation(args);
-				let proc: ChildProcess;
-				try {
-					proc = spawn(inv.command, inv.args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], detached: true });
-				} catch (e) {
-					done({ code: null, signal: null, error: e instanceof Error ? e : new Error(String(e)) });
-					return;
-				}
-				live.add(proc);
-				const pid = proc.pid;
-				if (pid !== undefined) processState().livePids.add(pid);
-				let killTimer: NodeJS.Timeout | undefined;
-				const onAbort = () => {
-					aborted = true;
-					killGroup(proc, "SIGTERM");
-					killTimer = setTimeout(() => killGroup(proc, "SIGKILL"), KILL_GRACE_MS);
-					killTimer.unref?.();
-				};
-				const lines = new LineSplitter((line) => {
-					if (applyEvent(progress, line)) {
-						view.activity = [...progress.activity];
-						view.output = capText(progress.finalText, DETAILS_OUTPUT_MAX).text;
-						view.usage = { ...progress.usage };
-						view.model = progress.model;
-						changed();
-					}
-				});
-				proc.stdout?.setEncoding("utf8");
-				proc.stdout?.on("data", (d: string) => lines.push(d));
-				proc.stderr?.setEncoding("utf8");
-				proc.stderr?.on("data", (d: string) => {
-					stderr = (stderr + d).slice(-STDERR_KEEP);
-				});
-				let settled = false;
-				const finish = (r: { code: number | null; signal: NodeJS.Signals | null; error?: Error }) => {
-					if (settled) return;
-					settled = true;
-					lines.end();
-					live.delete(proc);
-					if (pid !== undefined) processState().livePids.delete(pid);
-					if (killTimer) clearTimeout(killTimer);
-					signal?.removeEventListener("abort", onAbort);
-					done(r);
-				};
-				proc.on("error", (error) => finish({ code: null, signal: null, error }));
-				proc.on("close", (code, sig) => finish({ code, signal: sig }));
-				if (signal?.aborted) onAbort();
-				else signal?.addEventListener("abort", onAbort, { once: true });
+			const { progress, finalText, stderr, aborted, outcome } = await spawnChild({
+				args,
+				cwd,
+				env,
+				graceMs: KILL_GRACE_MS,
+				signal,
+				live,
+				stderrKeep: STDERR_KEEP,
+				onProgress: (p) => {
+					view.activity = [...p.activity];
+					view.output = capText(p.finalText, DETAILS_OUTPUT_MAX).text;
+					view.usage = { ...p.usage };
+					view.model = p.model;
+					changed();
+				},
 			});
 
 			// A resumed run is a fork with an id of its own; the run it continued is left as it was.
@@ -503,7 +359,7 @@ export default function subagents(pi: ExtensionAPI) {
 			} else {
 				view.status = "completed";
 			}
-			return progress.finalText;
+			return finalText;
 		} catch (e) {
 			view.status = "failed";
 			view.error = `could not start the run: ${e instanceof Error ? e.message : String(e)}`;
@@ -704,7 +560,7 @@ export default function subagents(pi: ExtensionAPI) {
 			await Promise.all(starts.map((s) => s()));
 
 			const per = Math.min(OUTPUT_MAX_PER_RUN, Math.max(OUTPUT_MIN_PER_RUN, Math.floor(OUTPUT_BUDGET / views.length)));
-			const text = views.map((v) => runText(v, answers.get(v) ?? v.output, per)).join("\n\n");
+			const text = views.map((v) => formatRunText(v, answers.get(v) ?? v.output, per)).join("\n\n");
 			const resumable = views.filter((v) => v.sessionFile && v.startedAt);
 			const hint = resumable.length
 				? `\n\n(Continue a run with its context: subagent {resume: "${resumable[0].id}", task: "..."}.)`
@@ -828,37 +684,4 @@ export default function subagents(pi: ExtensionAPI) {
 			ctx.ui.notify(lines.join("\n"), "info");
 		},
 	});
-}
-
-// ---------------------------------------------------------------- text helpers
-
-/** A copy for details; its output is already capped (the whole answer lives in the child session). */
-function slim(v: RunView): RunView {
-	return { ...v, activity: [...v.activity] };
-}
-
-/** First non-empty line of markdown, without its heading, list and emphasis marks. */
-function plainLine(md: string): string {
-	const line = md.split("\n").map((l) => l.trim()).find((l) => l && !/^(```|---+$)/.test(l)) ?? "";
-	const t = line.replace(/^#{1,6}\s+/, "").replace(/^[-*+]\s+/, "").replace(/\*\*|__|`/g, "");
-	return t.length > 120 ? `${t.slice(0, 119)}…` : t;
-}
-
-function progressLine(views: RunView[]): string {
-	const count = (f: (s: RunStatus) => boolean) => views.filter((v) => f(v.status)).length;
-	return `subagents: ${count(isDone)}/${views.length} done, ${count((s) => s === "running")} running, ${count((s) => s === "queued")} queued`;
-}
-
-function runText(v: RunView, full: string, maxBytes: number): string {
-	const time = v.startedAt ? ` in ${formatDuration((v.endedAt ?? Date.now()) - v.startedAt)}` : "";
-	const turns = v.usage.turns ? `, ${v.usage.turns} turn${v.usage.turns > 1 ? "s" : ""}` : "";
-	const head = `## ${v.id} (${v.agent}) ${v.status}${time}${turns}`;
-	const parts = [head];
-	if (v.error) parts.push(`Error: ${v.error}`);
-	if (full.trim()) {
-		const { text, cut } = capText(full.trim(), maxBytes);
-		parts.push(text);
-		if (cut) parts.push(`[answer cut at ${Math.round(maxBytes / 1024)} KB; the whole run is in ${v.sessionFile ?? "its session"}]`);
-	} else if (!v.error) parts.push("(no answer)");
-	return parts.join("\n\n");
 }

@@ -15,7 +15,7 @@
  * the first save folds it in and deletes it, so a later reset cannot bring the old value back.
  * A legacy file that cannot be read is ignored, and left in place for the user to look at.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const COMMENT_MODES = ["block", "allow"] as const;
@@ -90,13 +90,31 @@ export function loadSettings(file: string, legacyFile?: string): Settings {
 	return settings;
 }
 
+let writeSeq = 0;
+
+function writeAtomic(file: string, text: string): void {
+	mkdirSync(dirname(file), { recursive: true });
+	const tmp = `${file}.${process.pid}.${++writeSeq}.tmp`;
+	try {
+		writeFileSync(tmp, text);
+		renameSync(tmp, file);
+	} catch (err) {
+		rmSync(tmp, { force: true });
+		throw err;
+	}
+}
+
 /**
  * Change some settings and keep the rest, keys this version does not know included. `undefined`
  * in the patch removes a key. The legacy file's model is folded in first, then the legacy file goes.
  */
 export function updateSettings(file: string, patch: Settings, legacyFile?: string): Settings {
 	const raw = readJsonObject(file) ?? {};
-	const current = loadSettings(file, legacyFile);
+	const current = checkSettings(file, raw);
+	if (current.compactionModel === undefined) {
+		const legacy = readLegacy(legacyFile).model;
+		if (legacy) current.compactionModel = legacy;
+	}
 	const next: Record<string, unknown> = { ...raw };
 
 	if (current.compactionModel !== undefined) next.compactionModel = current.compactionModel;
@@ -110,8 +128,7 @@ export function updateSettings(file: string, patch: Settings, legacyFile?: strin
 	}
 
 	const settings = checkSettings(file, next);
-	mkdirSync(dirname(file), { recursive: true });
-	writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`);
+	writeAtomic(file, `${JSON.stringify(next, null, 2)}\n`);
 	if (legacyFile && existsSync(legacyFile) && readLegacy(legacyFile).ok) rmSync(legacyFile, { force: true });
 	return settings;
 }

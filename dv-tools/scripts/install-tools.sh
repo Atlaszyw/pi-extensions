@@ -12,7 +12,7 @@ s=$pkg
 mkdir -p "$dir"
 (cd "$s/fsdb-tool" && cp fsdb_tool.py fsdbq_core.py fsdbq verdi_env.sh fsdbq_client.py slang_db.py vcs-compat.f rtlq.py rtlq.md "$dir/")
 (cd "$s/fsdb-class-objects" && cp objq objq.py fsdbobj_client.py fsdbobj.cpp build_fsdbobj.sh "$dir/")
-(cd "$s/vcs-coverage-tool" && cp covq covq.py "$dir/")
+(cd "$s/vcs-coverage-tool" && cp covq covq.py covq_el.py "$dir/")
 (cd "$s/fsdb-rc" && cp fsdbrc fsdbrc.py "$dir/")
 chmod +x "$dir/fsdbq" "$dir/covq" "$dir/fsdbrc" "$dir/objq" "$dir/build_fsdbobj.sh"
 echo "installed fsdbq, covq, fsdbrc and objq into $dir"

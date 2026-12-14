@@ -1643,19 +1643,23 @@ def _send(conn, obj):
         pass
 
 
-_COVQ = {}  # covq.py path -> ((mtime_ns, size), module)
+_COVQ = {}  # covq.py path -> (stamps of covq.py and its covq_*.py modules, module)
 
 
 def _covq_module(path):
-    """covq.py at path, loaded on first use and again after it changes: a
-    covq update needs no restart (an fsdb_tool.py update restarts the server)."""
+    """covq.py at path, loaded on first use and again after it or one of the
+    covq_*.py modules next to it changes: a covq update needs no restart (an
+    fsdb_tool.py update restarts the server)."""
+    import glob
     import importlib.util
 
-    st = os.stat(path)
-    stamp = (st.st_mtime_ns, st.st_size)
+    parts = sorted(glob.glob(os.path.join(os.path.dirname(path), "covq_*.py")))
+    stamp = tuple((p, st.st_mtime_ns, st.st_size) for p, st in ((p, os.stat(p)) for p in [path] + parts))
     hit = _COVQ.get(path)
     if hit is not None and hit[0] == stamp:
         return hit[1]
+    for p in parts:  # covq imports them by name: drop the copies an older covq imported
+        sys.modules.pop(os.path.basename(p)[:-3], None)
     spec = importlib.util.spec_from_file_location("covq_served", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

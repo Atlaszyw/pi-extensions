@@ -6,8 +6,17 @@ import { hostname } from "node:os";
 import { Type } from "typebox";
 
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
+import {
+	askTimeoutMs,
+	forceMs,
+	groupTiming,
+	isEnabled,
+	pollMs,
+	processOwner,
+	wakeMax,
+	wakeWindowMs,
+} from "./config.ts";
 import { chatButton, openChat } from "./chat.ts";
-import { GROUP_DIGEST, type DigestTiming } from "./digest.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
 	duration,
@@ -22,6 +31,16 @@ import {
 	type SenderRole,
 } from "./format.ts";
 import { GROUP_MESSAGE_TYPE, GroupChat, NOT_IN_GROUP, recordedDigestIds, type GroupHost, type GroupResult } from "./groupchat.ts";
+import {
+	CONTROL_ENTRY,
+	MESSAGE_TYPE,
+	PREDECESSOR_ENTRY,
+	REPLIED_ENTRY,
+	REPLY_ENTRY,
+	oursAfterLastMessage,
+	recordedMessageIds,
+	restoreHistory,
+} from "./history.ts";
 import { writeLogCopyBounded } from "./log.ts";
 import { PeerTracker, checkName, displayName, resolveTarget, scanPeers, shortId, timing, type Peer, type Timing } from "./peers.ts";
 import { Receiver, SeenSet } from "./receiver.ts";
@@ -29,13 +48,11 @@ import { RosterCache, membershipOf, resolveRoster, type Membership, type Resolve
 import { holdsRegistration } from "./ownership.ts";
 import { STALE_MS, USER_ID, isStale } from "./usermsg.ts";
 import { WakeLimiter } from "./wake.ts";
-import { WAKE } from "./wake.ts";
 import {
 	adoptInbox,
 	finishMessage,
 	isLink,
 	loadSecret,
-	newOwner,
 	openRoot,
 	readRegistration,
 	removeStaleSession,
@@ -52,21 +69,14 @@ import {
  * under plain node.
  */
 
-const MESSAGE_TYPE = "intercom";
 const TOOL_NAME = "intercom";
 const GROUP_TOOL_NAME = "intercom_group";
 const STATUS_KEY = "intercom";
 /** The [Group chat] button under the input box. */
 const CHAT_WIDGET = "intercom-chat";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
-const REPLY_ENTRY = "intercom-reply";
-const REPLIED_ENTRY = "intercom-replied";
-/** A control message carried out (or refused): its id, so a resume never handles it again. */
-const CONTROL_ENTRY = "intercom-control";
 /** What a session that understands group leaders' control messages advertises. */
 const LEADER_CAP = "leader-ctl";
-/** A session that took another over after /new: the session record keeps the link for resumes. */
-const PREDECESSOR_ENTRY = "intercom-predecessor";
 /** The internal command a leader's new_member runs in the member: tools cannot start a new session. */
 const RESET_COMMAND = "intercom-new";
 /** Process-wide, like OWNER_KEY: what a session that /new replaced left for the one replacing it. */
@@ -83,15 +93,11 @@ interface Handoff {
 }
 const SHUTDOWN_WRITE_MS = 1000;
 const SCAN_TIMEOUT_MS = 3000;
-const ASK_RESTORE_MS = 24 * 3600_000;
 const ERROR_NOTIFY_MS = 60_000;
 /** A wake sent this recently whose turn has not started yet still counts as in flight. */
 const WAKE_IN_FLIGHT_MS = 10_000;
 /** A forced wake that finds the session busy, compacting or starting over looks again this much later. */
 const FORCE_RETRY_MS = 2_000;
-/** setTimeout fires at once for a longer delay, so PI_INTERCOM_FORCE_MS is capped here (24.8 days). */
-const MAX_TIMER_MS = 2_147_483_647;
-const OWNER_KEY = Symbol.for("pi-intercom-lite.process");
 
 /**
  * Per-factory-instance handle. Pi caches an extension factory per working directory and
@@ -181,54 +187,6 @@ interface State {
 	chatOpen: boolean;
 	stopped: boolean;
 	lastErrorAt: number;
-}
-
-function numberEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
-	const value = Number(env[name]);
-	return Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function askTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
-	return numberEnv(env, "PI_INTERCOM_ASK_TIMEOUT_MS", 600_000);
-}
-
-function wakeWindowMs(env: NodeJS.ProcessEnv = process.env): number {
-	return numberEnv(env, "PI_INTERCOM_WAKE_WINDOW_MS", WAKE.windowMs);
-}
-
-function wakeMax(env: NodeJS.ProcessEnv = process.env): number {
-	return numberEnv(env, "PI_INTERCOM_WAKE_MAX", WAKE.max);
-}
-
-function pollMs(env: NodeJS.ProcessEnv = process.env): number {
-	return numberEnv(env, "PI_INTERCOM_POLL_MS", 2000);
-}
-
-function forceMs(env: NodeJS.ProcessEnv = process.env): number {
-	return Math.min(numberEnv(env, "PI_INTERCOM_FORCE_MS", GROUP_DIGEST.forceMs), MAX_TIMER_MS);
-}
-
-function groupTiming(env: NodeJS.ProcessEnv = process.env): DigestTiming {
-	return {
-		quietMs: numberEnv(env, "PI_INTERCOM_GROUP_QUIET_MS", GROUP_DIGEST.quietMs),
-		maxWaitMs: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAIT_MS", GROUP_DIGEST.maxWaitMs),
-		wakeGapMs: numberEnv(env, "PI_INTERCOM_GROUP_WAKE_MS", GROUP_DIGEST.wakeGapMs),
-		maxWakes: numberEnv(env, "PI_INTERCOM_GROUP_MAX_WAKES", GROUP_DIGEST.maxWakes),
-		forceMs: forceMs(env),
-	};
-}
-
-/** One owner string per process: a restarted or reloaded session gets a new one. */
-function processOwner(): string {
-	const globals = globalThis as typeof globalThis & { [OWNER_KEY]?: string };
-	globals[OWNER_KEY] ??= newOwner();
-	return globals[OWNER_KEY]!;
-}
-
-function isEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	if (env.PI_INTERCOM === "0") return false;
-	const depth = Number(env.PI_SUBAGENT_DEPTH);
-	return !(Number.isFinite(depth) && depth >= 1);
 }
 
 /** Print and JSON runs have no terminal, and must not be woken by a peer. */
@@ -921,81 +879,6 @@ async function takeSeat(s: State, handoff: Handoff): Promise<void> {
 	notify(s.ctx, `this session took over ${handoff.name ?? shortId(handoff.fromId)} in group #${seat.group}`);
 }
 
-/**
- * One of our messages (point-to-point, or a group digest) came after the model's last message:
- * the model has not read it. Entries that never reach the model (state records, labels, the
- * session name) are looked past; anything else that is a message ends the search. With
- * `pastAborted`, so is the empty assistant message pi writes when the user stops a run: the
- * model never answered what came before it.
- */
-function oursAfterLastMessage(branch: unknown[], opts: { pastAborted?: boolean } = {}): boolean {
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i] as { type?: unknown; customType?: unknown; message?: { role?: unknown; stopReason?: unknown } } | undefined;
-		if (!entry || typeof entry !== "object") continue;
-		if (opts.pastAborted && entry.type === "message" && entry.message?.role === "assistant" && entry.message.stopReason === "aborted") {
-			continue;
-		}
-		if (entry.type === "custom_message") {
-			if (entry.customType === MESSAGE_TYPE || entry.customType === GROUP_MESSAGE_TYPE) return true;
-			continue;
-		}
-		if (entry.type === "custom" || entry.type === "label" || entry.type === "session_info") continue;
-		if (entry.type === "model_change" || entry.type === "thinking_level_change") continue;
-		return false;
-	}
-	return false;
-}
-
-/** Ids of intercom messages already written into this session's record. */
-function recordedMessageIds(ctx: ExtensionContext): Set<string> {
-	const ids = new Set<string>();
-	let entries: unknown[];
-	try {
-		entries = ctx.sessionManager.getEntries();
-	} catch {
-		return ids;
-	}
-	for (const raw of entries) {
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as { type?: unknown; customType?: unknown; details?: unknown };
-		if (entry.type !== "custom_message" || entry.customType !== MESSAGE_TYPE) continue;
-		const details = entry.details as Message | undefined;
-		if (typeof details?.id === "string") ids.add(details.id);
-	}
-	return ids;
-}
-
-/** Rebuild the dedupe set and the unanswered asks from the session record. */
-function restoreFromHistory(s: State): void {
-	let entries: unknown[];
-	try {
-		entries = s.ctx.sessionManager.getEntries();
-	} catch {
-		return;
-	}
-	for (const raw of entries) {
-		if (!raw || typeof raw !== "object") continue;
-		const entry = raw as { type?: unknown; customType?: unknown; details?: unknown; data?: unknown; timestamp?: unknown };
-		const at = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : Number.NaN;
-		const nowMs = Number.isFinite(at) ? at : Date.now();
-		if (entry.type === "custom_message" && entry.customType === MESSAGE_TYPE) {
-			const details = entry.details as Message | undefined;
-			if (!details || typeof details.id !== "string" || details.v !== 1) continue;
-			s.seen.add(details.id);
-			// An ask older than a day is not something a peer still waits on; restoring it would
-			// let a later `reply` without `to` answer a question nobody listens to.
-			if (details.kind === "ask" && Date.now() - nowMs < ASK_RESTORE_MS) s.pending.add(details, nowMs);
-			continue;
-		}
-		if (entry.type !== "custom") continue;
-		const data = entry.data as { id?: unknown; replyTo?: unknown } | undefined;
-		if (entry.customType === REPLY_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
-		if (entry.customType === CONTROL_ENTRY && typeof data?.id === "string") s.seen.add(data.id);
-		if (entry.customType === PREDECESSOR_ENTRY && isLink(entry.data)) s.reg.predecessor = { id: entry.data.id, rev: entry.data.rev };
-		if (entry.customType === REPLIED_ENTRY && typeof data?.replyTo === "string") s.pending.answered(data.replyTo);
-	}
-}
-
 async function heartbeatTick(s: State): Promise<void> {
 	if (s.stopped || s.ticking) return;
 	s.ticking = true;
@@ -1287,7 +1170,7 @@ async function startRuntime(
 		onError: (error) => reportError(s, error),
 	});
 
-	restoreFromHistory(s);
+	restoreHistory(sessionEntries(s.ctx), s);
 	s.groups = new GroupChat(groupHost(s), { pollMs: pollMs(env), timing: groupTiming(env) });
 	s.groups.restore(sessionEntries(ctx));
 
@@ -1904,7 +1787,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// A message queued for the turn's end is written into the record even when the run is
 		// aborted, so look for it there. One that never arrived would be lost otherwise; that is
 		// the safety net, not the normal path.
-		const recorded = recordedMessageIds(s.ctx);
+		const recorded = recordedMessageIds(sessionEntries(s.ctx));
 		for (const msgId of [...s.deferred]) {
 			s.deferred.delete(msgId);
 			if (recorded.has(msgId)) {
@@ -1949,7 +1832,7 @@ export default function intercomExtension(pi: ExtensionAPI): void {
 		// record does not show it yet. Ask for one more round: the flush happens before the
 		// request, so the model sees it. One ask per message is enough — after the flush it is in
 		// the record — and asking again for the same id would loop.
-		const recorded = recordedMessageIds(ctx);
+		const recorded = recordedMessageIds(sessionEntries(ctx));
 		for (const msgId of s.deferred) {
 			if (recorded.has(msgId) || s.continuedFor.has(msgId)) continue;
 			s.continuedFor.add(msgId);

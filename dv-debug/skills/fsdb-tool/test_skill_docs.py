@@ -24,6 +24,16 @@ TOOLS = os.path.join(os.path.dirname(os.path.dirname(SKILLS)), "dv-tools")
 FSDBQ_DIR = os.path.join(TOOLS, "fsdb-tool")
 sys.path.insert(0, FSDBQ_DIR)
 import fsdbq_core as core  # noqa: E402
+from doc_contract import (  # noqa: E402
+    CALL_HEAD,
+    COLUMN_REFS,
+    LOG_KEYS,
+    MUST_SAY,
+    NUM_PARAMS,
+    OLD_TOOL_PATHS,
+    QUOTED_PREFIXES,
+    STALE,
+)
 
 RC_DIR = os.path.join(TOOLS, "fsdb-rc")
 fsdbrc = None
@@ -36,68 +46,11 @@ sys.path.insert(0, OBJ_DIR)
 import objq  # noqa: E402
 
 DOC_DIRS = ("fsdb-tool", "debugging-with-waveforms", "fsdb-class-objects", "fsdb-rc")
+CALL_DOC_DIRS = DOC_DIRS + ("vcs-coverage-tool",)
 SOURCES = [os.path.join(FSDBQ_DIR, "fsdbq_core.py"), os.path.join(FSDBQ_DIR, "fsdb_tool.py"), os.path.join(FSDBQ_DIR, "slang_db.py"),
            os.path.join(FSDBQ_DIR, "rtlq.py"),
            os.path.join(RC_DIR, "fsdbrc.py"),
            os.path.join(OBJ_DIR, "objq.py"), os.path.join(OBJ_DIR, "fsdbobj_client.py")]
-
-# Wording of behavior that is gone; each later change appends what it retires.
-STALE = [
-    r"object field exits? 2",
-    r"exits? 2 with a hint",
-    r"Exit codes: 2 = name not found",
-    r"\b\w+_ps\b",
-    r"values? (are )?bare hex",
-    r"--depth-limit",
-    r"\$Q rc\b",
-    r"\brc --(check|verify|note|color)",
-    r"--check\b",
-    r"unresolved",
-    r"exits? 5",
-    r"Xvfb",
-    r"\bT1-T2\b",
-    r"exact FSDB ticks",
-    r"Header only",
-    r"@<[^>]*-1>",
-    r"\+ ?\d* ?clocks?>|- ?\d+ clocks?>",
-    r"bare number",
-    r"(?<![\w.@])@\d+(?![\d.]*(fs|ps|ns|us|ms|s|cyc))\b",
-    r"\bobjs F\b",
-    r"\bfsdb_objs\b",
-    r"FSDBQ_BUILDDIR",
-    r"FSDBQ_DEBUG=1 adds the compiler",
-    r"-kdb -lca",                         # tracing needs no -kdb compile (slang reads vcs_rebuild)
-    r"-debug_access\+all -kdb",          # objq dumps need no -kdb either (checked on THU)
-    r"KDB is unavailable",
-    r"missing signal or KDB",
-    r"TB or interface signal",            # slang follows interface port connections
-    r"FSDB and KDB loaded",
-    # analyses retired: the tools read, the agent judges
-    r"\bfsdb_(timeline|errors|state|hs)\b",
-    r"\$Q (timeline|errors|state|hs)\b",
-    r"\bfsdbq (timeline|errors|state|hs)\b",
-    r"\brtl_(fsm|cdc|uninit)\b",
-    r"\bcov_why\b",
-    r"`cause`",
-    r"inputs@produce",
-    r"--timeline\b",
-    r"--errors\b",
-]
-# (doc, column word, command): the word must be in fsdbq_core.COLS[command]
-# ('objq <cmd>': objq.COLS[cmd]).
-COLUMN_REFS = [
-    ("debugging-with-waveforms/hang.md", "last_change", "last-activity"),
-    ("fsdb-class-objects/SKILL.md", "born", "objq list"),
-    ("fsdb-tool/SKILL.md", "rel", "changes"),
-    ("debugging-with-waveforms/SKILL.md", "rel", "sample"),
-]
-# Doc texts that must stay (they state an exit code's meaning).
-MUST_SAY = [
-    ("debugging-with-waveforms/preparing-dumps.md", "exit 2"),
-    ("debugging-with-waveforms/preparing-dumps.md", "Exit 1"),
-    ("fsdb-class-objects/SKILL.md", "exit 1 ("),
-]
-QUOTED_PREFIXES = ("# note:", "# at", "# window", "(none", "try:", "did you mean:")
 
 TIME = "2095000ps"
 TIME_OPTS = ("--at", "-b", "-e", "--marker")
@@ -270,16 +223,6 @@ class TestSkillDocs(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
-LOG_KEYS = {"n", "exp", "got", "sent", "received", "started", "offending"}  # run.log fields: log text, not fsdbq output
-
-
-# The tools are the dv-tools package's: skills call them by command name (on PATH; in pi the
-# dv-tools extension puts dv-tools/bin there) or as MCP tools, never by a path into a skill.
-OLD_TOOL_PATHS = re.compile(
-    r"<this skill's directory>/(fsdbq|covq|objq|fsdbrc|rtlq)|<fsdb-tool dir>|<fsdb-rc dir>|"
-    r"rtlq/rtlq\.(py|md)|python3 <rtlq>|\$RT/rtlq|\$VT/rtlq|dv-debug/skills/fsdb-tool/rtlq|dv-debug/mcp/")
-
-
 class TestToolPaths(unittest.TestCase):
     def test_mcp_server_name(self):
         """The server is dv-tools; a skill saying 'dv-debug MCP' sends a tool search the wrong way."""
@@ -334,12 +277,6 @@ class TestValueExamples(unittest.TestCase):
 # `fsdb_value fsdb=F signals=[a, b] at=<T>-1ps` in the docs: the dv-debug MCP
 # tool exists, takes those parameters, and they become words the real command
 # line accepts (same placeholders as the command templates).
-MCP_PATH = os.path.join(TOOLS, "mcp", "dv_tools_mcp.py")
-CALL_HEAD = re.compile(r"^(fsdb|cov|obj)_[a-z_]+(\s|$)")
-CALL_DOC_DIRS = DOC_DIRS + ("vcs-coverage-tool",)
-NUM_PARAMS = ("max", "depth", "max_stages", "first")
-
-
 def _split_top(s, sep=None):
     """Split on whitespace (or sep) outside [] {} and quotes."""
     out, cur, depth, angle, quote = [], "", 0, 0, None
@@ -406,6 +343,9 @@ def tool_calls(text):
     cands += [span.strip() for span in re.findall(r"`([^`\n]+)`", text)]
     cands = [re.split(r"\s+#(?:\s|$)", c)[0].strip() for c in cands]
     return [c for c in cands if CALL_HEAD.match(c) and "\u2026" not in c]
+
+
+MCP_PATH = os.path.join(TOOLS, "mcp", "dv_tools_mcp.py")
 
 
 class TestToolCalls(unittest.TestCase):
