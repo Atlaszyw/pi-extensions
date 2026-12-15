@@ -260,26 +260,36 @@ export class Timeline {
 	}
 }
 
+/** A send target as a tab offers it; `leader` marks a group's leader among the sessions on All. */
+export interface Choice {
+	label: string;
+	target: Target;
+	leader?: true;
+}
+
 /**
- * Who a tab sends to. The lobby: everyone, then the sessions running now (heartbeat seen) that are in
- * no group — a group's members are reached from its own tab, so what the user sends lands on the
- * tab they are looking at. A group's tab: the group, then its members running now. A session
- * another one took over (`replaced`) is never a target.
+ * Who a tab sends to. All: everyone, then every session running now (heartbeat seen), the leaders
+ * in `leaders` marked. A group's tab: the group, then its members running now. A session another
+ * one took over (`replaced`) is never a target.
  */
 export function targetsFor(
 	tab: TabKey,
 	members: GroupMembers,
 	peers: Peer[],
 	replaced: ReadonlySet<string> = new Set(),
-): { label: string; target: Target }[] {
-	const group = tab === "lobby" ? undefined : tab.slice(1);
-	const inGroup = new Set([...members.values()].flat());
-	const wanted = group === undefined ? (id: string) => !inGroup.has(id) : (id: string) => members.get(group)?.includes(id) ?? false;
-	const first: { label: string; target: Target } =
+	leaders: ReadonlySet<string> = new Set(),
+): Choice[] {
+	const group = tab === "all" ? undefined : tab.slice(1);
+	const wanted = group === undefined ? () => true : (id: string) => members.get(group)?.includes(id) ?? false;
+	const first: Choice =
 		group === undefined ? { label: "everyone", target: { kind: "all" } } : { label: `#${group}`, target: { kind: "group", group } };
 	const sessions = peers
 		.filter((p) => p.state === "online" && !replaced.has(p.reg.id) && wanted(p.reg.id))
-		.map((p) => ({ label: displayName(p.reg), target: { kind: "direct", id: p.reg.id } as Target }))
+		.map((p): Choice => {
+			const choice: Choice = { label: displayName(p.reg), target: { kind: "direct", id: p.reg.id } };
+			if (group === undefined && leaders.has(p.reg.id)) choice.leader = true;
+			return choice;
+		})
 		.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
 	return [first, ...sessions];
 }

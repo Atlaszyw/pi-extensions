@@ -44,10 +44,10 @@ import { GroupPanel, type PanelAction, type PanelClick, type PanelLine, type Pan
 import { PeerTracker, timing, displayName } from "./peers.ts";
 import { LIMITS } from "./store.ts";
 import type { Message } from "./store.ts";
-import { targetsFor } from "./timeline.ts";
+import { targetsFor, type Choice } from "./timeline.ts";
 import type { Entry, Measure, Timeline } from "./timeline.ts";
 import { replacedBy, saveRoster } from "./roster.ts";
-import { LOBBY, layoutTabs, seatNow, tabLabel, TAB_GAP, type TabKey } from "./tabs.ts";
+import { ALL, layoutTabs, seatNow, tabLabel, TAB_GAP, type TabKey } from "./tabs.ts";
 import { outcomeText, recipientsFor, roster, sendAsUser, skippedFor, type GroupMembers } from "./usermsg.ts";
 import type { SendOutcome, Target } from "./usermsg.ts";
 
@@ -79,7 +79,7 @@ type WindowClick =
 	| { kind: "close" }
 	| { kind: "panel"; click: PanelClick }
 	| { kind: "tab"; tab: TabKey }
-	| { kind: "target"; choice: { label: string; target: Target } }
+	| { kind: "target"; choice: Choice }
 	| { kind: "send" }
 	| { kind: "bottom" };
 /** What a session advertises when it understands a group leader's control messages. */
@@ -216,9 +216,9 @@ class ChatView implements Component, Focusable {
 	private readonly editor: Editor;
 	private isFocused = false;
 	/** Each tab's chosen send target; a tab not in here uses its first target. */
-	private readonly selections = new Map<TabKey, { label: string; target: Target }>();
+	private readonly selections = new Map<TabKey, Choice>();
 	/** The tab drawn last: when the feed moves off it because its group went, the window says so. */
-	private shownTab: TabKey = LOBBY;
+	private shownTab: TabKey = ALL;
 	/** One line above the input: why a send did not go, or what paging did. */
 	private notice: string | undefined;
 	private readonly notes: Note[] = [];
@@ -369,22 +369,24 @@ class ChatView implements Component, Focusable {
 		}
 
 		// The tab on screen went away (its group was dissolved here or in another window): the
-		// feed is on the lobby now; say why.
+		// feed is on All now; say why.
 		const tab = feed.tabs.current();
 		if (tab !== this.shownTab) {
-			if (!feed.tabs.has(this.shownTab)) this.notice = `${this.shownTab} was dissolved; back in the lobby`;
+			if (!feed.tabs.has(this.shownTab)) this.notice = `${this.shownTab} was dissolved; back to All`;
 			this.shownTab = tab;
 		}
 
-		// The top bar lists the sessions running now: in a group's tab, that group's members
-		// (its leader starred); in the lobby, the whole folder.
-		const group = tab === LOBBY ? undefined : feed.resolved().groups.find((g) => `#${g.name}` === tab);
+		// The top bar lists the sessions running now: in a group's tab, that group's members; on
+		// All, the whole folder. Leaders are starred.
+		const groups = feed.resolved().groups;
+		const group = tab === ALL ? undefined : groups.find((g) => `#${g.name}` === tab);
+		const leaders = new Set((group ? [group] : groups).flatMap((g) => (g.leader !== undefined ? [g.leader] : [])));
 		const sessions = roster(feed.tracker.peers())
 			.filter((r) => group === undefined || group.members.includes(r.id))
 			.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
 			.map((r) => {
 				const mark = r.legacy ? theme.fg("warning", "◌") : r.state === "online" ? theme.fg("success", "●") : theme.fg("dim", "○");
-				return `${group?.leader === r.id ? "★ " : ""}${cleanLabel(r.label)} ${mark}`;
+				return `${leaders.has(r.id) ? "★ " : ""}${cleanLabel(r.label)} ${mark}`;
 			});
 		// The folder is in the frame's top edge; this row has the buttons and the sessions.
 		const left = this.panel ? theme.bold(theme.fg("accent", GROUP_BUTTON)) : theme.fg("accent", GROUP_BUTTON);
@@ -665,9 +667,11 @@ class ChatView implements Component, Focusable {
 
 	// -------------------------------------------------------------- picker and input
 
-	private targets(): { label: string; target: Target }[] {
+	private targets(): Choice[] {
 		const { feed } = this.deps;
-		return targetsFor(feed.tabs.current(), feed.members(), feed.tracker.peers(), new Set(feed.resolved().redirects.keys()));
+		const resolved = feed.resolved();
+		const leaders = new Set(resolved.groups.flatMap((g) => (g.leader !== undefined ? [g.leader] : [])));
+		return targetsFor(feed.tabs.current(), feed.members(), feed.tracker.peers(), new Set(resolved.redirects.keys()), leaders);
 	}
 
 	/**
@@ -675,12 +679,12 @@ class ChatView implements Component, Focusable {
 	 * started over is followed to the session in its seat; otherwise the tab's first target (everyone,
 	 * or the group).
 	 */
-	private selection(): { label: string; target: Target } {
+	private selection(): Choice {
 		return this.choose().choice;
 	}
 
 	/** The tab's send target, and the chosen one it stands in for when that one is no longer offered. */
-	private choose(): { choice: { label: string; target: Target }; lost?: { label: string; target: Target } } {
+	private choose(): { choice: Choice; lost?: Choice } {
 		const list = this.targets();
 		const kept = this.selections.get(this.deps.feed.tabs.current());
 		if (kept) {
@@ -697,8 +701,8 @@ class ChatView implements Component, Focusable {
 	}
 
 	/** A send target as the "send to" rows show it: a radio button and its name. */
-	private choiceLabel(choice: { label: string; target: Target }): string {
-		return `${sameTarget(choice.target, this.selection().target) ? "(•)" : "( )"} ${cleanLabel(choice.label)}`;
+	private choiceLabel(choice: Choice): string {
+		return `${sameTarget(choice.target, this.selection().target) ? "(•)" : "( )"} ${choice.leader ? "★ " : ""}${cleanLabel(choice.label)}`;
 	}
 
 	/** Columns the targets may take on a "send to" row, after the lead-in and before [Send]. */
@@ -710,7 +714,7 @@ class ChatView implements Component, Focusable {
 	 * The "send to" rows from window row `top`: every target of this tab is a radio button to click
 	 * (wrapped onto more rows when they do not fit, none cut), and [Send] is at the right of the first.
 	 */
-	private pickerLines(width: number, choices: { label: string; target: Target }[], rows: number[][], top: number): string[] {
+	private pickerLines(width: number, choices: Choice[], rows: number[][], top: number): string[] {
 		const { theme } = this.deps;
 		const current = this.selection();
 		const lead = visibleWidth(PICKER_LEAD);

@@ -11,7 +11,7 @@ import { writeLogCopy } from "../extensions/intercom/log.ts";
 import { PeerTracker, timing } from "../extensions/intercom/peers.ts";
 import { saveRoster } from "../extensions/intercom/roster.ts";
 import type { Roster } from "../extensions/intercom/roster.ts";
-import { LOBBY } from "../extensions/intercom/tabs.ts";
+import { ALL } from "../extensions/intercom/tabs.ts";
 import type { TabKey } from "../extensions/intercom/tabs.ts";
 
 const temps: string[] = [];
@@ -58,7 +58,7 @@ function feedOf(root: string): Feed {
 
 const texts = (feed: Feed, tab: TabKey) => feed.tabs.timeline(tab).entries().map((e) => e.text);
 
-test("refresh puts each group's posts and its members' copies on the group's tab", async () => {
+test("refresh puts everything on All, and each group's posts and its members' copies on the group's tab", async () => {
 	const root = tmp();
 	rev = 0;
 	await setGroups(root, { alpha: [A, B], beta: [C, D] });
@@ -69,10 +69,10 @@ test("refresh puts each group's posts and its members' copies on the group's tab
 	await copy(root, A, C, "CROSS", NOW - 1000);
 	const feed = feedOf(root);
 	await feed.refresh(NOW);
-	assert.deepEqual(feed.tabs.tabs(), [LOBBY, "#alpha", "#beta"]);
+	assert.deepEqual(feed.tabs.tabs(), [ALL, "#alpha", "#beta"]);
 	assert.deepEqual(texts(feed, "#alpha"), ["ALPHA-POST", "A-TO-B"]);
 	assert.deepEqual(texts(feed, "#beta"), ["BETA-POST"]);
-	assert.deepEqual(texts(feed, LOBBY), ["TO-ALL", "CROSS"]);
+	assert.deepEqual(texts(feed, ALL), ["ALPHA-POST", "BETA-POST", "A-TO-B", "TO-ALL", "CROSS"]);
 });
 
 test("only entries that arrive after the first refresh count as unread", async () => {
@@ -83,13 +83,15 @@ test("only entries that arrive after the first refresh count as unread", async (
 	const feed = feedOf(root);
 	await feed.refresh(NOW);
 	assert.equal(feed.tabs.unread("#beta"), 0);
+	feed.tabs.show("#alpha");
 	await post(root, "beta", "NEW", NOW - 1000);
 	await feed.refresh(NOW);
 	assert.equal(feed.tabs.unread("#beta"), 1);
+	assert.equal(feed.tabs.unread(ALL), 1);
 	assert.equal(feed.tabs.unread("#alpha"), 0);
 });
 
-test("a group that leaves the roster takes its posts along; its members' copies go back to the lobby", async () => {
+test("a group that leaves the roster takes its posts along; its members' copies stay on All", async () => {
 	const root = tmp();
 	rev = 0;
 	await setGroups(root, { alpha: [A, B] });
@@ -101,8 +103,8 @@ test("a group that leaves the roster takes its posts along; its members' copies 
 
 	await setGroups(root, {});
 	await feed.refresh(NOW);
-	assert.deepEqual(feed.tabs.tabs(), [LOBBY]);
-	assert.deepEqual(texts(feed, LOBBY), ["A-TO-B"]);
+	assert.deepEqual(feed.tabs.tabs(), [ALL]);
+	assert.deepEqual(texts(feed, ALL), ["A-TO-B"]);
 
 	// The window forgot what it had read of alpha: a group of that name back in the roster shows
 	// the posts still on disk.
@@ -113,21 +115,26 @@ test("a group that leaves the roster takes its posts along; its members' copies 
 	assert.equal(feed.tabs.unread("#alpha"), 0);
 });
 
-test("loadOlder on a group tab reads that group's older posts; the lobby's reads only log/", async () => {
+test("loadOlder on a group tab reads that group's older posts, and on All every group's", async () => {
 	const root = tmp();
 	rev = 0;
-	await setGroups(root, { alpha: [A, B] });
+	await setGroups(root, { alpha: [A, B], beta: [C, D] });
 	for (let i = 0; i < 305; i++) await post(root, "alpha", `P${i}`, NOW - 400_000 + i * 1000);
+	for (let i = 0; i < 303; i++) await post(root, "beta", `Q${i}`, NOW - 400_000 + i * 1000 + 500);
 	const feed = feedOf(root);
 	await feed.refresh(NOW);
 	assert.equal(texts(feed, "#alpha").length, 300);
-
-	assert.deepEqual(await feed.loadOlder(LOBBY), { read: 0, here: 0 });
-	assert.equal(texts(feed, "#alpha").length, 300);
+	assert.equal(texts(feed, "#beta").length, 300);
 
 	assert.deepEqual(await feed.loadOlder("#alpha"), { read: 5, here: 5 });
 	assert.equal(texts(feed, "#alpha")[0], "P0");
+	assert.equal(texts(feed, "#beta").length, 300, "#alpha's page does not read beta's posts");
 	assert.deepEqual(await feed.loadOlder("#alpha"), { read: 0, here: 0 });
+
+	assert.deepEqual(await feed.loadOlder(ALL), { read: 3, here: 3 });
+	assert.equal(texts(feed, "#beta")[0], "Q0");
+	assert.deepEqual(texts(feed, ALL).slice(0, 3), ["P0", "Q0", "P1"]);
+	assert.deepEqual(await feed.loadOlder(ALL), { read: 0, here: 0 });
 });
 
 test("loadOlder reports a batch with nothing for this tab apart from no more files", async () => {
@@ -140,10 +147,10 @@ test("loadOlder reports a batch with nothing for this tab apart from no more fil
 	await copy(root, "user", "*", "OLD-TO-ALL", NOW - 3 * 86_400_000 + 1000);
 	const feed = feedOf(root);
 	await feed.refresh(NOW);
-	assert.deepEqual(texts(feed, LOBBY), []);
+	assert.deepEqual(texts(feed, ALL), ["ALPHA-POST"]);
 
 	assert.deepEqual(await feed.loadOlder("#alpha"), { read: 2, here: 0 });
-	assert.deepEqual(texts(feed, LOBBY), ["OLD-C-TO-D", "OLD-TO-ALL"]);
+	assert.deepEqual(texts(feed, ALL), ["OLD-C-TO-D", "OLD-TO-ALL", "ALPHA-POST"]);
 	assert.deepEqual(await feed.loadOlder("#alpha"), { read: 0, here: 0 });
 });
 
@@ -155,5 +162,5 @@ test("loadOlder says full when the tab holds all it can", async () => {
 	const feed = new Feed(root, new PeerTracker(timing({})), { max: 1 });
 	await feed.refresh(NOW);
 	assert.equal(await feed.loadOlder("#alpha"), "full");
-	assert.deepEqual(await feed.loadOlder(LOBBY), { read: 0, here: 0 });
+	assert.equal(await feed.loadOlder(ALL), "full");
 });

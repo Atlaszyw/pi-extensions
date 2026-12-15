@@ -8,7 +8,7 @@ import { listLogDays, listLogKeys, logDay, readLogMessage } from "./log.ts";
 import { displayName, scanPeers } from "./peers.ts";
 import type { PeerTracker } from "./peers.ts";
 import { RosterCache, foldIfNeeded, resolveRoster, type ResolvedRoster } from "./roster.ts";
-import { LOBBY, TabbedTimeline, seatsFrom, type TabKey } from "./tabs.ts";
+import { ALL, TabbedTimeline, seatsFrom, type TabKey } from "./tabs.ts";
 import { entryFromLog, entryFromPost } from "./timeline.ts";
 import type { Entry } from "./timeline.ts";
 import type { GroupMembers } from "./usermsg.ts";
@@ -150,8 +150,8 @@ export class Feed {
 
 	/**
 	 * Reads up to one page of entries older than everything loaded from the sources of one tab:
-	 * log/, and for a group's tab that group's posts. What is read goes to whichever tab it is on;
-	 * `read` counts the files, `here` what landed on this tab. "full" when this tab is.
+	 * log/, and the posts of the tab's group (on All, of every group). What is read goes to the
+	 * tabs it is on; `read` counts the files, `here` what landed on this tab. "full" when this tab is.
 	 */
 	async loadOlder(tab: TabKey): Promise<{ read: number; here: number } | "full"> {
 		const room = this.max - this.tabs.timeline(tab).entries().length;
@@ -174,10 +174,10 @@ export class Feed {
 				if (count >= want) break;
 			}
 		}
-		const group = tab === LOBBY ? undefined : tab.slice(1);
-		const keys = group !== undefined ? this.groupKeys.get(group) : undefined;
-		const floor = group !== undefined ? this.floors.get(groupFloor(group)) : undefined;
-		if (group !== undefined && keys && floor !== undefined) {
+		for (const group of tab === ALL ? [...this.groupKeys.keys()] : [tab.slice(1)]) {
+			const keys = this.groupKeys.get(group);
+			const floor = this.floors.get(groupFloor(group));
+			if (!keys || floor === undefined) continue;
 			for (const key of keys.filter((k) => k < floor).slice(-want)) {
 				found.push({ source: groupFloor(group), key, id: `g:${group}:${key}`, read: () => this.readPost(group, key) });
 			}

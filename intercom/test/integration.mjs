@@ -2156,13 +2156,13 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	};
 	/** The window is on screen: its [Back to session] was drawn after the session's [Group chat] (which it covers). */
 	const isOpen = () => screen().lastIndexOf("[Back to session]") > screen().lastIndexOf("[Group chat]");
-	/** The send targets the window offers, as drawn last ("everyone / a / zz"), and the one chosen. */
+	/** The send targets the window offers, as drawn last ("everyone / a / zz"; a leader's star left out), and the one chosen. */
 	const targetRow = () => {
 		// "To" and two spaces: a notice or a post can say "To" too.
 		const row = rowOf("To  ");
 		return row === undefined ? "" : plainRow(rowText(row));
 	};
-	const targets = () => [...targetRow().matchAll(/\((?:•| )\) (\S+)/g)].map((m) => m[1]).join(" / ");
+	const targets = () => [...targetRow().matchAll(/\((?:•| )\) (?:★ )?(\S+)/g)].map((m) => m[1]).join(" / ");
 	/** A click on [Send] in the "To" row (a notice above it can name [Send] too). */
 	const clickSend = async () => {
 		const row = rowOf("To  ");
@@ -2171,7 +2171,7 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		assert.ok(at >= 0, "[Send] in the To row");
 		await clickScreen(cellWidth(shown.slice(0, at)) + 2, row);
 	};
-	const chosen = () => /\(•\) (\S+)/.exec(targetRow())?.[1];
+	const chosen = () => /\(•\) (?:★ )?(\S+)/.exec(targetRow())?.[1];
 	const quit = async () => {
 		// The window closes with a click only; then Ctrl+C empties the session's input box and,
 		// once pi's double-press time is over, Ctrl+D on the empty box ends the session.
@@ -2186,7 +2186,7 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		if (code === "still running") child.kill("SIGKILL");
 		assert.notEqual(code, "still running", "the session ends");
 	};
-	const chat = { screen, since, write, alive, click, clickText, clickSend, wheelUp, rowOf, rowText, isOpen, targets, chosen, open: openWindow, quit };
+	const chat = { screen, since, write, alive, click, clickText, clickSend, wheelUp, rowOf, rowText, isOpen, targetRow, targets, chosen, open: openWindow, quit };
 	if (open) await openWindow();
 	return chat;
 }
@@ -2269,9 +2269,11 @@ async function openOnLongPost() {
 	const cwd = workdir();
 	await seedLongPost(cwd);
 	const chat = await chatInTerminal(cwd);
-	// The post is in #design: the window opens on the lobby, so click that tab (row 2, after "[Lobby]  ").
+	// The post is in #design: the window opens on All, which shows it too; click #design's tab
+	// (row 2, after "[All]  ") all the same, where it is the only post.
 	await eventually(() => chat.screen().includes("[#design]"), 20000, "the tab row");
-	await chat.click(11, 2);
+	await chat.click(9, 2);
+	await eventually(() => chat.chosen() === "#design", 20000, "#design's tab");
 	await eventually(() => chat.screen().includes("END-OF-LONG"), 20000, "the window to show the end of the long post");
 	assert.ok(!chat.screen().includes("TOP-OF-LONG"), "the start of the long post is above the window at first");
 	return chat;
@@ -3053,7 +3055,7 @@ test("chat: a message for a session that stopped meanwhile is not sent to everyo
 	}
 });
 
-test("chat: each group is its own tab", async () => {
+test("chat: All shows every group's posts; each group is its own tab", async () => {
 	const cwd = workdir();
 	const root = intercomRoot(cwd);
 	const id = (n) => `0193aaaa-bbbb-7ccc-8ddd-eeeeffff000${n}`;
@@ -3065,19 +3067,54 @@ test("chat: each group is its own tab", async () => {
 	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => chat.screen().includes("[#beta]"), 20000, "the tab row");
-		// Give the first load time to draw: the lobby shows neither group's post.
-		await sleep(1500);
-		assert.ok(!chat.screen().includes("ALPHA-POST"), "the lobby does not show #alpha's post");
-		// "[Lobby]" is 7 columns, then two spaces: [#alpha] starts at column 10.
-		await chat.click(11, 2);
-		await eventually(() => chat.screen().includes("ALPHA-POST"), 5000, "#alpha's post on its tab");
+		await eventually(() => chat.screen().includes("ALPHA-POST") && chat.screen().includes("BETA-POST"), 20000, "both groups' posts on All");
+		assert.equal(chat.chosen(), "everyone");
+		// "[All]" is 5 columns, then two spaces: [#alpha] starts at column 8.
+		await chat.click(9, 2);
 		await eventually(() => chat.chosen() === "#alpha", 5000, "#alpha as the tab's send target");
+		const onAlpha = chat.screen().length;
 		await post("beta", id(3), "BETA-NEW", 0);
-		await eventually(() => chat.screen().includes("[#beta 1]"), 10000, "an unread count on #beta");
-		assert.ok(!chat.screen().includes("BETA-POST"), "#beta's posts never showed");
-		assert.ok(!chat.screen().includes("BETA-NEW"), "#beta's posts never showed");
+		await eventually(() => chat.since(onAlpha).includes("[#beta 1]"), 10000, "an unread count on #beta");
+		assert.ok(chat.since(onAlpha).includes("[All 1]"), "an unread count on All");
+		assert.ok(!chat.since(onAlpha).includes("BETA-NEW"), "#beta's post does not show on #alpha");
+		// Back on All: the post shows, and it is read on #beta too.
+		const back = chat.screen().length;
+		await chat.clickText("[All 1]");
+		await eventually(() => chat.since(back).includes("BETA-NEW"), 5000, "the new post on All");
+		await eventually(() => chat.since(back).includes("[#beta]"), 5000, "#beta's unread count cleared");
+		assert.equal(chat.chosen(), "everyone");
 	} finally {
 		await chat.quit();
+	}
+});
+
+test("chat: All offers every running session with the leaders starred; a group's tab only its members", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	const c = await session(cwd, "c", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.targets() === "everyone / a / b / c / zz", 20000, "every running session on All, members of a group too");
+		assert.match(chat.targetRow(), /\( \) ★ a /, "a leads alpha");
+		assert.doesNotMatch(chat.targetRow(), /★ [bc]/);
+		// A leader is reached from All directly.
+		await chat.clickText("★ a");
+		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
+		chat.write("FROM-ALL");
+		await sleep(150);
+		chat.write("\r");
+		await eventually(() => userMessageWith(a, "FROM-ALL"), 10000, "the message to reach a");
+		assert.equal(userMessageWith(b, "FROM-ALL"), undefined, "only a got it");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets() === "#alpha / a / b", 5000, "#alpha and its members on its tab");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+		await c.stop();
 	}
 });
 
