@@ -77,15 +77,8 @@ import {
 	type WatchSpec,
 } from "./manager.ts";
 import { detectDivertedOutput, detectOutputRedirect, detectShellBackground } from "./shell.ts";
-import {
-	type CheckPolicy,
-	keyCounts,
-	MonitorWidget,
-	oneLine,
-	PANEL_OVERLAY,
-	ProcessBar,
-	ProcessPanel,
-} from "./ui.ts";
+import { openFloating } from "../../../tui-kit/window.ts";
+import { type CheckPolicy, keyCounts, MonitorWidget, oneLine, type ProcessBar, processBar, ProcessPanel } from "./ui.ts";
 import {
 	CHECK_BRIEF_LINES,
 	CHECKS_OFF_NOTE,
@@ -564,7 +557,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 			ui?.setWidget(
 				BAR_KEY,
 				(tui, theme) => {
-					const widget: ProcessBar = new ProcessBar(tui, theme, {
+					const widget: ProcessBar = processBar(tui, theme, {
 						procs: () => manager?.list() ?? [],
 						blocking,
 						open: () => openPanel(),
@@ -1415,62 +1408,45 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	/**
 	 * The panel over the session, from the bar's [Processes] or a process in the monitor; on this
-	 * process's log when given. Only reachable with the mouse, so only in fullscreen mode.
+	 * process's log when given. Opened with the mouse only, so only in fullscreen mode.
 	 */
 	function openPanel(focus?: Proc) {
 		const u = ui;
 		if (!u || uiMode !== "tui" || panelOpen) return;
 		panelOpen = true;
-		let closing = false;
-		void u
-			.custom<void>(
-				(tui, theme, _keybindings, done) => {
-					const close = () => {
-						if (closing) return;
-						closing = true;
-						done(undefined);
-					};
-					const panel = new ProcessPanel(tui, theme, {
-						procs: () => manager?.list() ?? [],
-						kill: (p) => void manager?.kill(p, "user"),
-						clear: () => manager?.clear().length ?? 0,
-						monitor: () => ({ on: monitorOn, pin: monitorPin }),
-						setMonitor: (on, pin) => {
-							monitorOn = on;
-							monitorPin = on ? pin : undefined;
-							syncMonitor();
-						},
-						checks: () => ({ policy: checkPolicy, paused: autoPaused !== undefined, choices: CHECK_CHOICES }),
-						setPolicy: (policy) => setPolicy(policy),
-						setCheck: (p, seconds) => {
-							setCheck(p, seconds, "user");
-							return `Checks of ${p.id}: ${seconds > 0 ? `every ${formatInterval(p.checkEveryMs / 1000)}` : "off"}`;
-						},
-						close,
-						// Focus leaves the open panel only when the session underneath needs the user (an
-						// extension asks a question or wants a confirmation). That dialog would take what
-						// is typed while the panel hides it, so the panel steps aside. Not from inside
-						// pi's focus change: closing moves focus again.
-						focusLost: () =>
-							setTimeout(() => {
-								if (closing) return;
-								close();
-								u.notify("Process panel closed: this session is waiting for your answer", "info");
-							}, 0),
-						// pi disposes the panel after done(), and also on reload or a session switch.
-						onDispose: () => {
-							closing = true;
-							panelOpen = false;
-						},
-					});
-					if (focus) panel.focusProc(focus);
-					return panel;
+		void openFloating(
+			u,
+			{
+				steppedAside: "Process panel closed: something else in pi took the keyboard",
+				// pi disposes the panel after it closes, and also on reload or a session switch.
+				onClosed: () => {
+					panelOpen = false;
 				},
-				{ overlay: true, overlayOptions: PANEL_OVERLAY },
-			)
-			.catch(() => {
-				panelOpen = false;
-			});
+			},
+			(deps) => {
+				const panel = new ProcessPanel(deps, {
+					procs: () => manager?.list() ?? [],
+					kill: (p) => void manager?.kill(p, "user"),
+					clear: () => manager?.clear().length ?? 0,
+					monitor: () => ({ on: monitorOn, pin: monitorPin }),
+					setMonitor: (on, pin) => {
+						monitorOn = on;
+						monitorPin = on ? pin : undefined;
+						syncMonitor();
+					},
+					checks: () => ({ policy: checkPolicy, paused: autoPaused !== undefined, choices: CHECK_CHOICES }),
+					setPolicy: (policy) => setPolicy(policy),
+					setCheck: (p, seconds) => {
+						setCheck(p, seconds, "user");
+						return `Checks of ${p.id}: ${seconds > 0 ? `every ${formatInterval(p.checkEveryMs / 1000)}` : "off"}`;
+					},
+				});
+				if (focus) panel.focusProc(focus);
+				return panel;
+			},
+		).catch(() => {
+			panelOpen = false;
+		});
 	}
 
 	/**

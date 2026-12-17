@@ -1158,7 +1158,7 @@ test("[Move to background] moves a running bash command to the background and en
 	}
 });
 
-test("the bar opens the panel, where a process is stopped and cleared; no key does anything there", async () => {
+test("the bar opens the panel, where a process is stopped and cleared; keys move around the panel", async () => {
 	requests = [];
 	const tui = startTui();
 	try {
@@ -1166,17 +1166,57 @@ test("the bar opens the panel, where a process is stopped and cleared; no key do
 		await tui.type("SLEEPER");
 		await tui.click("[Processes]");
 		await eventually(() => tui.posOf("[Stop p1]") !== undefined, 5000, "the panel");
-		// Esc, Ctrl+C, q and x closed the panel or stopped a process once; now they do nothing.
-		for (const key of ["\x1b", "\x03", "q", "x", "\r"]) {
+		await eventually(() => tui.since(0).includes("Esc close"), 5000, "the keys in the bottom edge");
+		// Ctrl+C, q and x are no keys of the panel: nothing happens, and nothing reaches the session.
+		for (const key of ["\x03", "q", "x"]) {
 			tui.write(key);
 			await sleep(150);
 		}
 		await sleep(500);
+		assert.ok(tui.posOf("[Stop p1]") !== undefined, "the panel is still open");
+		// ↓ stays on the only process; Enter opens its log, Esc goes back to the list.
+		tui.write("\x1b[B");
+		await sleep(150);
+		tui.write("\r");
+		await eventually(() => tui.posOf("[Back to list]") !== undefined, 5000, "p1's log");
+		tui.write("\x1b");
+		await eventually(() => tui.posOf("[View log]") !== undefined, 5000, "the list again");
 		await tui.click("[Stop p1]");
 		await tui.click("[Clear finished]");
 		await eventually(() => tui.since(0).includes("Cleared 1 finished process"), 5000, "p1 cleared");
 		await eventually(() => tui.since(0).includes("No background processes yet"), 5000, "the empty list");
-		await tui.click("[Close]");
+		// Esc on the list closes the panel.
+		tui.write("\x1b");
+		await eventually(() => tui.posOf("No background processes yet") === undefined, 5000, "the panel closed by Esc");
+	} finally {
+		await tui.stop();
+	}
+});
+
+test("Esc held on the panel closes it and does not interrupt the agent's turn", async () => {
+	requests = [];
+	const tui = startTui();
+	try {
+		await tui.ready();
+		await tui.type("SLEEPER");
+		await eventually(() => requests.some((r) => r.last === "ACK-TOOL" || r.role === "tool"), 10000, "the start");
+		await sleep(800);
+		await tui.type("WAIT_SLEEPER");
+		// The bar offers [Move to background] while the agent's turn waits for the process.
+		await eventually(() => tui.posOf("[Move to background]") !== undefined, 10000, "the wait to start");
+		await tui.click("[Processes]");
+		await eventually(() => tui.posOf("[Stop p1]") !== undefined, 5000, "the panel");
+		// The first Esc closes the panel; the ones after it must not reach the session, where Esc aborts the turn.
+		// 150 ms apart: closer presses can reach pi in one read, which it does not take as separate Escs.
+		for (let i = 0; i < 4; i++) {
+			tui.write("\x1b");
+			await sleep(150);
+		}
+		await eventually(() => tui.posOf("[Stop p1]") === undefined, 5000, "the panel closed");
+		await sleep(1500);
+		assert.ok(tui.posOf("[Move to background]") !== undefined, "the agent still waits: its turn was not interrupted");
+		assert.ok(!requests.some((r) => r.role === "tool" && /^stopped waiting/.test(r.last)), "the wait did not end");
+		await tui.click("[Move to background]");
 	} finally {
 		await tui.stop();
 	}

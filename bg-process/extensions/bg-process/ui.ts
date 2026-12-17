@@ -1,36 +1,32 @@
 /**
- * What people see of background processes in pi's interactive terminal, driven by the mouse
- * only: there are no keys and no commands.
+ * What people see of background processes in pi's interactive terminal, driven by the mouse, with
+ * keys inside the panel. There are no commands.
  *
  * - The bar under the input box: [Processes] opens the panel, next to how many processes run and
  *   failed; [Move to background] shows while a bash command runs in the foreground or the agent waits for a
  *   process, and moves them to the background.
  * - The monitor above the input box: live output of running processes. A click on a process
  *   opens its log in the panel; [Hide] hides the monitor.
- * - The panel, floating over the session: the list (a click selects a process, a second click
- *   opens its log), the log of one process, buttons to stop and clear processes and to scroll
- *   sideways, and choices for the monitor and periodic checks. [Close] is the only way out.
+ * - The panel, floating over the session (a tui-kit floating window): the list (a click selects a
+ *   process, a second click opens its log), the log of one process, buttons to stop and clear
+ *   processes and to scroll sideways, and choices for the monitor and periodic checks. Keys move
+ *   around it (its bottom edge lists them); [Close] or Esc on the list closes it.
  *
  * pi hands the mouse over in fullscreen mode only. In regular mode the bar says so, the monitor
- * still shows, and nothing opens the panel (it could not be closed again).
+ * still shows, and nothing opens the panel.
  *
  * Drawing and click regions only; index.ts owns the processes and the settings.
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import {
-	type Component,
-	type Focusable,
-	sliceByColumn,
-	truncateToWidth,
-	type TUI,
-	type TuiMouseEvent,
-	type TuiMouseEventResult,
-	visibleWidth,
-} from "@earendil-works/pi-tui";
+import { type Component, sliceByColumn, truncateToWidth, type TUI, type TuiMouseEvent, type TuiMouseEventResult, visibleWidth } from "@earendil-works/pi-tui";
 
-import { classifyLine, type KeyKind } from "./digest.ts";
+import { type BodyLine, clickOf, drawRow, measure } from "../../../tui-kit/draw.ts";
 import { type Columns, hStep, hWindow, maxOffset } from "../../../tui-kit/hscroll.ts";
+import type { KeyGroup } from "../../../tui-kit/keys.ts";
+import { button, flow, type Hit, label, radio, type Seg } from "../../../tui-kit/layout.ts";
+import { ButtonBar, FloatingWindow, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
+import { classifyLine, type KeyKind } from "./digest.ts";
 import { describeStatus, formatDuration, formatInterval, type Line, type Proc } from "./manager.ts";
 
 // ---------------------------------------------------------------- shared text helpers
@@ -77,88 +73,6 @@ function visibleSlice(text: string, off: number, view: number): string {
  */
 export type CheckPolicy = { mode: "auto" } | { mode: "off" } | { mode: "every"; seconds: number };
 
-// ---------------------------------------------------------------- click regions
-
-/** A piece of a row: plain text (measured for its columns), how to draw it, and what a click on it does. */
-interface Seg<A> {
-	text: string;
-	style?: (text: string) => string;
-	click?: A;
-}
-
-interface Hit<A> {
-	row: number;
-	/** First column, 0-based, and one past the last. */
-	start: number;
-	end: number;
-	action: A;
-}
-
-function hitAt<A>(hits: Hit<A>[], x: number, y: number): A | undefined {
-	return hits.find((h) => h.row === y && x >= h.start && x < h.end)?.action;
-}
-
-/** Segments laid out on rows of `width` columns, `gap` spaces apart, wrapped between segments. */
-function flow<A>(items: Seg<A>[], width: number, gap = 2): Seg<A>[][] {
-	const rows: Seg<A>[][] = [];
-	let row: Seg<A>[] = [];
-	let used = 0;
-	for (const item of items) {
-		const w = visibleWidth(item.text);
-		if (row.length > 0 && used + gap + w > width) {
-			rows.push(row);
-			row = [];
-			used = 0;
-		}
-		if (row.length > 0) {
-			row.push({ text: " ".repeat(gap) });
-			used += gap;
-		}
-		row.push(item);
-		used += w;
-	}
-	if (row.length > 0) rows.push(row);
-	return rows;
-}
-
-/** One row of segments drawn from column `col`; its click regions (cut at column `limit`) go into `hits`. */
-function draw<A>(segs: Seg<A>[], row: number, col: number, limit: number, hits: Hit<A>[]): string {
-	let at = col;
-	const out: string[] = [];
-	for (const seg of segs) {
-		const w = visibleWidth(seg.text);
-		if (seg.click !== undefined && at < limit) hits.push({ row, start: at, end: Math.min(at + w, limit), action: seg.click });
-		out.push(seg.style ? seg.style(seg.text) : seg.text);
-		at += w;
-	}
-	return out.join("");
-}
-
-/** Mouse handling shared by every clickable thing here: the press is claimed too, so pi turns the release into a click instead of starting a text selection. */
-function mouse<A>(hits: Hit<A>[], event: TuiMouseEvent, act: (action: A, event: TuiMouseEvent) => void): TuiMouseEventResult | undefined {
-	if (event.button !== "left") return undefined;
-	const hit = hitAt(hits, event.x, event.y);
-	if (hit === undefined) return undefined;
-	if (event.type === "press") return { handled: true, render: false };
-	if (event.type !== "click") return undefined;
-	act(hit, event);
-	return { handled: true };
-}
-
-const button = <A>(t: Theme, label: string, click: A, tone: "accent" | "warning" = "accent"): Seg<A> => ({
-	text: `[${label}]`,
-	style: (s) => t.fg(tone, s),
-	click,
-});
-
-const radio = <A>(t: Theme, label: string, chosen: boolean, click: A): Seg<A> => ({
-	text: `${chosen ? "(•)" : "( )"} ${label}`,
-	style: (s) => (chosen ? t.bold(t.fg("accent", s)) : t.fg("muted", s)),
-	click,
-});
-
-const label = <A>(t: Theme, text: string, tone: "dim" | "warning" | "muted" = "dim"): Seg<A> => ({ text, style: (s) => t.fg(tone, s) });
-
 // ---------------------------------------------------------------- the bar under the input box
 
 export interface BarHost {
@@ -172,49 +86,28 @@ export interface BarHost {
 
 type BarClick = "open" | "background";
 
+export type ProcessBar = ButtonBar<BarClick>;
+
 /** [Processes] and what runs, and [Move to background] while something blocks the agent. */
-export class ProcessBar implements Component {
-	private readonly tui: TUI;
-	private readonly theme: Theme;
-	private readonly host: BarHost;
-	private hits: Hit<BarClick>[] = [];
-
-	constructor(tui: TUI, theme: Theme, host: BarHost) {
-		this.tui = tui;
-		this.theme = theme;
-		this.host = host;
-	}
-
-	invalidate(): void {}
-
-	render(width: number): string[] {
-		const t = this.theme;
-		this.hits = [];
-		// pi passes a handle that follows the renderer, so a switch of mode in /settings shows here.
-		if (this.tui.mode !== "fullscreen") {
-			return [truncateToWidth(t.fg("dim", " The process panel and Move to background work with the mouse, in pi's fullscreen mode (TUI mode in /settings)"), width, "…")];
-		}
-		const procs = this.host.procs();
-		const running = procs.filter((p) => p.alive).length;
-		const failed = procs.filter((p) => p.status === "failed").length;
-		const segs: Seg<BarClick>[] = [button(t, "Processes", "open")];
-		const counts = [running ? `${running} running` : procs.length ? `${procs.length} finished` : "", failed ? `${failed} failed` : ""].filter(Boolean);
-		if (counts.length) segs.push({ text: counts.join(" · "), style: (s) => (failed ? t.fg("error", s) : t.fg("dim", s)) });
-		if (this.host.blocking()) segs.push(button(t, "Move to background", "background", "warning"));
-		const row = flow(segs, Math.max(1, width - 1))[0] ?? [];
-		return [truncateToWidth(` ${draw(row, 0, 1, width, this.hits)}`, width, "…")];
-	}
-
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return mouse(this.hits, event, (action) => {
-			if (action === "open") this.host.open();
-			else this.host.background();
-		});
-	}
-
-	dispose(): void {
-		this.host.onDispose();
-	}
+export function processBar(tui: TUI, theme: Theme, host: BarHost): ProcessBar {
+	return new ButtonBar<BarClick>(tui, theme, {
+		segs: () => {
+			const procs = host.procs();
+			const running = procs.filter((p) => p.alive).length;
+			const failed = procs.filter((p) => p.status === "failed").length;
+			const segs: Seg<BarClick>[] = [button("Processes", "open")];
+			const counts = [running ? `${running} running` : procs.length ? `${procs.length} finished` : "", failed ? `${failed} failed` : ""].filter(Boolean);
+			if (counts.length) segs.push(label(counts.join(" · "), failed ? "error" : "dim"));
+			if (host.blocking()) segs.push(button("Move to background", "background", true));
+			return segs;
+		},
+		act: (action) => {
+			if (action === "open") host.open();
+			else host.background();
+		},
+		mouseOnly: "The process panel and Move to background work with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
+		onDispose: () => host.onDispose(),
+	});
 }
 
 // ---------------------------------------------------------------- monitor widget
@@ -329,7 +222,7 @@ export class MonitorWidget implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return mouse(this.hits, event, (action) => {
+		return clickOf(this.hits, event, (action) => {
 			if (action.kind === "hide") this.host.hide();
 			else this.host.open(action.proc);
 		});
@@ -345,15 +238,6 @@ export class MonitorWidget implements Component {
 
 // ---------------------------------------------------------------- the panel
 
-/** Share of the terminal's height the panel takes; one free row and column around it. */
-const PANEL_HEIGHT = 0.85;
-export const PANEL_OVERLAY = { anchor: "center" as const, width: "90%" as const, maxHeight: "85%" as const, margin: 1 };
-
-/** Rows the panel gets: all pi allows the overlay (it cuts off whatever is past that). */
-function panelRows(terminalRows: number): number {
-	return Math.max(1, Math.min(Math.floor(terminalRows * PANEL_HEIGHT), terminalRows - 2));
-}
-
 export interface PanelHost {
 	procs(): Proc[];
 	kill(proc: Proc): void;
@@ -366,14 +250,9 @@ export interface PanelHost {
 	setPolicy(policy: CheckPolicy): string;
 	/** Periodic checks of one running process every `seconds`, or none for 0; what changed, to show. */
 	setCheck(proc: Proc, seconds: number): string;
-	close(): void;
-	/** Keyboard focus left the panel while it is open: something in the session wants the user. */
-	focusLost(): void;
-	onDispose(): void;
 }
 
 type PanelClick =
-	| { kind: "close" }
 	| { kind: "row"; proc: Proc }
 	| { kind: "logs" }
 	| { kind: "list" }
@@ -389,48 +268,28 @@ type PanelClick =
 	| { kind: "policy"; policy: CheckPolicy }
 	| { kind: "check"; seconds: number };
 
-const CLOSE = "[Close]";
-
-export class ProcessPanel implements Component, Focusable {
-	/** Fullscreen viewport keys (PgUp, PgDn) come here, where they do nothing, instead of scrolling the session under the panel. */
-	readonly capturesViewportInput = true;
+export class ProcessPanel extends FloatingWindow<PanelClick> {
 	private selected: Proc | undefined;
 	private mode: "list" | "logs" = "list";
 	/** Logs mode: only error, warning and summary lines. */
 	private keyOnly = false;
 	/** Logs mode: absolute number of the top line shown, or undefined to follow new output. */
 	private top: number | undefined;
-	/** Columns scrolled to the right ([◀] [▶]): the command column in the list, the lines in a log. */
+	/** Columns scrolled to the right ([◀] [▶], ←→): the command column in the list, the lines in a log. */
 	private hOffset = 0;
 	/** The furthest right worth scrolling, and the scrolled width, as of the last render. */
 	private hMax = 0;
 	private hView = 0;
-	/** Rows of output in logs mode, as of the last render. */
+	/** Rows of output in logs mode, and rows of the process table in list mode, as of the last render. */
 	private room = 1;
-	/** What the last click did, in the bottom edge until the next click. */
-	private notice: string | undefined;
-	private hits: Hit<PanelClick>[] = [];
-	private isFocused = false;
+	private listRows = 1;
 	private readonly ticker: NodeJS.Timeout;
-	private readonly tui: TUI;
-	private readonly theme: Theme;
 	private readonly host: PanelHost;
 
-	constructor(tui: TUI, theme: Theme, host: PanelHost) {
-		this.tui = tui;
-		this.theme = theme;
+	constructor(deps: WindowDeps, host: PanelHost) {
+		super(deps);
 		this.host = host;
 		this.ticker = setInterval(() => this.tui.requestRender(), 500);
-	}
-
-	get focused(): boolean {
-		return this.isFocused;
-	}
-
-	set focused(value: boolean) {
-		const lost = this.isFocused && !value;
-		this.isFocused = value;
-		if (lost) this.host.focusLost();
 	}
 
 	/** Open on this process's log. */
@@ -441,53 +300,36 @@ export class ProcessPanel implements Component, Focusable {
 		this.hOffset = 0;
 	}
 
-	invalidate(): void {}
-
-	/** No keys: everything is done with the mouse. */
-	handleInput(_data: string): void {}
-
-	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		if (event.type === "wheel" && event.wheelDelta) {
-			const procs = this.procs();
-			if (this.mode === "logs") this.scrollLogs(this.current(procs), event.wheelDelta);
-			else this.step(procs, Math.sign(event.wheelDelta));
-			return { handled: true };
-		}
-		return mouse(this.hits, event, (action, e) => {
-			this.notice = undefined;
-			this.act(action, (e.clickCount ?? 1) >= 2);
-		});
+	protected wheel(delta: number): void {
+		const procs = this.procs();
+		if (this.mode === "logs") this.scrollLogs(this.current(procs), delta);
+		else this.step(procs, Math.sign(delta));
 	}
 
-	private act(action: PanelClick, twice: boolean) {
+	protected act(action: PanelClick, clicks: number): void {
 		const procs = this.procs();
 		const proc = this.current(procs);
 		switch (action.kind) {
-			case "close":
-				this.host.close();
-				return;
 			case "row":
 				// A second click on the selected process opens its log.
-				if (twice && this.selected === action.proc) this.toLogs();
+				if (clicks >= 2 && this.selected === action.proc) this.toLogs();
 				else this.selected = action.proc;
 				return;
 			case "logs":
 				this.toLogs();
 				return;
 			case "list":
-				this.mode = "list";
-				this.top = undefined;
-				this.hOffset = 0;
+				this.toList();
 				return;
 			case "kill":
 				if (proc?.alive) {
 					this.host.kill(proc);
-					this.notice = `Stopping ${proc.id}`;
+					this.say(`Stopping ${proc.id}`);
 				}
 				return;
 			case "clear": {
 				const n = this.host.clear();
-				this.notice = n ? `Cleared ${n} finished process${n === 1 ? "" : "es"} (logs kept)` : "No finished processes to clear";
+				this.say(n ? `Cleared ${n} finished process${n === 1 ? "" : "es"} (logs kept)` : "No finished processes to clear");
 				return;
 			}
 			case "left":
@@ -513,16 +355,59 @@ export class ProcessPanel implements Component, Focusable {
 				this.host.setMonitor(action.on);
 				return;
 			case "policy":
-				this.notice = this.host.setPolicy(action.policy);
+				this.say(this.host.setPolicy(action.policy));
 				return;
 			case "check":
-				if (proc?.running) this.notice = this.host.setCheck(proc, action.seconds);
+				if (proc?.running) this.say(this.host.setCheck(proc, action.seconds));
 				return;
 		}
 	}
 
+	/**
+	 * The list: Esc closes, ↑↓ select, Enter opens the log, PgUp/PgDn and Ctrl+Home/End move further,
+	 * ←→ scroll the commands. A log: Esc back to the list, ↑↓ and PgUp/PgDn scroll, Ctrl+Home to the
+	 * top, Ctrl+End follows again, ←→ scroll sideways.
+	 */
+	protected keys(): KeyGroup[] {
+		const procs = this.procs();
+		const proc = this.current(procs);
+		const sideways: KeyGroup[] =
+			this.hMax > 0 ? [{ label: "scroll", on: { left: () => this.act({ kind: "left" }, 1), right: () => this.act({ kind: "right" }, 1) } }] : [];
+		if (this.mode === "logs" && proc) {
+			return [
+				{ label: "back", on: { back: () => this.toList() } },
+				{ label: "line", on: { up: () => this.scrollLogs(proc, -1), down: () => this.scrollLogs(proc, 1) } },
+				{ label: "page", on: { pageUp: () => this.scrollLogs(proc, -this.room), pageDown: () => this.scrollLogs(proc, this.room) } },
+				{ label: "top", on: { top: () => this.scrollLogs(proc, "top") } },
+				...(this.top !== undefined ? [{ label: "follow", on: { bottom: () => this.scrollLogs(proc, "bottom") } }] : []),
+				...sideways,
+			];
+		}
+		const groups: KeyGroup[] = [{ label: "close", on: { back: () => this.close("key") } }];
+		if (procs.length > 0) {
+			groups.push({ label: "select", on: { up: () => this.step(procs, -1), down: () => this.step(procs, 1) } });
+			groups.push({ label: "log", on: { confirm: () => this.toLogs() } });
+		}
+		if (procs.length > 1) {
+			groups.push({ label: "page", on: { pageUp: () => this.step(procs, -this.listRows), pageDown: () => this.step(procs, this.listRows) } });
+			groups.push({ label: "first/last", on: { top: () => this.step(procs, -procs.length), bottom: () => this.step(procs, procs.length) } });
+		}
+		return [...groups, ...sideways];
+	}
+
+	private say(text: string) {
+		this.notice = { text, tone: "info" };
+	}
+
 	private toLogs() {
+		if (!this.current(this.procs())) return;
 		this.mode = "logs";
+		this.top = undefined;
+		this.hOffset = 0;
+	}
+
+	private toList() {
+		this.mode = "list";
 		this.top = undefined;
 		this.hOffset = 0;
 	}
@@ -537,7 +422,7 @@ export class ProcessPanel implements Component, Focusable {
 		return this.selected;
 	}
 
-	/** The wheel over the list: the process above or below. */
+	/** The process `delta` above or below the selected one, kept in the list. */
 	private step(procs: Proc[], delta: number) {
 		const at = procs.indexOf(this.current(procs) as Proc);
 		if (at < 0) return;
@@ -566,65 +451,28 @@ export class ProcessPanel implements Component, Focusable {
 
 	// -------------------------------------------------------------- drawing
 
-	private edge(text: string): string {
-		return this.theme.fg("border", text);
-	}
-
-	/** │line│, cut or padded to the inside. */
-	private side(line: string, inner: number): string {
-		const cut = visibleWidth(line) > inner ? truncateToWidth(line, inner, "…") : line;
-		return `${this.edge("│")}${cut}${" ".repeat(Math.max(0, inner - visibleWidth(cut)))}${this.edge("│")}`;
-	}
-
-	/** A row of segments inside the frame, one column in from the border. */
-	private segRow(segs: Seg<PanelClick>[], row: number, width: number): string {
-		return this.side(` ${draw(segs, row, 2, width - 1, this.hits)}`, width - 2);
-	}
-
-	/** ├─ label ───┤ (or ╰ ╯ for the bottom). */
-	private rule(left: string, text: string, right: string, inner: number): string {
-		const fit = text ? truncateToWidth(text, Math.max(0, inner - 3), "…") : "";
-		const head = fit ? `${this.edge("─ ")}${fit}${this.edge(" ")}` : "";
-		return `${this.edge(left)}${head}${this.edge("─".repeat(Math.max(0, inner - visibleWidth(head))))}${this.edge(right)}`;
-	}
-
-	/** ╭─ title ──── [Close] ─╮, with the close button's click region. */
-	private topEdge(title: string, width: number): string {
-		const closeWidth = visibleWidth(CLOSE);
-		const fit = truncateToWidth(title, Math.max(0, width - closeWidth - 9), "…");
-		const fill = Math.max(1, width - 3 - visibleWidth(fit) - 1 - 1 - closeWidth - 3);
-		const start = 3 + visibleWidth(fit) + 1 + fill + 1;
-		this.hits.push({ row: 0, start, end: start + closeWidth, action: { kind: "close" } });
-		return `${this.edge("╭─ ")}${fit}${this.edge(` ${"─".repeat(fill)} `)}${this.theme.fg("accent", CLOSE)}${this.edge(" ─╮")}`;
-	}
-
-	render(width: number): string[] {
-		const t = this.theme;
-		this.hits = [];
-		const height = panelRows(this.tui.terminal.rows > 0 ? this.tui.terminal.rows : 24);
-		// Too narrow for anything but the way out.
-		if (width < 30 || height < 8) {
-			this.hits.push({ row: 0, start: 0, end: Math.min(visibleWidth(CLOSE), width), action: { kind: "close" } });
-			return [truncateToWidth(t.fg("accent", CLOSE), width, "")];
-		}
+	protected screen(inner: number, rows: number): Screen<PanelClick> {
 		const procs = this.procs();
 		const proc = this.current(procs);
 		if (this.mode === "logs" && !proc) this.mode = "list";
-		const out = this.mode === "logs" && proc ? this.logsView(proc, width, height) : this.listView(procs, proc, width, height);
-		const bottom = this.notice ? t.fg("accent", this.notice) : "";
-		out.push(this.rule("╰", bottom, "╯", width - 2));
-		return out;
+		return this.mode === "logs" && proc ? this.logsView(proc, inner, rows) : this.listView(procs, proc, inner, rows);
+	}
+
+	/** A row of segments, one column in from the frame. */
+	private segRow(segs: Seg<PanelClick>[], row: number, inner: number, hits: Hit<PanelClick>[]): string {
+		return ` ${drawRow(this.theme, segs, row, 1, inner, hits)}`;
 	}
 
 	/** The process table, the selected one's last output, the buttons and the settings. */
-	private listView(procs: Proc[], proc: Proc | undefined, width: number, height: number): string[] {
+	private listView(procs: Proc[], proc: Proc | undefined, inner: number, rows: number): Screen<PanelClick> {
 		const t = this.theme;
-		const inner = width - 2;
 		const running = procs.filter((p) => p.alive).length;
-		const out = [this.topEdge(`${t.bold(t.fg("accent", "Background processes"))}${t.fg("dim", ` ${running} running, ${procs.length} in all`)}`, width)];
+		const title = `${t.bold(t.fg("accent", "Background processes"))}${t.fg("dim", ` ${running} running, ${procs.length} in all`)}`;
+		const body: BodyLine[] = [];
+		const hits: Hit<PanelClick>[] = [];
 
 		// Fixed columns, then the whole command, which [◀] [▶] scroll (all rows together).
-		const rows = procs.map((p) => {
+		const table = procs.map((p) => {
 			const s = p.snapshot();
 			const [icon, color] = STATUS_ICON[s.status] ?? ["?", "warning"];
 			const mark = p === proc ? t.fg("accent", "›") : " ";
@@ -632,92 +480,89 @@ export class ProcessPanel implements Component, Focusable {
 			const command = s.command.replace(/\s+/g, " ").trim();
 			return { p, prefix, command, view: Math.max(1, inner - visibleWidth(prefix)) };
 		});
-		this.hMax = Math.max(0, ...rows.map((r) => maxOffset(visibleWidth(r.command), r.view, COLS)));
-		this.hView = rows.length ? Math.min(...rows.map((r) => r.view)) : inner;
+		this.hMax = Math.max(0, ...table.map((r) => maxOffset(visibleWidth(r.command), r.view, COLS)));
+		this.hView = table.length ? Math.min(...table.map((r) => r.view)) : inner;
 		const off = Math.min(this.hOffset, this.hMax);
 
 		const tools: Seg<PanelClick>[] = [];
-		if (proc) tools.push(button(t, "View log", { kind: "logs" }));
-		if (proc?.alive) tools.push(button(t, `Stop ${proc.id}`, { kind: "kill" }, "warning"));
-		if (procs.some((p) => !p.alive)) tools.push(button(t, "Clear finished", { kind: "clear" }));
-		if (this.hMax > 0) tools.push(button(t, "◀", { kind: "left" }), button(t, "▶", { kind: "right" }));
-		if (!tools.length) tools.push(label(t, "Background processes show here, to view, stop and clear"));
+		if (proc) tools.push(button("View log", { kind: "logs" }));
+		if (proc?.alive) tools.push(button(`Stop ${proc.id}`, { kind: "kill" }, true));
+		if (procs.some((p) => !p.alive)) tools.push(button("Clear finished", { kind: "clear" }));
+		if (this.hMax > 0) tools.push(button("◀", { kind: "left" }), button("▶", { kind: "right" }));
+		if (!tools.length) tools.push(label("Background processes show here, to view, stop and clear"));
 		const mon = this.host.monitor();
-		const monitor: Seg<PanelClick>[] = [
-			label(t, "Monitor"),
-			radio(t, "on", mon.on, { kind: "monitor", on: true }),
-			radio(t, "off", !mon.on, { kind: "monitor", on: false }),
-		];
-		if (mon.on && mon.pin) monitor.push(label(t, `Only ${mon.pin.id}; switch back to all from its log`));
+		const monitor: Seg<PanelClick>[] = [label("Monitor"), radio("on", mon.on, { kind: "monitor", on: true }), radio("off", !mon.on, { kind: "monitor", on: false })];
+		if (mon.on && mon.pin) monitor.push(label(`Only ${mon.pin.id}; switch back to all from its log`));
 		const room = inner - 1;
-		const lower = [...flow(tools, room), ...flow(monitor, room), ...flow(this.policySegs(), room)];
+		const lower = [...flow(tools, room, measure), ...flow(monitor, room, measure), ...flow(this.policySegs(), room, measure)];
 
-		// top edge, the table, a rule, the last output, a rule, the buttons and settings, the bottom edge
-		const free = Math.max(2, height - 1 - 1 - 1 - lower.length - 1);
-		const listRows = Math.min(Math.max(rows.length, 1), Math.max(1, Math.floor(free / 2)));
+		// the table, a rule, the last output, a rule, the buttons and settings
+		const free = Math.max(2, rows - 2 - lower.length);
+		const listRows = Math.min(Math.max(table.length, 1), Math.max(1, Math.floor(free / 2)));
+		this.listRows = listRows;
 		const tailRows = Math.max(0, free - listRows);
-		if (!rows.length) {
-			out.push(this.side(t.fg("dim", " No background processes yet. The agent starts them with the process tool; long bash commands move here too."), inner));
+		if (!table.length) {
+			body.push(t.fg("dim", " No background processes yet. The agent starts them with the process tool; long bash commands move here too."));
 		} else {
-			const at = Math.max(0, rows.findIndex((r) => r.p === proc));
-			const start = Math.max(0, Math.min(at - listRows + 1, rows.length - listRows));
-			for (const r of rows.slice(start, start + listRows)) {
-				// One column more than fits, so side() marks a cut on the right with …
+			const at = Math.max(0, table.findIndex((r) => r.p === proc));
+			const start = Math.max(0, Math.min(at - listRows + 1, table.length - listRows));
+			for (const r of table.slice(start, start + listRows)) {
+				// One column more than fits, so the frame marks a cut on the right with …
 				const row = r.prefix + t.fg("muted", hWindow(r.command, off, r.view + 1, COLS));
-				this.hits.push({ row: out.length, start: 1, end: width - 1, action: { kind: "row", proc: r.p } });
-				out.push(this.side(r.p === proc ? t.bg("selectedBg", row) : row, inner));
+				hits.push({ row: body.length, start: 0, end: inner, action: { kind: "row", proc: r.p } });
+				body.push(r.p === proc ? t.bg("selectedBg", row) : row);
 			}
 		}
-		while (out.length < 1 + listRows) out.push(this.side("", inner));
+		while (body.length < listRows) body.push("");
 		const caption = proc ? `${proc.id} ${oneLine(proc.name, 30)} · ${proc.logPath}` : "";
-		out.push(this.rule("├", caption ? t.fg("muted", caption) : "", "┤", inner));
+		body.push({ rule: caption ? t.fg("muted", caption) : "" });
 		const lines = proc && tailRows ? proc.tail(tailRows) : [];
-		for (const l of lines) out.push(this.side(this.styleLine(l), inner));
-		for (let i = lines.length; i < tailRows; i++) out.push(this.side("", inner));
-		out.push(this.rule("├", "", "┤", inner));
-		for (const segs of lower) out.push(this.segRow(segs, out.length, width));
-		return out;
+		for (const l of lines) body.push(this.styleLine(l));
+		for (let i = lines.length; i < tailRows; i++) body.push("");
+		body.push({ rule: "" });
+		for (const segs of lower) body.push(this.segRow(segs, body.length, inner, hits));
+		return { title, body, hits };
 	}
 
 	/** Periodic checks: the policy for new background processes, as choices. */
 	private policySegs(): Seg<PanelClick>[] {
-		const t = this.theme;
 		const { policy, paused, choices } = this.host.checks();
 		const segs: Seg<PanelClick>[] = [
-			label(t, "Periodic checks"),
-			radio(t, "auto", policy.mode === "auto", { kind: "policy", policy: { mode: "auto" } }),
-			radio(t, "off", policy.mode === "off", { kind: "policy", policy: { mode: "off" } }),
+			label("Periodic checks"),
+			radio("auto", policy.mode === "auto", { kind: "policy", policy: { mode: "auto" } }),
+			radio("off", policy.mode === "off", { kind: "policy", policy: { mode: "off" } }),
 		];
 		const shown = [...choices];
 		if (policy.mode === "every" && !shown.includes(policy.seconds)) shown.push(policy.seconds);
 		for (const s of shown.sort((a, b) => a - b)) {
-			segs.push(radio(t, `every ${formatInterval(s)}`, policy.mode === "every" && policy.seconds === s, { kind: "policy", policy: { mode: "every", seconds: s } }));
+			segs.push(radio(`every ${formatInterval(s)}`, policy.mode === "every" && policy.seconds === s, { kind: "policy", policy: { mode: "every", seconds: s } }));
 		}
-		if (paused) segs.push(label(t, "paused until you send a message", "warning"));
+		if (paused) segs.push(label("paused until you send a message", "warning"));
 		return segs;
 	}
 
 	/** One process's log: buttons, the lines, its periodic checks and its log file. */
-	private logsView(proc: Proc, width: number, height: number): string[] {
+	private logsView(proc: Proc, inner: number, rows: number): Screen<PanelClick> {
 		const t = this.theme;
-		const inner = width - 2;
 		const s = proc.snapshot();
 		const { all, base } = this.logLines(proc);
+		const body: BodyLine[] = [];
+		const hits: Hit<PanelClick>[] = [];
 
-		const tools: Seg<PanelClick>[] = [button(t, "Back to list", { kind: "list" })];
-		if (proc.alive) tools.push(button(t, `Stop ${proc.id}`, { kind: "kill" }, "warning"));
-		tools.push(button(t, this.keyOnly ? "All lines" : "Key lines only", { kind: "keyOnly", on: !this.keyOnly }));
-		tools.push(button(t, "Top", { kind: "top" }));
-		if (this.top !== undefined) tools.push(button(t, "Follow", { kind: "follow" }));
-		if (this.hMax > 0) tools.push(button(t, "◀", { kind: "left" }), button(t, "▶", { kind: "right" }));
+		const tools: Seg<PanelClick>[] = [button("Back to list", { kind: "list" })];
+		if (proc.alive) tools.push(button(`Stop ${proc.id}`, { kind: "kill" }, true));
+		tools.push(button(this.keyOnly ? "All lines" : "Key lines only", { kind: "keyOnly", on: !this.keyOnly }));
+		tools.push(button("Top", { kind: "top" }));
+		if (this.top !== undefined) tools.push(button("Follow", { kind: "follow" }));
+		if (this.hMax > 0) tools.push(button("◀", { kind: "left" }), button("▶", { kind: "right" }));
 		const pinned = this.host.monitor().pin === proc;
-		tools.push(button(t, pinned ? "Monitor all" : "Monitor only this", { kind: "pin", on: !pinned }));
+		tools.push(button(pinned ? "Monitor all" : "Monitor only this", { kind: "pin", on: !pinned }));
 		const room = inner - 1;
-		const toolRows = flow(tools, room);
-		const checkRows = proc.running ? flow(this.checkSegs(proc), room) : [];
+		const toolRows = flow(tools, room, measure);
+		const checkRows = proc.running ? flow(this.checkSegs(proc), room, measure) : [];
 
-		// top edge, buttons, the lines, a rule, checks, the log file, the bottom edge
-		this.room = Math.max(1, height - 1 - toolRows.length - 1 - checkRows.length - 1 - 1);
+		// buttons, the lines, a rule, checks, the log file
+		this.room = Math.max(1, rows - toolRows.length - 1 - checkRows.length - 1);
 		const start = this.top === undefined ? Math.max(0, all.length - this.room) : Math.max(0, this.top - base);
 		const slice = all.slice(start, start + this.room);
 		// [◀] [▶] scroll the lines shown; the L<n> column of key lines stays.
@@ -737,26 +582,24 @@ export class ProcessPanel implements Component, Focusable {
 		const counts = keyCounts(t, proc.keys.lines);
 		const title = `${t.fg("toolTitle", `${s.id} ${oneLine(s.name, 30)}`)} ${t.fg("muted", describeStatus(s))}${counts ? ` ${counts}` : ""} ${pos}`;
 
-		const out = [this.topEdge(title, width)];
-		for (const segs of toolRows) out.push(this.segRow(segs, out.length, width));
-		for (const l of slice) out.push(this.side(this.keyOnly ? this.styleKeyLine(l, off, view) : this.styleLine(l, off, view), inner));
-		for (let i = slice.length; i < this.room; i++) out.push(this.side("", inner));
-		out.push(this.rule("├", "", "┤", inner));
-		for (const segs of checkRows) out.push(this.segRow(segs, out.length, width));
-		out.push(this.side(t.fg("dim", ` log ${s.logPath}`), inner));
-		return out;
+		for (const segs of toolRows) body.push(this.segRow(segs, body.length, inner, hits));
+		for (const l of slice) body.push(this.keyOnly ? this.styleKeyLine(l, off, view) : this.styleLine(l, off, view));
+		for (let i = slice.length; i < this.room; i++) body.push("");
+		body.push({ rule: "" });
+		for (const segs of checkRows) body.push(this.segRow(segs, body.length, inner, hits));
+		body.push(t.fg("dim", ` log ${s.logPath}`));
+		return { title, body, hits };
 	}
 
 	/** Periodic checks of one running process, as choices; who set it. */
 	private checkSegs(proc: Proc): Seg<PanelClick>[] {
-		const t = this.theme;
 		const { choices } = this.host.checks();
 		const every = proc.checkEveryMs / 1000;
-		const segs: Seg<PanelClick>[] = [label(t, `Checks of ${proc.id}`), radio(t, "off", every === 0, { kind: "check", seconds: 0 })];
+		const segs: Seg<PanelClick>[] = [label(`Checks of ${proc.id}`), radio("off", every === 0, { kind: "check", seconds: 0 })];
 		const shown = [...choices];
 		if (every > 0 && !shown.includes(every)) shown.push(every);
-		for (const s of shown.sort((a, b) => a - b)) segs.push(radio(t, `every ${formatInterval(s)}`, every === s, { kind: "check", seconds: s }));
-		if (every > 0) segs.push(label(t, proc.checkBy === "agent" ? "(set by the agent)" : "(set by you)"));
+		for (const s of shown.sort((a, b) => a - b)) segs.push(radio(`every ${formatInterval(s)}`, every === s, { kind: "check", seconds: s }));
+		if (every > 0) segs.push(label(proc.checkBy === "agent" ? "(set by the agent)" : "(set by you)"));
 		return segs;
 	}
 
@@ -774,6 +617,6 @@ export class ProcessPanel implements Component, Focusable {
 
 	dispose(): void {
 		clearInterval(this.ticker);
-		this.host.onDispose();
+		super.dispose();
 	}
 }

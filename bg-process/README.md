@@ -4,9 +4,9 @@
 
 人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
 
-人这一边全部用鼠标：输入框下面的 `[Processes]` 打开进程面板，`[Move to background]` 把正在跑的命令转到后台；面板里点选进程、看日志、结束、清理，监视区开关和定时检查也在面板里点选。没有斜杠命令，也没有快捷键（见下文“界面”）。
+人这一边用鼠标：输入框下面的 `[Processes]` 打开进程面板，`[Move to background]` 把正在跑的命令转到后台；面板里点选进程、看日志、结束、清理，监视区开关和定时检查也在面板里点选。面板打开后也可以用键盘：`Esc` 返回和关闭，方向键、`Enter`、翻页键在列表和日志里移动（见下文“界面”）。没有斜杠命令。
 
-整个扩展只有 `extensions/bg-process/` 下的五个文件（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`、界面 `ui.ts`、面板横向滚动 `hscroll.ts`），`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，拷过去就能用，`./install.sh` 会直接识别为自有包。
+整个扩展在 `extensions/bg-process/` 下（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`、shell 命令检查 `shell.ts`、结果文字 `view.ts`、界面 `ui.ts`），界面用到仓库根目录的公共界面库 `tui-kit/`（按相对路径引用，所以这个目录要和仓库其余部分放在一起，不能单独拷走）。`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，`./install.sh` 会直接识别为自有包。
 
 ## 安装
 
@@ -205,7 +205,7 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 
 ## 界面：按钮行、监视区和面板
 
-全部用鼠标操作，没有斜杠命令，也没有快捷键。鼠标需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，监视区照常显示，但面板不打开（打开了也关不掉），按钮行写的是“要在 pi 的全屏模式下用”。RPC 和非交互模式下这些都没有，agent 的 `process` 工具不受影响。
+用鼠标操作，面板打开后也可以用键盘（见下文“面板”），没有斜杠命令，也没有打开面板的快捷键。鼠标需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，监视区照常显示，但面板点不开，按钮行写的是“要在 pi 的全屏模式下用”。RPC 和非交互模式下这些都没有，agent 的 `process` 工具不受影响。按钮行、监视区和面板都用仓库里的公共界面库 `tui-kit` 画，和 intercom 的聊天窗口是同一套外观和按键（见 `tui-kit/README.md`）。
 
 ### 按钮行
 
@@ -239,7 +239,24 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 
 ### 面板
 
-浮在会话上面：居中，占九成宽、八成半高，带圆角边框，四周还能看到底下的会话，会话照常工作。上边框右边的 `[Close]` 是唯一的出口；`Esc`、`q`、`Ctrl+C` 这些键在面板里什么也不做，也不会漏到底下的会话里。底下的会话弹出问题或确认框时，面板自动关掉，提示 `Process panel closed: this session is waiting for your answer`。每次点击的结果（例如 `Periodic checks: every 10m (new background processes, and p1)`）写在下边框上。
+浮在会话上面：居中，占九成宽、八成半高，带圆角边框，四周还能看到底下的会话，会话照常工作。点上边框右边的 `[Close]`，或者在列表里按 `Esc` 关掉面板。下边框写着当前能用的键；点了按钮或按了键之后，改写成这次操作的结果（例如 `Periodic checks: every 10m (new background processes, and p1)`），到下一次点击或按键为止。窗口太小（宽不到 30 列或高不到 8 行）时只画一个 `[Close]`。
+
+面板里的按键（只在面板打开时有效，键都不会漏到底下的会话里；`Ctrl+C`、`q` 这类没列出的键什么也不做）：
+
+| 视图 | 键 | 作用 |
+|---|---|---|
+| 列表 | `Esc` | 关掉面板 |
+| 列表 | `↑` `↓` | 选上一个、下一个进程 |
+| 列表 | `Enter` | 打开选中进程的日志 |
+| 列表 | `PgUp` `PgDn`、`Ctrl+Home` `Ctrl+End` | 按页换选中的进程、选第一个/最后一个（两个以上进程时） |
+| 日志 | `Esc` | 回到列表 |
+| 日志 | `↑` `↓`、`PgUp` `PgDn` | 按行、按页滚动 |
+| 日志 | `Ctrl+Home` | 回到最早的一行；`Ctrl+End` 回到底部并跟随新输出（停住时） |
+| 两者 | `←` `→` | 左右移动命令列或输出（有放不下的行时） |
+
+结束进程、清掉已结束的进程、监视区和定时检查的设置没有按键，只能点，免得按错键。翻页、跳转用的是 pi 的按键名（`tui.select.pageUp`、`tui.altScreen.top` 等），在 pi 里改过这些键的话这里跟着变；`Esc` 固定不变。用 `Esc` 关掉面板后的一小会儿（400 毫秒，连按时顺延）里再按的 `Esc` 会被吞掉，不会传到会话里中断它正在跑的一轮。
+
+面板拦不住的两种情况：pi 自己先处理的键（全屏模式下搜索记录的 `Ctrl+Shift+F`）会打开 pi 的搜索框；点面板下方露出的别的插件按钮（例如 intercom 的 `[Group chat]`）会打开那个窗口。这两种情况和底下的会话弹出问题或确认框一样，键盘被别处拿走，面板自动关掉，提示 `Process panel closed: something else in pi took the keyboard`。
 
 列表视图：
 
@@ -254,10 +271,10 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 │ Monitor  (•) on  ( ) off                                          │
 │ Periodic checks  (•) auto  ( ) off  ( ) every 5m  ( ) every 10m   │
 │   ( ) every 30m                                                   │
-╰───────────────────────────────────────────────────────────────────╯
+╰─ Esc close · ↑↓ select · Enter log · PgUp/PgDn page · Ctrl+Home/… ╯
 ```
 
-- 点一行选中这个进程，再点一下（或者点 `[View log]`）进入它的日志；滚轮在列表里上下换选中的进程。下半部分实时显示选中进程的输出尾部（stderr 用警告色）。
+- 点一行选中这个进程，再点一下（或者点 `[View log]`、按 `Enter`）进入它的日志；滚轮和 `↑` `↓` 在列表里上下换选中的进程。下半部分实时显示选中进程的输出尾部（stderr 用警告色）。
 - `[Stop p1]` 结束选中的进程（只在它还在跑时出现）；`[Clear finished]` 从列表里清掉已结束的进程，日志文件保留。
 - `[◀]` `[▶]` 左右移动命令列，看完整命令（所有行一起移动，id、名称、状态、时长列不动，移动后命令前显示 `←+N`），只在有命令放不下时出现。
 - “Monitor” 开关监视区；“Periodic checks” 选新进程的检查方式，见上文“定时检查”：选 “off” 或一个间隔，在跑的进程也一起改；选 “auto”，在跑的进程保持原样。
@@ -273,10 +290,10 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 │ Checks of p1  ( ) off  (•) every 5m  ( ) every 10m  ( ) every 30m      │
 │   (set by you)                                                         │
 │ log /tmp/pi-bg-process-AbC123/p1.log                                   │
-╰────────────────────────────────────────────────────────────────────────╯
+╰─ Esc back · ↑↓ line · PgUp/PgDn page · Ctrl+Home top ──────────────────╯
 ```
 
-- 滚轮逐行滚动；往上滚之后停在那里（标题栏写 `stopped here`），出现 `[Follow]`，点它回到底部并跟随新输出；`[Top]` 回到最早的一行。
+- 滚轮（或 `↑` `↓`、`PgUp` `PgDn`）滚动；往上滚之后停在那里（标题栏写 `stopped here`），出现 `[Follow]`，点它（或按 `Ctrl+End`）回到底部并跟随新输出；`[Top]`（`Ctrl+Home`）回到最早的一行。
 - `[Key lines only]` / `[All lines]` 在全部行和只看关键行（错误、警告、汇总，带日志行号，按类型着色）之间切换。
 - `[◀]` `[▶]` 左右移动输出（标题栏显示 `N columns right`，关键行的行号列不动）；每次移动约三分之一的可见宽度，最多移到最长那行的结尾刚好露出；在列表和日志视图之间切换时回到最左边。
 - `[Monitor only this]` 让监视区只显示这个进程，`[Monitor all]` 恢复。
@@ -292,9 +309,10 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 
 ```sh
 node --test test/manager.test.ts   # 进程管理核心：输出解析、watch、wait、kill 进程组、遗留子进程、信号分类、shell 后台检测、重定向检测、日志（运行时在临时目录、结束后移进 .pi/log、递归 grep 不读到自己的日志、异常退出、退回临时目录、不安全的 .pi/log）等（不需要 pi）
-node --test test/hscroll.test.ts   # 面板左右滚动的列计算（不需要 pi）
 node --test test/digest.test.ts    # 摘要：关键行分类、同类合并、预算、行号与日志一致（不需要 pi）
-node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、[Move to background]、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向和 tail 的拦截与提示、长输出摘要、定时检查（checkEvery、面板里的选择、精简消息、退避、Esc 和轮次上限的暂停）、面板和监视区的点击、会话结束时结束进程并保留日志
+node --test test/integration.mjs   # 真实 pi（RPC 模式）+ 本地模拟模型：通知唤醒 agent、kill 不重复通知、用户停止、bash 拦截、bash 自动转后台（超时、中断、遗留子进程、设置和会话环境变量）、[Move to background]、wait 提前结束和分段、压缩后的提醒、start 的 timeout、重定向和 tail 的拦截与提示、长输出摘要、定时检查（checkEvery、面板里的选择、精简消息、退避、Esc 和轮次上限的暂停）、面板和监视区的点击、面板里的按键（Esc 返回和关闭、方向键和 Enter、关面板后连按 Esc 不中断会话）、会话结束时结束进程并保留日志
 ```
 
-集成测试需要 PATH 里有 `pi`，不联网。用户手动做的事（面板、`[Move to background]`、监视区）只能用鼠标，这些用例用 `script(1)`（util-linux）给交互模式的 pi 开一个 30×110 的伪终端，往里写鼠标点击。
+面板左右滚动的列计算、边框、按键表的单元测试在 `tui-kit/test/`（`cd ../tui-kit && npm test`）。
+
+集成测试需要 PATH 里有 `pi`，不联网。用户手动做的事（面板、`[Move to background]`、监视区）要用鼠标，这些用例用 `script(1)`（util-linux）给交互模式的 pi 开一个 30×110 的伪终端，往里写鼠标点击和按键。
