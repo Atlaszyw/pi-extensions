@@ -6,8 +6,8 @@
 |---|---|---|
 | `personalize` | 个性化设置，共用 `~/.pi/agent/personalize.json`：上下文压缩（自动压缩和 `/compact`）改用指定的 provider/模型，对话模型不变；`/resume` 窗口里标出正在别的 pi 里打开的会话，不让恢复，启动时打开了这样的会话就警告（集群上跨节点也成立）；模型用 edit / write 往代码里加注释时拒绝这次修改，让它去掉注释重交（`/comments allow` 可放开）；原名 `compaction-model`；另带个人常用 skill：`slang-lint`（用 slang 做 lint 和编译检查，可直接复用 VCS filelist）；说明见 `personalize/README.md` | `/compaction-model`、`/comments` |
 | `subagents` | 子代理：`subagent` 工具把任务交给有名字的子代理，每个在单独的 pi 进程里运行，可并行、嵌套、续接；dv-rampup / dv-vp 的子代理和编排命令靠它派发；替代 pi-subagents，无 npm 依赖；说明见 `subagents/README.md` | `/subagents` |
-| `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；输入框上方实时监视输出，长输出只给模型关键行摘要，定时检查进展（模型按任务时长自动定间隔，也可在面板里选）；输入框下面的 `[Processes]`、`[Move to background]` 和进程面板全部用鼠标操作；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | – |
-| `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
+| `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；输入框上方实时监视输出，长输出只给模型关键行摘要，定时检查进展（模型按任务时长自动定间隔，也可在面板里选）；输入框下面的 `[Processes]`、`[Move to background]` 和进程面板用鼠标操作，面板里也有快捷键（`Esc` 返回和关闭、方向键、`Enter`、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | – |
+| `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；输入框下面的 `[Group chat]` 打开浮动聊天窗口，用鼠标操作，窗口里也有快捷键（`Esc` 关闭、`Tab` 切标签、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 仿真调试的 skill：波形调试（FSDB）、覆盖率库查询（VCS vdb）、类对象查询、Verdi signal.rc 视图（5 个 skill）；用到的工具在 `dv-tools` | – |
@@ -30,7 +30,7 @@ pi install ./dv-debug
 pi install ./dv-tools
 ```
 
-pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可生效。按需挑着装：`dv-rampup` 和 `dv-vp` 要一起装，三个 dv skill 包用到工具时要装 `dv-tools`，其余各包互不依赖。
+pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可生效。按需挑着装：`dv-rampup` 和 `dv-vp` 要一起装，三个 dv skill 包用到工具时要装 `dv-tools`，其余各包互不依赖（`bg-process` 和 `intercom` 用到仓库里的 `tui-kit/` 目录，它不用装，留在文件夹里就行）。
 
 子代理（`agents/`）和编排命令由 `subagents` 包派发，用 dv-rampup / dv-vp 时要一起装。它读的是 pi-subagents 的子代理格式，不要再装 pi-subagents，两者都注册 `subagent` 工具。
 
@@ -81,6 +81,8 @@ dv-xxx/
 ```
 
 skill 之间按同级目录互相定位（`<skill>/../<other-skill>`），同一个包里的 skill 不要拆开放。
+
+`tui-kit/` 不是 pi 包，是插件共用的界面库：按钮行、点击区域、圆角浮窗和窗口里的快捷键。`bg-process` 和 `intercom` 运行时按相对路径引用它，所以这两个插件的目录不能脱离仓库单独拷走，部署时拷整个文件夹即可。新插件要画界面时也用它，说明见 `tui-kit/README.md`。
 
 ## 在 Claude Code 里用
 

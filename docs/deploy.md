@@ -58,7 +58,8 @@ install.sh 的选项：`--list`（同时显示哪些已经装了）、`--only a,
 - pi 记下的是这个文件夹的路径。要换位置，先在旧位置运行 `./install.sh --uninstall`，再在新位置运行 `./install.sh`。
 - 脚本调用 pi 时都带 `</dev/null`：某个 provider 没配凭据时，pi 会停下来等终端输入 key，不加的话在脚本里看起来就像卡住了。
 - MCP 的可执行权限：install.sh 给每个包 `mcp/` 目录下带 `#!` 的文件（`test_*` 除外）加 `chmod +x`，再加上 `mcp/executables` 里列出的文件（MCP server 直接执行的程序，每行一个相对包目录的路径，`#` 后是注释）。dv-tools 列的是 `fsdbq`、`covq`、`fsdbrc`、`objq` 和 `bin/` 下的命令。只补缺的，`--dry-run` 时只打印。新加的包如果带 MCP server，照这个约定放即可。
-- 增加自己的扩展：在仓库根目录新建一个目录，放一个带 `"pi"` 清单的 `package.json`，install.sh 会自动找到它。不要加 npm 依赖：服务器上没有 npm，install.sh 发现声明了依赖却没有 `node_modules` 的包会给出警告。
+- `tui-kit/` 是 bg-process 和 intercom 共用的界面库，不是 pi 包，install.sh 不装它（它的 `package.json` 没有 `"pi"` 清单），但两个插件运行时按相对路径引用它：它必须和各包一起留在文件夹里，不能只拷某个插件目录。服务器用单文件版 pi 时，第一次部署后点一次 `[Processes]` 或 `[Group chat]`，确认窗口能打开（本机的 npm 安装版 1.9.1、1.10.0 已验证能加载仓库里插件目录以外的文件）。
+- 增加自己的扩展：在仓库根目录新建一个目录，放一个带 `"pi"` 清单的 `package.json`，install.sh 会自动找到它。要画界面时用 `tui-kit/`，见 `tui-kit/README.md`。不要加 npm 依赖：服务器上没有 npm，install.sh 发现声明了依赖却没有 `node_modules` 的包会给出警告。
 - 本机（开发机）：pi 已经用本地路径装上了仓库里的包，改完代码重启 pi 就生效。
 - dv-rampup / dv-vp 派发子代理用的是仓库里的 `subagents` 包（原来要第三方的 pi-subagents，它有 npm 依赖，已不再需要）。
 - 其他第三方扩展不归这个仓库管：能联网的机器上用 `pi install git:…` 安装；不能联网的服务器上要自己把它和它的 `node_modules` 拷过去，再 `pi install <目录>`。
