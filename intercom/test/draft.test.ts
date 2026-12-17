@@ -46,3 +46,15 @@ test("the name stash gives the draft back whatever ends the naming", () => {
 	assert.equal(s.active(), false);
 	assert.equal(s.end(), "", "ending twice gives nothing back the second time");
 });
+
+test("a held send can be read and set again, for a draft kept across closing", () => {
+	const g = new SendGuard();
+	assert.equal(g.isHeld(), false);
+	g.noteTab("all", "#alpha", "hello");
+	assert.equal(g.isHeld(), true);
+	const restored = new SendGuard();
+	restored.hold();
+	assert.equal(restored.isHeld(), true);
+	assert.equal(restored.check(alpha, "#alpha").ok, false);
+	assert.equal(restored.isHeld(), false);
+});

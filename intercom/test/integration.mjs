@@ -3169,6 +3169,112 @@ test("chat: switching tabs with text in the box holds the first send", async () 
 	}
 });
 
+test("chat: a held send stays held across closing the window", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on screen");
+		chat.write("KEEP-HOLD");
+		await sleep(300);
+		chat.write("\x1b[Z");
+		await eventually(() => chat.targets().startsWith("everyone"), 5000, "All");
+		await sleep(300);
+		chat.write("\x1b");
+		await eventually(() => !chat.isOpen(), 5000, "the window closed by Esc");
+		await sleep(1200);
+		await chat.open();
+		await eventually(() => chat.rowOf("KEEP-HOLD") !== undefined, 10000, "the draft back");
+		chat.write("\r");
+		await eventually(() => plain().includes("Not sent: the tab changed"), 5000, "the first send held, as before closing");
+		await sleep(1500);
+		assert.equal(userMessageWith(b, "KEEP-HOLD"), undefined, "not sent at once");
+		chat.write("\r");
+		await eventually(() => userMessageWith(b, "KEEP-HOLD"), 15000, "the second send to reach everyone");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: a group dissolved while its tab is typed in holds the next send", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on screen");
+		chat.write("FOR-ALPHA");
+		await sleep(300);
+		writeRosterFor(cwd, {}, 2);
+		await eventually(() => plain().includes("#alpha was dissolved; back to All"), 10000, "the window to move to All");
+		chat.write("\r");
+		await eventually(() => plain().includes("Not sent: the tab changed, so the target is now [everyone]"), 5000, "the send held");
+		await sleep(1500);
+		assert.equal(userMessageWith(b, "FOR-ALPHA"), undefined, "a message for #alpha did not go to everyone at once");
+		chat.write("\r");
+		await eventually(() => userMessageWith(b, "FOR-ALPHA"), 15000, "the confirmed send to reach everyone");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: emptying the box or choosing a target lifts the hold", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		// Text, a tab switch (held), then the box emptied (Ctrl+U) and new text: it goes at once.
+		chat.write("OLD-TEXT");
+		await sleep(300);
+		chat.write("\t");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab");
+		await sleep(300);
+		chat.write("\x15");
+		await sleep(300);
+		chat.write("FRESH-TEXT");
+		await sleep(300);
+		chat.write("\r");
+		await eventually(() => userMessageWith(b, "FRESH-TEXT"), 15000, "the fresh text sent at once");
+		assert.ok(!plain().includes("Not sent: the tab changed"));
+		// Text, a tab switch (held), then a target clicked: the user has checked it.
+		chat.write("CHOSEN-TEXT");
+		await sleep(300);
+		chat.write("\x1b[Z");
+		await eventually(() => chat.targets().startsWith("everyone"), 5000, "All");
+		// a leads #alpha: All shows it starred.
+		await eventually(() => chat.targetRow().includes("( ) ★ a"), 15000, "a among All's targets");
+		await chat.clickText("( ) ★ a");
+		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
+		chat.write("\r");
+		await eventually(() => userMessageWith(a, "CHOSEN-TEXT"), 15000, "sent to a at once");
+		assert.ok(!plain().includes("Not sent: the tab changed"));
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
 test("chat: Esc while naming a group leaves no name in the box", async () => {
 	const cwd = workdir();
 	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };

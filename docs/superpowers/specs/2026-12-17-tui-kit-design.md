@@ -114,7 +114,7 @@ tui-kit/
   - 按键：先按当前画面声明的动作匹配，匹配上就执行；否则交给子类的“其余按键”（聊天窗口交给输入框，进程面板什么也不做）。每次按键或点击都清掉上一次的操作结果。
   - 渲染：子类给出标题、正文行（带点击区域）、底边的操作结果和当前声明的动作，基类负责边框和提示。
 - **`openFloating(ui, options, build)`**：打开浮窗并返回一个 Promise，统一处理现在两边各写一遍的东西：`overlay` 选项、`done`/关闭/已销毁几个标志、pi 在 reload 或切换会话时直接销毁组件、失去焦点时延后一拍关闭并 `notify`（文字由调用方给，例如 `Process panel closed: this session is waiting for your answer`）。
-  - **Esc 防漏**：窗口因为 Esc 关闭后，用 `ui.onTerminalInput` 在 400 ms 内吞掉接着来的 Esc，然后注销监听。按住 Esc 或连按几下，第一下返回，最后一下关窗，多出来的不会中断会话正在跑的一轮。
+  - **Esc 防漏**：窗口因为 Esc 关闭后，用 `ui.onTerminalInput` 在 1 s 内（复审后由 400 ms 改为 1 s：按住键到开始重复要等 500–660 ms）吞掉接着来的 Esc，然后注销监听。按住 Esc 或连按几下，第一下返回，最后一下关窗，多出来的不会中断会话正在跑的一轮。
 - **`ButtonBar`**：输入框下面的一行按钮（`setWidget` 用），段 + 点击；非全屏模式时改为一句 dim 提示，两个插件的提示统一成 `<什么> works with the mouse, in pi's fullscreen mode (TUI mode in /settings)` 的句式。
 - **`clean(text)` / `cleanLabel(text)`**：去掉别处写进来的文字里的转义序列和控制字符（从 intercom 搬来，用 pi-tui 的 `stripTerminalSequences`、`replaceControlCharacters`）。
 
@@ -221,7 +221,7 @@ intercom：
 - 库放在仓库根目录 `tui-kit/`，按相对路径 import（方案 1）。
 - 统一后的具体样子：`[Close]` 在顶边、底边放操作结果或按键提示、小窗口只剩 `[Close]`、组面板的 `[Close]` 改名 `[Back to chat]`。
 - 上面的按键表和各画面的分配；Esc 用固定键而不是 `tui.select.cancel`（避开 Ctrl+C）；不可撤销的操作不配键。
-- Esc 关窗后 400 ms 内的 Esc 被吞掉。
+- Esc 关窗后 1 s 内的 Esc 被吞掉（复审后由 400 ms 改为 1 s）。
 - 聊天窗口关闭时保留草稿，连同标签页和发送对象一起恢复。
 - 输入框有字时切了标签页，第一次发送被拦下确认（Tab 和点击一样）；命名组时先收起草稿、结束后放回。
 - 底边提示只列此刻起作用的键，可以带上输入框的发送和换行键，放不下时 Esc 优先。

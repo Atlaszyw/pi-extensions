@@ -19,26 +19,37 @@ export interface Draft {
 	text: string;
 	tab: TabKey;
 	choice?: Choice;
+	/** Its first send was being held (the tab had changed since it was written). */
+	held?: boolean;
 }
 
 export class SendGuard {
-	private held = false;
+	private pending = false;
 
 	/** The window moved from tab `before` to tab `after` with `boxText` in the input box. */
 	noteTab(before: TabKey, after: TabKey, boxText: string): void {
-		if (before !== after && boxText.trim() !== "") this.held = true;
+		if (before !== after && boxText.trim() !== "") this.pending = true;
+	}
+
+	/** Hold the next send (a draft whose send was held when the window closed). */
+	hold(): void {
+		this.pending = true;
+	}
+
+	isHeld(): boolean {
+		return this.pending;
 	}
 
 	/** Whether a send to `target` (shown as `label`) may go now; a held send is refused once. */
 	check(_target: Target, label: string): { ok: true } | { ok: false; notice: string } {
-		if (!this.held) return { ok: true };
-		this.held = false;
+		if (!this.pending) return { ok: true };
+		this.pending = false;
 		return { ok: false, notice: `Not sent: the tab changed, so the target is now [${label}]. Check it, then send again` };
 	}
 
-	/** The box was sent or emptied: nothing is held. */
+	/** The box was sent or emptied, or the user chose the target: nothing is held. */
 	clear(): void {
-		this.held = false;
+		this.pending = false;
 	}
 }
 

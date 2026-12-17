@@ -27,7 +27,7 @@ import {
 } from "@earendil-works/pi-tui";
 
 import { type BodyLine, clickOf, drawRow, frame, measure, type Notice, noticeText } from "./draw.ts";
-import { dispatchKey, hintText, type KeyGroup, type KeySource } from "./keys.ts";
+import { dispatchKey, hintText, KEY_TABLE, type KeyGroup, type KeySource } from "./keys.ts";
 import { FLOAT_OVERLAY, floatRows, flow, FRAME_MIN, type Hit, type Seg } from "./layout.ts";
 
 export type CloseHow = "key" | "click";
@@ -69,6 +69,8 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 	readonly #deps: WindowDeps;
 	#clicks: Hit<Click<A>>[] = [];
 	#focused = false;
+	/** The last render had no room for the screen, only [Close]: keys then only close the window. */
+	#tiny = false;
 	[WIRING]: Wiring | undefined;
 
 	constructor(deps: WindowDeps) {
@@ -114,6 +116,7 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 	render(width: number): string[] {
 		const rows = floatRows(this.tui.terminal.rows > 0 ? this.tui.terminal.rows : 24);
 		const room = width >= FRAME_MIN.width && rows >= FRAME_MIN.height;
+		this.#tiny = !room;
 		const screen: Screen<A> = room ? this.screen(width - 2, rows - 2) : { title: "", body: [], hits: [] };
 		const notice = this.noticeNow();
 		const bottom = notice ? noticeText(this.theme, notice) : this.theme.fg("dim", hintText(this.keys(), this.#deps.keys));
@@ -121,7 +124,8 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 		const inset = framed.inset;
 		this.#clicks = [
 			{ ...framed.close, action: { close: true } },
-			...screen.hits.map((h) => ({
+			// A row the frame cuts off is not on screen: its regions would land on the bottom edge.
+			...screen.hits.filter((h) => h.row < rows - 2).map((h) => ({
 				row: h.row + inset,
 				start: h.start + inset,
 				end: Math.min(h.end + inset, width - inset),
@@ -146,6 +150,11 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 
 	handleInput(data: string): void {
 		this.notice = undefined;
+		// Too small to show anything: nothing typed may act on a screen no one can see. Esc closes.
+		if (this.#tiny) {
+			if (this.#deps.keys.matches(data, KEY_TABLE.back)) this.close("key");
+			return;
+		}
 		if (!dispatchKey(data, this.keys(), this.#deps.keys)) this.otherKey(data);
 		this.tui.requestRender();
 	}
@@ -209,8 +218,11 @@ export function openFloating(
 	);
 }
 
-/** How long after an Esc closed a window more Esc presses are swallowed (each one swallowed extends it). */
-export const ESC_GUARD_MS = 400;
+/**
+ * How long after an Esc closed a window more Esc presses are swallowed (each one swallowed extends
+ * it). Longer than the delay before a held key starts repeating (500-660 ms on Linux desktops).
+ */
+export const ESC_GUARD_MS = 1000;
 
 /**
  * Swallows the Esc presses right after an Esc closed a window, so a held or repeated Esc does not

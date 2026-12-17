@@ -206,12 +206,12 @@ class ChatView extends FloatingWindow<WindowClick> {
 
 	/** What to keep when the window closes: the unsent text, its tab and the target chosen there. */
 	draftNow(): Draft | undefined {
-		const text = this.stash.active() ? (this.stash.saved() ?? "") : this.editor.getExpandedText();
+		const text = this.boxText();
 		if (text.trim() === "") return undefined;
 		if (this.pendingDraft) return { ...this.pendingDraft, text };
 		const tab = this.deps.feed.tabs.current();
 		const choice = this.selections.get(tab);
-		return { text, tab, ...(choice ? { choice } : {}) };
+		return { text, tab, ...(choice ? { choice } : {}), ...(this.guard.isHeld() ? { held: true } : {}) };
 	}
 
 	/**
@@ -221,6 +221,7 @@ class ChatView extends FloatingWindow<WindowClick> {
 	private applyDraft(draft: Draft): void {
 		this.pendingDraft = undefined;
 		const { tabs } = this.deps.feed;
+		if (draft.held) this.guard.hold();
 		if (tabs.has(draft.tab)) {
 			tabs.show(draft.tab);
 			this.shownTab = tabs.current();
@@ -264,6 +265,13 @@ class ChatView extends FloatingWindow<WindowClick> {
 	/** Keys the window's actions do not take go to the input box: Enter sends, Shift+Enter starts a new line. */
 	protected otherKey(data: string): void {
 		this.editor.handleInput(data);
+		// An emptied box holds nothing: what is typed next is written for the target on screen.
+		if (!this.stash.active() && this.editor.getText().trim() === "") this.guard.clear();
+	}
+
+	/** What is in the box for a message: the draft put aside while a group is being named, or the box. */
+	private boxText(): string {
+		return this.stash.active() ? (this.stash.saved() ?? "") : this.editor.getExpandedText();
 	}
 
 	/**
@@ -309,6 +317,8 @@ class ChatView extends FloatingWindow<WindowClick> {
 	protected act(hit: WindowClick): void {
 		if (hit.kind === "target") {
 			this.selections.set(this.deps.feed.tabs.current(), hit.choice);
+			// Choosing the target is the check a held send asks for.
+			this.guard.clear();
 		} else if (hit.kind === "send") {
 			// What Enter in the input box does: the text with pastes expanded, trimmed, the box emptied.
 			const text = this.editor.getExpandedText().trim();
@@ -380,7 +390,11 @@ class ChatView extends FloatingWindow<WindowClick> {
 		// feed is on All now; say why.
 		const tab = feed.tabs.current();
 		if (tab !== this.shownTab) {
-			if (!feed.tabs.has(this.shownTab)) this.say(`${this.shownTab} was dissolved; back to All`, "problem");
+			if (!feed.tabs.has(this.shownTab)) {
+				this.say(`${this.shownTab} was dissolved; back to All`, "problem");
+				// What was being written for the group would now go to everyone: hold its first send.
+				this.guard.noteTab(this.shownTab, tab, this.boxText());
+			}
 			this.shownTab = tab;
 		}
 

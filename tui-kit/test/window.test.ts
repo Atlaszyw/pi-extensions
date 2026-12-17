@@ -231,7 +231,7 @@ test("the Esc guard slides while Esc repeats and lets other keys through", { ski
 	assert.equal(h("a"), undefined);
 	now = 1049;
 	assert.deepEqual(h(ESC), { consume: true });
-	now = 1500;
+	now = 1049 + w.ESC_GUARD_MS;
 	assert.equal(h(ESC), undefined);
 	assert.ok(calls.includes("unlisten"));
 });
@@ -300,4 +300,53 @@ test("a subclass's own fields named like the base's do not break it", { skip }, 
 	win.handleInput(ESC);
 	win.handleMouse(ev("click", 31, 0));
 	assert.deepEqual(log, ["key", "click"]);
+});
+
+test("the Esc guard outlasts the keyboard's delay before a held Esc repeats", { skip }, async () => {
+	const w = await import("../window.ts");
+	const { ui, handlers } = fakeUi();
+	let now = 0;
+	w.guardEscape(ui as never, () => now);
+	// Linux desktops wait 500-660 ms before the first repeat of a held key.
+	now = 700;
+	assert.deepEqual(handlers[0](ESC), { consume: true });
+});
+
+test("a tiny window swallows every key, and Esc closes it from any screen", { skip }, async () => {
+	const w = await import("../window.ts");
+	const tuiMod = await import("@earendil-works/pi-tui");
+	const log: string[] = [];
+	class Inner extends w.FloatingWindow<never> {
+		protected screen() { return { title: "I", body: [], hits: [] }; }
+		// An inner screen: Esc goes back, Enter does something.
+		protected keys() { return [{ label: "back", on: { back: () => log.push("back"), confirm: () => log.push("confirm") } }]; }
+		protected act() {}
+		protected otherKey(data: string) { log.push(`other ${data}`); }
+	}
+	const win = new Inner({ tui: fakeTui(8) as never, theme, keys: w.piKeySource(tuiMod.getKeybindings()), close: (how) => log.push(`close ${how}`) });
+	assert.deepEqual(win.render(40).map(plain), ["[Close]"]);
+	win.handleInput("h");
+	win.handleInput("\r");
+	win.handleInput(ESC);
+	assert.deepEqual(log, ["close key"]);
+});
+
+test("regions on rows the frame cuts off are not clickable", { skip }, async () => {
+	const w = await import("../window.ts");
+	const tuiMod = await import("@earendil-works/pi-tui");
+	const acted: string[] = [];
+	class Tall extends w.FloatingWindow<string> {
+		// 30 terminal rows: the window is 25 rows, 23 inside; the body asks for 30.
+		protected screen() {
+			const body = Array.from({ length: 30 }, (_, i) => `row ${i}`);
+			return { title: "T", body, hits: body.map((_, i) => ({ row: i, start: 0, end: 5, action: `r${i}` })) };
+		}
+		protected keys() { return []; }
+		protected act(a: string) { acted.push(a); }
+	}
+	const win = new Tall({ tui: fakeTui(30) as never, theme, keys: w.piKeySource(tuiMod.getKeybindings()), close: () => {} });
+	win.render(40);
+	assert.equal(win.handleMouse(ev("click", 2, 24)), undefined, "the bottom edge");
+	assert.deepEqual(win.handleMouse(ev("click", 2, 23)), { handled: true });
+	assert.deepEqual(acted, ["r22"]);
 });
