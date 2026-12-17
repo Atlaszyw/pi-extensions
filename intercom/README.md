@@ -242,6 +242,12 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 
 输入框上方一行是 “To”：每个能发的对象一个单选项，点哪个就发给哪个，一行放不下时折到下一行，右边是 `[Send]`。对象跟着标签页走：All 里是 `To  (•) everyone  ( ) alice  ( ) ★ bob  ( ) carol`，everyone（全体），然后是所有正在跑的会话（按名字，组的 leader 前面加 `★`），默认全体，所以在 All 里就能直接点某个组的 leader 给它下指令；组的标签页里是 `To  (•) #design  ( ) carol  ( ) dave`，这个组，然后是它正在跑的成员（按名字），默认这个组。发给整个组要去它的标签页。记住的对象不在了（停了、被移出组）就回到这一页的默认对象；它 `/new` 接班了，就跟到接班的新会话。你正打着字、选中的会话停了时发送，消息**不会**改发给整个组或全体：窗口不发送，文字留在输入框里，提示 `Not sent: alice is no longer a target; the target is now [#design]. Check it, then click [Send]`。正文上限发给组 16 KiB、其余 64 KiB，和平时一样；超过时不发送，文字留在输入框里，下边框提示例如 `The message is 17000 bytes, over the 16384-byte limit; put long content in a file in the project and send its path`。没有任何对象时也不发送（`No sessions`、`#design has no members`）；只剩已经退出的会话时同样不发送，写 `No running sessions; skipped carol, which exited`（群是 `#design has no running members; …`）；窗口刚打开、会话列表还没读完时，它的说法是 `Still loading the session list; wait a moment`，输入框里的字不会丢。
 
+几条防止发错人的规矩：
+
+- **切了标签之后的第一次发送要确认。** 每个标签页有自己的发送对象，输入框里有字时切标签（点标签或按 `Tab`），要发给谁就跟着变了。这之后第一次按回车或点 `[Send]` 不发送，字留在输入框里，下边框提示 `Not sent: the tab changed, so the target is now [#design]. Check it, then send again`；再发一次才真正发出去。切的时候输入框是空的，就照常发送。
+- **关窗口时没发出去的字留着。** 窗口关掉（`Esc`、`[Close]`，或者窗口让位）时，输入框里没发的字连同它所在的标签页和那里选中的对象，记在这个会话的内存里；下次在同一个会话里打开窗口，回到那个标签页、选回那个对象、字放回输入框。那个对象已经不在了，按上面“记住的对象不在了”处理；那个标签页的组已经解散了，就留在 All，第一次发送照样要确认。会话被换掉或重新加载（`/new`、`/resume`、`/reload`）之后不再保留。
+- **建组时的组名不混进草稿。** 点 `[+ New group]` 时，输入框里原有的字先收起来，输入框清空给组名用；命名结束（`[Next]` 被接受、`[Cancel]`、`Esc`、切标签或关掉面板）时，打的组名丢掉，原来的字放回输入框。所以按 `Esc` 取消命名之后再按回车，发出去的是原来的草稿，不是组名。
+
 ### 组面板
 
 组面板用鼠标操作，`Esc` 返回上一层。点顶栏最左边的 `[Groups]` 打开，面板占住时间线的位置，顶栏、标签行和输入框照旧；再点 `[Groups]`、面板里的 `[Back to chat]`，或者按 `Esc`，回到聊天。面板里每一层的第一行下面有一行暗色的说明。`Esc` 在面板里是“取消”：正在确认解散时取消这次解散，在新建组的命名、编辑组员时放弃改动回到组列表，在组列表时回到聊天。`PgUp` / `PgDn`、`Ctrl+Home` / `Ctrl+End` 翻动面板。勾选、设 leader、保存、解散都只能点。需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，窗口点不开。
@@ -251,18 +257,18 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 │[Groups]                       a ●  ★ b ●  ★ planner ●       │
 │[All]  [#alpha]  [#beta]                                      │
 │  [Back to chat]  Groups                                      │
-│  [Edit] changes a group, [Dissolve] dissolves it, [+ New g…  │
+│    [Edit] changes a group, [Dissolve] dissolves it, [+ New…  │
 │  [Edit] [Dissolve]  alpha    ★ planner · a, c                │
 │  [Edit] [Dissolve]  beta     ★ b · d                         │
 │  [+ New group]                                               │
 ```
 
-- **新建**：点 `[+ New group]`，在下面的输入框里打组名，点 `[Next]`（按回车也行）。组名规则和上面一样；不合规或重名（`Group alpha already exists`）时，文字留在输入框里让你改。这一步之外，输入框照常发消息。
+- **新建**：点 `[+ New group]`，在下面的输入框里打组名（输入框里原来的字先收起来，命名结束后放回，见上文“操作”），点 `[Next]`（按回车也行）。组名规则和上面一样；不合规或重名（`Group alpha already exists`）时，文字留在输入框里让你改。这一步之外，输入框照常发消息。
 - **编辑**：点 `[Edit]`。每个会话一行，方框和星号在行首：
 
   ```
     [Save] [Cancel]  Edit group alpha
-    Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]
+      Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]
     [x] ★ planner   ●
     [x] ☆ a   ●
     [ ] ☆ b   in beta   ●

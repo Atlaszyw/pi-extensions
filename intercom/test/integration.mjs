@@ -3071,6 +3071,137 @@ test("chat: a message for a session that stopped meanwhile is not sent to everyo
 	}
 });
 
+test("chat: a draft comes back with its tab and target", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on screen");
+		await eventually(() => chat.targetRow().includes("( ) a"), 15000, "a in #alpha's targets");
+		await chat.clickText("( ) a");
+		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
+		chat.write("DRAFT-1");
+		await sleep(300);
+		chat.write("\x1b");
+		await eventually(() => !chat.isOpen(), 5000, "the window closed by Esc");
+		await sleep(600);
+		await chat.open();
+		await eventually(() => chat.targets().startsWith("#alpha"), 10000, "back on #alpha");
+		assert.equal(chat.chosen(), "a", "a chosen again");
+		assert.ok(chat.rowOf("DRAFT-1") !== undefined, "the draft is back in the input box");
+		assert.equal(userMessageWith(a, "DRAFT-1"), undefined, "nothing was sent");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: a restored draft whose tab is gone lands on All and is not sent at once", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on screen");
+		chat.write("DRAFT-2");
+		await sleep(300);
+		chat.write("\x1b");
+		await eventually(() => !chat.isOpen(), 5000, "the window closed by Esc");
+		writeRosterFor(cwd, {}, 2);
+		await sleep(600);
+		await chat.open();
+		await eventually(() => chat.targets().startsWith("everyone"), 10000, "on All");
+		assert.ok(chat.rowOf("DRAFT-2") !== undefined, "the draft is back in the input box");
+		chat.write("\r");
+		await eventually(() => plain().includes("Not sent: the tab changed"), 5000, "the first send held");
+		await sleep(1500);
+		assert.equal(userMessageWith(a, "DRAFT-2"), undefined, "not sent at once");
+		chat.write("\r");
+		await eventually(() => userMessageWith(a, "DRAFT-2"), 10000, "the second send to reach a");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: switching tabs with text in the box holds the first send", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
+	writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
+	const chat = await chatInTerminal(cwd);
+	const plain = () => chat.screen().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+	try {
+		await eventually(() => chat.screen().includes("[#alpha]"), 15000, "the #alpha tab");
+		await chat.clickText("[#alpha]");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on screen");
+		await eventually(() => chat.targetRow().includes("( ) a"), 15000, "a in #alpha's targets");
+		await chat.clickText("( ) a");
+		await eventually(() => chat.chosen() === "a", 5000, "a chosen");
+		chat.write("HELLO-TAB");
+		await sleep(300);
+		// Shift+Tab to All: the target is everyone now.
+		chat.write("\x1b[Z");
+		await eventually(() => chat.targets().startsWith("everyone"), 5000, "All");
+		chat.write("\r");
+		await eventually(() => plain().includes("Not sent: the tab changed, so the target is now [everyone]"), 5000, "the first send held");
+		await sleep(1500);
+		assert.equal(userMessageWith(b, "HELLO-TAB"), undefined, "nothing went to everyone at once");
+		chat.write("\r");
+		await eventually(() => userMessageWith(b, "HELLO-TAB"), 10000, "the second send to reach everyone");
+	} finally {
+		await chat.quit();
+		await a.stop();
+		await b.stop();
+	}
+});
+
+test("chat: Esc while naming a group leaves no name in the box", async () => {
+	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const chat = await chatInTerminal(cwd);
+	try {
+		await eventually(() => chat.targets().includes("everyone / a"), 20000, "the window to list a");
+		chat.write("HALF-DRAFT");
+		await sleep(300);
+		await chat.click(2, 1);
+		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
+		await chat.click(4, 5);
+		await eventually(() => chat.screen().includes("[Next]"), 5000, "the name prompt");
+		chat.write("newgrp");
+		await sleep(300);
+		// Esc cancels the naming (back to the group list) and puts the draft back in the box.
+		let mark = chat.screen().length;
+		chat.write("\x1b");
+		await eventually(() => chat.since(mark).includes("[+ New group]") && chat.rowOf("HALF-DRAFT") !== undefined, 5000, "the group list, the draft back");
+		// Esc again goes back to the chat. (Each key waits for the screen: an Esc right before
+		// another key reaches pi as one Alt+key.)
+		mark = chat.screen().length;
+		chat.write("\x1b");
+		await eventually(() => chat.since(mark).includes("Esc close"), 5000, "the chat again");
+		chat.write("\r");
+		await eventually(() => userMessageWith(a, "HALF-DRAFT"), 10000, "the draft to reach a");
+		assert.doesNotMatch(userMessageWith(a, "HALF-DRAFT").text, /newgrp/, "the group name was not sent");
+	} finally {
+		await chat.quit();
+		await a.stop();
+	}
+});
+
 test("chat: All shows every group's posts; each group is its own tab", async () => {
 	const cwd = workdir();
 	const root = intercomRoot(cwd);

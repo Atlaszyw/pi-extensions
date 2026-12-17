@@ -17,6 +17,7 @@ import {
 	wakeWindowMs,
 } from "./config.ts";
 import { chatButton, openChat } from "./chat.ts";
+import type { Draft } from "./draft.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
 	duration,
@@ -185,6 +186,8 @@ interface State {
 	wakeAt?: number;
 	/** The chat window is open over this session's screen. */
 	chatOpen: boolean;
+	/** What was left unsent in the chat window when it last closed (kept in memory for this session only). */
+	chatDraft?: Draft;
 	stopped: boolean;
 	lastErrorAt: number;
 }
@@ -279,7 +282,13 @@ function openChatWindow(s: State, ctx: ExtensionContext): void {
 	const closed = () => {
 		s.chatOpen = false;
 	};
-	void openChat(ctx, { root: s.root, secret: s.secret, onClosed: closed }).catch((error: unknown) => {
+	const draft = {
+		get: () => s.chatDraft,
+		set: (d: Draft | undefined) => {
+			s.chatDraft = d;
+		},
+	};
+	void openChat(ctx, { root: s.root, secret: s.secret, onClosed: closed, draft }).catch((error: unknown) => {
 		closed();
 		notify(ctx, `intercom: the chat window could not open: ${error instanceof Error ? error.message : String(error)}`, "error");
 	});

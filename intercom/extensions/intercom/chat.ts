@@ -27,6 +27,7 @@ import { INPUT_NEWLINE, INPUT_SUBMIT, type KeyGroup } from "../../../tui-kit/key
 import { button, flow, type Hit, label, radio, type Seg, tab } from "../../../tui-kit/layout.ts";
 import { ButtonBar, FloatingWindow, openFloating, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
 import { DoorbellClient } from "./doorbell.ts";
+import { type Draft, NameStash, SendGuard } from "./draft.ts";
 import { Feed, TIMELINE_MAX } from "./feed.ts";
 import { GROUP_LIMITS, removeGroupDir } from "./groups.ts";
 import { GroupPanel, type PanelAction, type PanelClick, type PanelSession } from "./panel.ts";
@@ -147,6 +148,8 @@ interface ViewDeps {
 	send: (target: Target, text: string, sentAt: Date) => Promise<SendOutcome>;
 	/** Reads the folder again now instead of at the next poll. */
 	refreshSoon: () => void;
+	/** What was left unsent when the window last closed in this session. */
+	draft?: Draft;
 }
 
 class ChatView extends FloatingWindow<WindowClick> {
@@ -172,6 +175,12 @@ class ChatView extends FloatingWindow<WindowClick> {
 	private panelScroll = 0;
 	/** Where each clickable thing was drawn at the last render, from the first row inside the frame. */
 	private hits: Hit<WindowClick>[] = [];
+	/** Holds the first send after a tab change with text in the box. */
+	private readonly guard = new SendGuard();
+	/** What was in the box while the group panel borrows it for a new group's name. */
+	private readonly stash = new NameStash();
+	/** The draft to put back on its tab and target once the folder is read (the tabs come from it). */
+	private pendingDraft: Draft | undefined;
 
 	constructor(win: WindowDeps, deps: ViewDeps) {
 		super(win);
@@ -189,6 +198,48 @@ class ChatView extends FloatingWindow<WindowClick> {
 		};
 		this.editor = new Editor(this.tui, editorTheme);
 		this.editor.onSubmit = (text) => this.submit(text);
+		if (deps.draft) {
+			this.editor.setText(deps.draft.text);
+			this.pendingDraft = deps.draft;
+		}
+	}
+
+	/** What to keep when the window closes: the unsent text, its tab and the target chosen there. */
+	draftNow(): Draft | undefined {
+		const text = this.stash.active() ? (this.stash.saved() ?? "") : this.editor.getExpandedText();
+		if (text.trim() === "") return undefined;
+		if (this.pendingDraft) return { ...this.pendingDraft, text };
+		const tab = this.deps.feed.tabs.current();
+		const choice = this.selections.get(tab);
+		return { text, tab, ...(choice ? { choice } : {}) };
+	}
+
+	/**
+	 * Back on the draft's tab with its target. A tab that went (its group was dissolved) leaves the
+	 * window on All, and the first send is held: the target is not the one the draft was written for.
+	 */
+	private applyDraft(draft: Draft): void {
+		this.pendingDraft = undefined;
+		const { tabs } = this.deps.feed;
+		if (tabs.has(draft.tab)) {
+			tabs.show(draft.tab);
+			this.shownTab = tabs.current();
+			// A target no longer offered is caught when sending (see choose).
+			if (draft.choice) this.selections.set(draft.tab, draft.choice);
+		} else {
+			this.guard.noteTab(draft.tab, tabs.current(), draft.text);
+		}
+	}
+
+	/** Naming a new group borrows the input box: what was in it is put aside, and put back when naming ends. */
+	private syncNaming(): void {
+		const naming = this.panel?.mode() === "naming";
+		if (naming && !this.stash.active()) {
+			this.stash.begin(this.editor.getExpandedText());
+			this.editor.setText("");
+		} else if (!naming && this.stash.active()) {
+			this.editor.setText(this.stash.end());
+		}
 	}
 
 	protected onFocus(focused: boolean): void {
@@ -226,7 +277,15 @@ class ChatView extends FloatingWindow<WindowClick> {
 		const panel = this.panel;
 		if (panel) {
 			return [
-				{ label: panel.backLabel(), on: { back: () => this.onPanel(panel.back()) } },
+				{
+					label: panel.backLabel(),
+					on: {
+						back: () => {
+							this.onPanel(panel.back());
+							this.syncNaming();
+						},
+					},
+				},
 				...(panel.mode() === "naming" ? [{ label: "next", hint: INPUT_SUBMIT }] : []),
 				...tabs,
 				{ label: "scroll", on: { pageUp: () => this.scrollPanel(-this.panelRows), pageDown: () => this.scrollPanel(this.panelRows) } },
@@ -265,6 +324,7 @@ class ChatView extends FloatingWindow<WindowClick> {
 		} else if (this.panel) {
 			this.onPanel(this.panel.click(hit.click));
 		}
+		this.syncNaming();
 	}
 
 	/** The wheel scrolls the timeline (or the panel, while it is open) wherever the pointer is. */
@@ -273,11 +333,16 @@ class ChatView extends FloatingWindow<WindowClick> {
 		else this.scroll(delta);
 	}
 
-	/** A tab shows that group's chat: the panel, which sits in the chat's place, closes. */
+	/**
+	 * A tab shows that group's chat: the panel, which sits in the chat's place, closes. With text in
+	 * the box, the first send after the switch is held (the tab's target is another one).
+	 */
 	private showTab(tab: TabKey): void {
 		if (this.panel) this.closePanel();
+		const before = this.deps.feed.tabs.current();
 		this.deps.feed.tabs.show(tab);
 		this.shownTab = this.deps.feed.tabs.current();
+		this.guard.noteTab(before, this.shownTab, this.editor.getExpandedText());
 	}
 
 	/** The next (or previous) tab in the tab row, round. */
@@ -309,6 +374,7 @@ class ChatView extends FloatingWindow<WindowClick> {
 			this.lineCache.clear();
 			this.cacheWidth = width;
 		}
+		if (this.pendingDraft && feed.loaded) this.applyDraft(this.pendingDraft);
 
 		// The tab on screen went away (its group was dissolved here or in another window): the
 		// feed is on All now; say why.
@@ -523,15 +589,17 @@ class ChatView extends FloatingWindow<WindowClick> {
 	private closePanel(): void {
 		this.panel = undefined;
 		this.deps.feed.holdFold = false;
+		this.syncNaming();
 	}
 
 	private onPanel(action: PanelAction): void {
 		if (action.kind === "close") this.closePanel();
 		else if (action.kind === "save") void this.savePanel(action);
 		else if (action.kind === "needName") {
-			// [Next]: the box still holds the text. It is emptied only when the name is taken;
-			// otherwise it is left exactly as it is (setText would drop a paste behind its marker).
-			if (this.submitName(this.editor.getExpandedText())) this.editor.setText("");
+			// [Next]: the box holds the name. Taken, the naming ends and the box gets back what was
+			// in it before (syncNaming); refused, it is left exactly as it is to be fixed.
+			this.submitName(this.editor.getExpandedText());
+			this.syncNaming();
 		}
 	}
 
@@ -642,8 +710,10 @@ class ChatView extends FloatingWindow<WindowClick> {
 	private submit(text: string): void {
 		// While the panel asks for a new group's name, Enter in the input box hands it the name.
 		if (this.panel?.mode() === "naming") {
-			// The editor has emptied itself (and expanded any paste): put a refused name back.
+			// The editor has emptied itself (and expanded any paste): put a refused name back; a
+			// taken one ends the naming, and the box gets back what was in it before.
 			if (!this.submitName(text)) this.editor.setText(text);
+			else this.syncNaming();
 			this.tui.requestRender();
 			return;
 		}
@@ -659,6 +729,13 @@ class ChatView extends FloatingWindow<WindowClick> {
 			return;
 		}
 		const target = choice.target;
+		// Written on another tab, for another target: the first send after the switch is held.
+		const held = this.guard.check(target, cleanLabel(choice.label));
+		if (!held.ok) {
+			this.editor.setText(text);
+			this.say(held.notice, "problem");
+			return;
+		}
 		const limit = target.kind === "group" ? GROUP_LIMITS.textBytes : LIMITS.textBytes;
 		const bytes = Buffer.byteLength(text, "utf8");
 		// The editor empties itself before calling here: a message that does not go is put back.
@@ -681,6 +758,7 @@ class ChatView extends FloatingWindow<WindowClick> {
 			return;
 		}
 		this.editor.addToHistory(text);
+		this.guard.clear();
 		const sentAt = new Date();
 		const note: Note = { sentAt: sentAt.toISOString(), text: "Sending…", tab: this.deps.feed.tabs.current() };
 		this.notes.push(note);
@@ -713,6 +791,8 @@ export interface ChatHost {
 	 * session switch, which leave the promise of openChat pending).
 	 */
 	onClosed: () => void;
+	/** Where the session keeps what was left unsent when the window closed, for the next opening. */
+	draft: { get(): Draft | undefined; set(draft: Draft | undefined): void };
 }
 
 /**
@@ -732,6 +812,9 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 	const folder = basename(ctx.cwd) || ctx.cwd;
 
 	let tui: TUI | undefined;
+	let view: ChatView | undefined;
+	const draft = host.draft.get();
+	host.draft.set(undefined);
 	let timer: NodeJS.Timeout | undefined;
 	const stop = () => {
 		if (timer) clearInterval(timer);
@@ -760,13 +843,14 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 			steppedAside: "Chat window closed: something else in pi took the keyboard",
 			// pi disposes the window after it closes, and also on reload or a session switch.
 			onClosed: () => {
+				host.draft.set(view?.draftNow());
 				stop();
 				host.onClosed();
 			},
 		},
 		(win) => {
 			tui = win.tui;
-			const view = new ChatView(win, {
+			view = new ChatView(win, {
 				feed,
 				folder,
 				root,
@@ -783,6 +867,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
 						now: () => sentAt,
 					}),
 				refreshSoon: () => void tick(),
+				...(draft ? { draft } : {}),
 			});
 			timer = setInterval(() => void tick(), pollMs(env));
 			timer.unref();
