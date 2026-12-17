@@ -1,8 +1,8 @@
-/** Unit tests of the process panel's horizontal scrolling (plain node, no pi): node --test test/hscroll.test.ts */
+/** Unit tests of horizontal scrolling (plain node, no pi): node --test test/hscroll.test.ts */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type Columns, hMarker, hStep, hWindow, maxOffset } from "../extensions/bg-process/hscroll.ts";
+import { type Columns, hMarker, hStep, hWindow, maxOffset } from "../hscroll.ts";
 
 const ascii: Columns = { width: (s) => s.length, slice: (s, a, n) => s.slice(a, a + n) };
 const abc = "abcdefghijklmnopqrstuvwxyz";

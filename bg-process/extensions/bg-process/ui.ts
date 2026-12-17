@@ -30,7 +30,7 @@ import {
 } from "@earendil-works/pi-tui";
 
 import { classifyLine, type KeyKind } from "./digest.ts";
-import { type Columns, hStep, hWindow, maxOffset } from "./hscroll.ts";
+import { type Columns, hStep, hWindow, maxOffset } from "../../../tui-kit/hscroll.ts";
 import { describeStatus, formatDuration, formatInterval, type Line, type Proc } from "./manager.ts";
 
 // ---------------------------------------------------------------- shared text helpers

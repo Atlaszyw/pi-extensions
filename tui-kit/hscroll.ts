@@ -1,7 +1,7 @@
 /**
- * Horizontal scrolling of the process panel: how far [◀] [▶] move, how far right is worth going, and a
+ * Horizontal scrolling (the process panel's [◀] [▶] and ←→): how far a step moves, how far right is worth going, and a
  * line seen from an offset. Column math only, with the width and slice functions passed in
- * (pi-tui's visibleWidth and sliceByColumn in the panel), so it runs without pi in tests.
+ * (pi-tui's visibleWidth and sliceByColumn in a window), so it runs without pi in tests.
  */
 
 export interface Columns {

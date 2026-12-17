@@ -1,0 +1,10 @@
+{
+	"name": "tui-kit",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Shared terminal UI code for the pi extensions in this folder (bg-process, intercom): segments, click regions, frames, floating windows and their keys. Not a pi package; the extensions import it by relative path. No npm dependencies.",
+	"type": "module",
+	"scripts": {
+		"test": "node --import ./test/pi-modules.mjs --test test/*.test.ts"
+	}
+}
