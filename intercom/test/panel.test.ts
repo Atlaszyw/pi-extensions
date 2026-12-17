@@ -191,19 +191,77 @@ test("close and cancel", () => {
 	assert.equal(p.mode(), "edit");
 	clickOn(p, "[Cancel]");
 	assert.equal(p.mode(), "list");
-	assert.deepEqual(clickOn(p, "[Close]"), { kind: "close" });
+	assert.deepEqual(clickOn(p, "[Back to chat]"), { kind: "close" });
+});
+
+test("a refusal is a problem, a result is information", () => {
+	const p = panel(EMPTY_ROSTER, [session("a"), session("b")]);
+	clickOn(p, "[+ New group]");
+	p.submitName("bad name!");
+	assert.equal(p.noticeTone(), "problem");
+	p.submitName("alpha");
+	clickOn(p, "[Save]");
+	assert.equal(p.notice(), "A group needs at least 2 members");
+	assert.equal(p.noticeTone(), "problem");
+	clickOn(p, "[ ]", "a");
+	clickOn(p, "[ ]", "b");
+	clickOn(p, "☆", "a");
+	clickOn(p, "[Save]");
+	assert.equal(p.notice(), "Saved alpha");
+	assert.equal(p.noticeTone(), "info");
+});
+
+test("back (Esc) cancels what is under way, and on the list goes back to the chat", () => {
+	const roster: Roster = { v: 1, rev: 1, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
+	const p = panel(roster, [session("a"), session("b"), session("c")]);
+	// Confirming a dissolve: back drops the question and stays on the list.
+	clickOn(p, "[Dissolve]", "alpha");
+	assert.ok(texts(p).some((t) => t.startsWith("[Confirm]")));
+	assert.equal(p.backLabel(), "cancel");
+	assert.deepEqual(p.back(), { kind: "none" });
+	assert.equal(p.mode(), "list");
+	assert.ok(!texts(p).some((t) => t.startsWith("[Confirm]")));
+	// Naming a new group: back to the list.
+	clickOn(p, "[+ New group]");
+	assert.equal(p.backLabel(), "cancel");
+	assert.deepEqual(p.back(), { kind: "none" });
+	assert.equal(p.mode(), "list");
+	// Editing: back to the list, the edit dropped.
+	clickOn(p, "[Edit]", "alpha");
+	clickOn(p, "[ ]", "c");
+	assert.deepEqual(p.back(), { kind: "none" });
+	assert.equal(p.mode(), "list");
+	clickOn(p, "[Edit]", "alpha");
+	assert.ok(rowOf(p, "c")?.startsWith("[ ]"), "the tick was not kept");
+	p.back();
+	// The list: back to the chat.
+	assert.equal(p.backLabel(), "back to chat");
+	assert.deepEqual(p.back(), { kind: "close" });
+});
+
+test("every view says what to do on the row under its first", () => {
+	const roster: Roster = { v: 1, rev: 1, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
+	const p = panel(roster, [session("a"), session("b")]);
+	const second = () => p.lines()[1].segments;
+	assert.deepEqual(second().map((x) => x.style), ["dim"]);
+	assert.equal(rowText(second()), "  [Edit] changes a group, [Dissolve] dissolves it, [+ New group] makes one");
+	clickOn(p, "[+ New group]");
+	assert.equal(rowText(second()), "  Type the group name in the input box below, then click [Next] (or press Enter)");
+	p.submitName("gamma");
+	assert.equal(rowText(second()), "  Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]");
+	assert.ok(second().every((x) => x.click === undefined));
 });
 
 test("the edit rows put the box and the star first, and buttons lead every row", () => {
+	// Styles are tui-kit's: buttons, plain text, dim text, and the leader's star in the strong style.
 	const roster: Roster = { v: 1, rev: 1, groups: { alpha: { leader: "a", members: [m("a"), m("b")] } } };
 	const p = panel(roster, [session("a"), session("b"), session("c")]);
-	assert.ok(texts(p)[0]?.startsWith("[Close]"));
+	assert.ok(texts(p)[0]?.startsWith("[Back to chat]"));
 	clickOn(p, "[Edit]", "alpha");
 	assert.ok(texts(p)[0]?.startsWith("[Save] [Cancel]"));
 	assert.ok(rowOf(p, "a")?.startsWith("[x] ★ a"));
 	assert.ok(rowOf(p, "b")?.startsWith("[x] ☆ b"));
 	assert.ok(rowOf(p, "c")?.startsWith("[ ] ☆ c"));
-	assert.ok(p.hint().includes("Click a box"));
 });
 
 test("the edit view lists the sessions running now, plus this group's own members that are not", () => {
@@ -227,12 +285,12 @@ test("the edit view lists the sessions running now, plus this group's own member
 	clickOn(p, "[Edit]", "alpha");
 	// "[x] ★ name …": the name starts at the seventh character.
 	const nameOf = (t: string) => t.slice(6).split(" ")[0];
-	const names = texts(p).slice(1).map(nameOf);
+	const names = texts(p).slice(2).map(nameOf);
 	assert.deepEqual(names, ["a", "b", "gone", "new"]);
 	assert.ok(rowOf(p, "gone")?.includes("○ exited"), "alpha's own exited member stays, so it can be taken out");
 	// A new group: only running sessions.
 	clickOn(p, "[Cancel]");
 	clickOn(p, "[+ New group]");
 	p.submitName("gamma");
-	assert.deepEqual(texts(p).slice(1).map(nameOf), ["a", "b", "new"]);
+	assert.deepEqual(texts(p).slice(2).map(nameOf), ["a", "b", "new"]);
 });

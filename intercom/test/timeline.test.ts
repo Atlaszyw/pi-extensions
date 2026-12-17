@@ -114,6 +114,22 @@ test("scrolling down to the last line follows the bottom again and clears unseen
 	assert.equal(t.unseenBelow(), 0);
 });
 
+test("toTop shows the oldest loaded line and stops following", () => {
+	const t = new Timeline();
+	t.add([entry(1), entry(2), entry(3), entry(4)]);
+	const m = () => 3;
+	t.toTop();
+	assert.ok(!t.atBottom());
+	assert.deepEqual(t.window(6, m), { first: 0, skip: 0 });
+	t.add([entry(5)]);
+	assert.equal(t.unseenBelow(), 1, "news below is counted while stopped at the top");
+	const short = new Timeline();
+	short.add([entry(1)]);
+	short.toTop();
+	short.window(6, m);
+	assert.ok(short.atBottom(), "a timeline that fits goes on following the bottom");
+});
+
 test("a timeline shorter than the viewport reports the top without leaving the bottom", () => {
 	const t = new Timeline();
 	t.add([entry(1)]);

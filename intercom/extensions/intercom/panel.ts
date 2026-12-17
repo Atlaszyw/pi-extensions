@@ -1,9 +1,10 @@
 /**
  * The chat window's group panel: the user forms groups here — who is in each, who leads it — and
  * the result is written to roster.json by the window. This file is the panel's state and rules
- * only; chat.ts maps keys to it and draws its lines. Plain node, no pi.
+ * only; chat.ts maps clicks and Esc to it and draws its lines (tui-kit segments). Plain node, no pi.
  */
 
+import type { Seg } from "../../../tui-kit/layout.ts";
 import { normalizeGroupName } from "./groups.ts";
 import { shortId, type PeerState } from "./peers.ts";
 import { foldRoster, validateRoster, type ResolvedRoster, type Roster, type RosterGroup, type RosterMember } from "./roster.ts";
@@ -39,17 +40,9 @@ export type PanelAction =
 	/** Write `roster` if the file is still at `expectedRev`; then remove the post directories in `clear`. */
 	| { kind: "save"; roster: Roster; expectedRev: number; clear: string[] };
 
-export type PanelStyle = "button" | "text" | "dim" | "accent";
-
-/** A piece of a panel line; one with `click` is a place the user can click. */
-export interface PanelSegment {
-	text: string;
-	style: PanelStyle;
-	click?: PanelClick;
-}
-
+/** A panel line: tui-kit segments, those with `click` are places the user can click. */
 export interface PanelLine {
-	segments: PanelSegment[];
+	segments: Seg<PanelClick>[];
 }
 
 const NONE: PanelAction = { kind: "none" };
@@ -73,6 +66,7 @@ export class GroupPanel {
 	private editing: Editing | undefined;
 	private confirm: string | undefined;
 	private note: string | undefined;
+	private problem = false;
 
 	constructor(roster: Roster, resolved: ResolvedRoster, sessions: PanelSession[]) {
 		this.roster = roster;
@@ -96,8 +90,19 @@ export class GroupPanel {
 		return this.note;
 	}
 
+	/** A refusal (the user has something to fix) or the result of what was done. */
+	noticeTone(): "info" | "problem" {
+		return this.problem ? "problem" : "info";
+	}
+
+	private refuse(text: string): void {
+		this.note = text;
+		this.problem = true;
+	}
+
 	click(c: PanelClick): PanelAction {
 		this.note = undefined;
+		this.problem = false;
 		const confirming = this.confirm;
 		this.confirm = undefined;
 		switch (c.kind) {
@@ -129,11 +134,13 @@ export class GroupPanel {
 			case "dissolve":
 				this.confirm = c.group;
 				this.note = `Dissolve ${c.group}? Click [Confirm]`;
+				this.problem = false;
 				return NONE;
 			case "confirmDissolve": {
 				if (confirming !== c.group || this.roster.groups[c.group] === undefined) return NONE;
 				const rest = Object.fromEntries(Object.entries(this.roster.groups).filter(([name]) => name !== c.group));
 				this.note = `Dissolved ${c.group}`;
+				this.problem = false;
 				return { kind: "save", roster: { v: 1, rev: this.roster.rev, groups: rest }, expectedRev: this.roster.rev, clear: [c.group] };
 			}
 			case "toggle": {
@@ -162,14 +169,15 @@ export class GroupPanel {
 	/** The name typed into the window's input box. Accepted: on to the edit view. Refused: a notice; the text stays the window's. */
 	submitName(text: string): PanelAction {
 		this.note = undefined;
+		this.problem = false;
 		if (this.view !== "naming") return NONE;
 		const norm = normalizeGroupName(text);
 		if (!norm.ok) {
-			this.note = BAD_NAME;
+			this.refuse(BAD_NAME);
 			return NONE;
 		}
 		if (this.roster.groups[norm.name] !== undefined) {
-			this.note = `Group ${norm.name} already exists`;
+			this.refuse(`Group ${norm.name} already exists`);
 			return NONE;
 		}
 		this.editing = { name: norm.name, isNew: true, ticked: new Set(), members: new Set() };
@@ -177,17 +185,41 @@ export class GroupPanel {
 		return NONE;
 	}
 
+	/**
+	 * Esc: what is under way is cancelled (a dissolve waiting for [Confirm], the name prompt, an
+	 * edit); on the list, back to the chat.
+	 */
+	back(): PanelAction {
+		this.note = undefined;
+		this.problem = false;
+		if (this.confirm !== undefined) {
+			this.confirm = undefined;
+			return NONE;
+		}
+		if (this.view === "list") return { kind: "close" };
+		this.view = "list";
+		this.editing = undefined;
+		return NONE;
+	}
+
+	/** What back() does now, for the key hint. */
+	backLabel(): "back to chat" | "cancel" {
+		return this.view === "list" && this.confirm === undefined ? "back to chat" : "cancel";
+	}
+
 	lines(): PanelLine[] {
 		const out: PanelLine[] = [];
-		const gap: PanelSegment = { text: " ", style: "text" };
-		const button = (text: string, click: PanelClick): PanelSegment => ({ text, style: "button", click });
+		const gap: Seg<PanelClick> = { text: " ", style: "plain" };
+		const button = (text: string, click: PanelClick): Seg<PanelClick> => ({ text, style: "button", click });
+		const help = (text: string): PanelLine => ({ segments: [{ text: `  ${text}`, style: "dim" }] });
 		if (this.view === "list") {
-			out.push({ segments: [button("[Close]", { kind: "close" }), { text: "  Groups", style: "dim" }] });
+			out.push({ segments: [button("[Back to chat]", { kind: "close" }), { text: "  Groups", style: "dim" }] });
+			out.push(help("[Edit] changes a group, [Dissolve] dissolves it, [+ New group] makes one"));
 			for (const g of this.resolved.groups) {
 				const lead =
 					this.confirm === g.name
-						? [button("[Confirm]", { kind: "confirmDissolve", group: g.name }), gap, button("[Cancel]", { kind: "cancel" }), { text: `  Dissolve ${g.name}?`, style: "accent" as const }]
-						: [button("[Edit]", { kind: "edit", group: g.name }), gap, button("[Dissolve]", { kind: "dissolve", group: g.name }), { text: `  ${g.name}    ${this.summary(g.leader, g.members)}`, style: "text" as const }];
+						? [button("[Confirm]", { kind: "confirmDissolve", group: g.name }), gap, button("[Cancel]", { kind: "cancel" }), { text: `  Dissolve ${g.name}?`, style: "strong" as const }]
+						: [button("[Edit]", { kind: "edit", group: g.name }), gap, button("[Dissolve]", { kind: "dissolve", group: g.name }), { text: `  ${g.name}    ${this.summary(g.leader, g.members)}`, style: "plain" as const }];
 				out.push({ segments: lead });
 			}
 			out.push({ segments: [button("[+ New group]", { kind: "new" })] });
@@ -195,11 +227,13 @@ export class GroupPanel {
 			out.push({
 				segments: [button("[Next]", { kind: "next" }), gap, button("[Cancel]", { kind: "cancel" }), { text: "  New group: type its name in the input box below", style: "dim" }],
 			});
+			out.push(help("Type the group name in the input box below, then click [Next] (or press Enter)"));
 		} else if (this.editing) {
 			const e = this.editing;
 			out.push({
 				segments: [button("[Save]", { kind: "save" }), gap, button("[Cancel]", { kind: "cancel" }), { text: `  ${e.isNew ? "New group" : "Edit group"} ${e.name}`, style: "dim" }],
 			});
+			out.push(help("Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]"));
 			// The sessions running now, and this group's own members whatever their state: a session
 			// that came and went long ago is not offered, but a member that exited can be taken out.
 			for (const s of this.sessions.filter((x) => x.state === "online" || e.members.has(x.id) || e.ticked.has(x.id))) {
@@ -215,9 +249,9 @@ export class GroupPanel {
 					segments: [
 						{ text: ticked ? "[x]" : "[ ]", style: "button", click: { kind: "toggle", id: s.id } },
 						gap,
-						{ text: lead ? "★" : "☆", style: lead ? "accent" : "button", click: { kind: "lead", id: s.id } },
+						{ text: lead ? "★" : "☆", style: lead ? "strong" : "button", click: { kind: "lead", id: s.id } },
 						gap,
-						{ text: s.label, style: "text", click: { kind: "toggle", id: s.id } },
+						{ text: s.label, style: "plain", click: { kind: "toggle", id: s.id } },
 						{ text: `   ${status.join("   ")}`, style: "dim" },
 					],
 				});
@@ -226,21 +260,15 @@ export class GroupPanel {
 		return out;
 	}
 
-	hint(): string {
-		if (this.view === "naming") return "Type the group name in the input box below, then click [Next] (or press Enter)";
-		if (this.view === "edit") return "Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]";
-		return "[Edit] changes a group, [Dissolve] dissolves it, [+ New group] makes one; [Groups] in the top bar or [Close] goes back to the chat";
-	}
-
 	// -------------------------------------------------------------- saving
 
 	private save(e: Editing): PanelAction {
 		if (e.ticked.size < 2) {
-			this.note = "A group needs at least 2 members";
+			this.refuse("A group needs at least 2 members");
 			return NONE;
 		}
 		if (e.leader === undefined || !e.ticked.has(e.leader)) {
-			this.note = "Choose a leader (click ☆)";
+			this.refuse("Choose a leader (click ☆)");
 			return NONE;
 		}
 		const moved = [...e.ticked].filter((id) => {
@@ -253,11 +281,11 @@ export class GroupPanel {
 			if (leaving.length === 0) continue;
 			const left = g.members.length - leaving.length;
 			if (left < 2) {
-				this.note = `${g.name} would be left with ${left} member${left === 1 ? "" : "s"}; edit ${g.name} first`;
+				this.refuse(`${g.name} would be left with ${left} member${left === 1 ? "" : "s"}; edit ${g.name} first`);
 				return NONE;
 			}
 			if (g.leader !== undefined && leaving.includes(g.leader)) {
-				this.note = `${g.name} would have no leader; edit ${g.name} first`;
+				this.refuse(`${g.name} would have no leader; edit ${g.name} first`);
 				return NONE;
 			}
 		}
@@ -290,7 +318,7 @@ export class GroupPanel {
 		const roster: Roster = { v: 1, rev: this.roster.rev, groups };
 		// What readers make of the file must be exactly what the user sees saved.
 		if (!sameRoster(validateRoster(roster), roster)) {
-			this.note = "The groups conflict; nothing was saved. Close the panel, open it again and make the change again";
+			this.refuse("The groups conflict; nothing was saved. Close the panel, open it again and make the change again");
 			return NONE;
 		}
 

@@ -155,6 +155,11 @@ export class Timeline {
 		this.unseen = 0;
 	}
 
+	/** Stops the view at the first line of the oldest entry loaded (window() follows the bottom again when all of it fits). */
+	toTop(): void {
+		if (this.list.length > 0) this.pos = { key: this.list[0].key, line: 0 };
+	}
+
 	unseenBelow(): number {
 		return this.unseen;
 	}

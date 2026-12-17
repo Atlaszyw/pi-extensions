@@ -2152,10 +2152,10 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		await eventually(() => posOf("[Group chat]") !== undefined, 20000, "the [Group chat] button under the input box");
 		const mark = screen().length;
 		await clickText("[Group chat]");
-		await eventually(() => since(mark).includes("[Back to session]"), 10000, "the window to open");
+		await eventually(() => since(mark).includes("intercom ·"), 10000, "the window to open");
 	};
-	/** The window is on screen: its [Back to session] was drawn after the session's [Group chat] (which it covers). */
-	const isOpen = () => screen().lastIndexOf("[Back to session]") > screen().lastIndexOf("[Group chat]");
+	/** The window is on screen: its top edge ("intercom ·") was drawn after the session's [Group chat] (which it covers). */
+	const isOpen = () => screen().lastIndexOf("intercom ·") > screen().lastIndexOf("[Group chat]");
 	/** The send targets the window offers, as drawn last ("everyone / a / zz"; a leader's star left out), and the one chosen. */
 	const targetRow = () => {
 		// "To" and two spaces: a notice or a post can say "To" too.
@@ -2173,10 +2173,10 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	};
 	const chosen = () => /\(•\) (?:★ )?(\S+)/.exec(targetRow())?.[1];
 	const quit = async () => {
-		// The window closes with a click only; then Ctrl+C empties the session's input box and,
-		// once pi's double-press time is over, Ctrl+D on the empty box ends the session.
+		// [Close] closes the window; then Ctrl+C empties the session's input box and, once pi's
+		// double-press time is over, Ctrl+D on the empty box ends the session.
 		if (isOpen()) {
-			await clickText("[Back to session]");
+			await clickText("[Close]");
 			await sleep(300);
 		}
 		write("\x03");
@@ -2191,14 +2191,14 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	return chat;
 }
 
-test("chat: the [Group chat] button opens the window over the session, and [Back to session] goes back", async () => {
+test("chat: the [Group chat] button opens the window over the session, and [Close] goes back", async () => {
 	const cwd = workdir();
 	const chat = await chatInTerminal(cwd);
 	try {
 		await eventually(() => registrations(cwd).length === 1, 10000, "the session's registration");
 		assert.equal(registrations(cwd)[0].name, "zz", "the window registers nothing of its own");
 		const mark = chat.screen().length;
-		await chat.clickText("[Back to session]");
+		await chat.clickText("[Close]");
 		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again");
 		assert.ok(chat.alive(), "the session keeps running");
 		await chat.open();
@@ -2207,29 +2207,45 @@ test("chat: the [Group chat] button opens the window over the session, and [Back
 	}
 });
 
-test("chat: no key closes the window, and none reaches the session under it", async () => {
+test("chat: window keys: Tab switches tabs, Esc closes; Ctrl+C does nothing and no key reaches the session", async () => {
 	const cwd = workdir();
+	const env = { ...baseEnv(), PI_INTERCOM_TCP: "0" };
+	const a = await session(cwd, "a", env);
+	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd, { open: false });
 	try {
 		await eventually(() => chat.rowOf("[Group chat]") !== undefined, 20000, "the [Group chat] button");
 		chat.write("SESSION-DRAFT");
 		await eventually(() => chat.rowOf("SESSION-DRAFT") !== undefined, 5000, "the draft in the session's input box");
 		const draftRow = chat.rowOf("SESSION-DRAFT");
+		// A group, so the window has two tabs.
+		writeRosterFor(cwd, { alpha: { leader: a, members: [a, b] } });
 		await chat.open();
-		// Ctrl+C twice (in the session it would empty the box, then end the session), Esc, Tab, PgUp.
-		for (const key of ["\x03", "\x03", "\x1b", "\t", "\x1b[5~"]) {
+		await eventually(() => chat.screen().includes("[#alpha]"), 10000, "the #alpha tab");
+		await eventually(() => chat.screen().includes("Esc close"), 5000, "the keys in the bottom edge");
+		// Ctrl+C twice (in the session it would empty the box, then end the session), PgUp.
+		for (const key of ["\x03", "\x03", "\x1b[5~"]) {
 			chat.write(key);
 			await sleep(100);
 		}
-		await sleep(1000);
+		await sleep(800);
 		assert.ok(chat.alive(), "the session keeps running");
 		assert.ok(chat.isOpen(), "the window is still open");
+		// Tab goes to the next tab: #alpha's targets are the group and its members.
+		chat.write("\t");
+		await eventually(() => chat.targets().startsWith("#alpha"), 5000, "the #alpha tab on Tab");
+		chat.write("\x1b[Z");
+		await eventually(() => chat.targets().startsWith("everyone"), 5000, "All again on Shift+Tab");
 		const mark = chat.screen().length;
-		await chat.clickText("[Back to session]");
-		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again");
+		chat.write("\x1b");
+		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again on Esc");
+		assert.ok(!chat.isOpen());
+		assert.ok(chat.alive());
 		assert.ok(chat.rowText(draftRow).includes("SESSION-DRAFT"), "the session's draft is still there");
 	} finally {
 		await chat.quit();
+		await a.stop();
+		await b.stop();
 	}
 });
 
@@ -2693,16 +2709,16 @@ test("chat: clicking [Groups] creates a group and writes the roster", async () =
 		const click = chat.click;
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
-		// No group yet: [+ New group] is the row under [Close] (the tab row is row 2).
-		await click(4, 4);
+		// No group yet: [+ New group] is under [Back to chat] and the panel's help row (the tab row is row 2).
+		await click(4, 5);
 		await eventually(() => chat.screen().includes("[Next]"), 5000, "the name prompt");
 		chat.write("alpha");
 		await sleep(150);
 		chat.write("\r");
 		await eventually(() => chat.screen().includes("New group alpha"), 5000, "the edit view");
-		// Sessions are listed by name: a on row 4, b on row 5. Tick a's box; make b the leader with its star.
-		await click(4, 4);
-		await click(7, 5);
+		// Sessions are listed by name under the help row: a on row 5, b on row 6. Tick a's box; make b the leader with its star.
+		await click(4, 5);
+		await click(7, 6);
 		await click(4, 3);
 		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
 		await eventually(() => existsSync(rosterPath), 5000, "roster.json");
@@ -2976,7 +2992,7 @@ test("chat: [Next] leaves a pasted draft in the input box intact", async () => {
 		await sleep(300);
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
-		await click(4, 4);
+		await click(4, 5);
 		await eventually(() => chat.screen().includes("[Next]"), 5000, "the name prompt");
 		// Not a group name: refused, and the draft must stay as it was.
 		await click(4, 3);
@@ -3004,15 +3020,15 @@ test("chat: two quick clicks on the same box toggle it twice", async () => {
 		const click = chat.click;
 		await click(2, 1);
 		await eventually(() => chat.screen().includes("[+ New group]"), 5000, "the group panel");
-		await click(4, 4);
+		await click(4, 5);
 		chat.write("alpha\r");
 		await eventually(() => chat.screen().includes("New group alpha"), 5000, "the edit view");
 		// a's box twice in quick succession (well inside a double-click's time): on, then off again.
-		await click(4, 4, 60);
-		await click(4, 4);
-		// b ticked, c the leader, then save.
+		await click(4, 5, 60);
 		await click(4, 5);
-		await click(7, 6);
+		// b ticked, c the leader, then save.
+		await click(4, 6);
+		await click(7, 7);
 		await click(4, 3);
 		const rosterPath = join(intercomRoot(cwd), ROSTER_FILE);
 		await eventually(() => existsSync(rosterPath), 5000, "roster.json");

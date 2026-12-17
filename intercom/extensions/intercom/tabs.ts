@@ -264,28 +264,3 @@ export function tabLabel(tab: TabKey, unread: number): string {
 	if (unread <= 0) return `[${name}]`;
 	return `[${name} ${unread > 99 ? "99+" : unread}]`;
 }
-
-/** Columns between two tabs on a row. */
-export const TAB_GAP = 2;
-
-/**
- * Which labels go on which row (indexes, in order), filling each row before the next; a label
- * wider than the screen gets a row of its own. Nothing is cut, so every tab stays clickable.
- */
-export function layoutTabs(labels: string[], width: number, measure: (s: string) => number): number[][] {
-	const rows: number[][] = [];
-	let row: number[] = [];
-	let used = 0;
-	labels.forEach((label, i) => {
-		const w = measure(label);
-		if (row.length > 0 && used + TAB_GAP + w > width) {
-			rows.push(row);
-			row = [];
-			used = 0;
-		}
-		used += (row.length > 0 ? TAB_GAP : 0) + w;
-		row.push(i);
-	});
-	if (row.length > 0) rows.push(row);
-	return rows;
-}

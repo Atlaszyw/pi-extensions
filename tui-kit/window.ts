@@ -65,13 +65,14 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 	protected readonly theme: Theme;
 	/** What the last click or key did; the bottom edge shows it until the next click or key. */
 	protected notice: Notice | undefined;
-	private readonly deps: WindowDeps;
-	private clicks: Hit<Click<A>>[] = [];
-	private isFocused = false;
+	// ES private fields: a subclass's own fields of the same names cannot overwrite them.
+	readonly #deps: WindowDeps;
+	#clicks: Hit<Click<A>>[] = [];
+	#focused = false;
 	[WIRING]: Wiring | undefined;
 
 	constructor(deps: WindowDeps) {
-		this.deps = deps;
+		this.#deps = deps;
 		this.tui = deps.tui;
 		this.theme = deps.theme;
 	}
@@ -94,16 +95,16 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 	protected onFocus(_focused: boolean): void {}
 
 	protected close(how: CloseHow): void {
-		this.deps.close(how);
+		this.#deps.close(how);
 	}
 
 	get focused(): boolean {
-		return this.isFocused;
+		return this.#focused;
 	}
 
 	set focused(value: boolean) {
-		const lost = this.isFocused && !value;
-		this.isFocused = value;
+		const lost = this.#focused && !value;
+		this.#focused = value;
 		this.onFocus(value);
 		if (lost) this[WIRING]?.focusLost();
 	}
@@ -115,10 +116,10 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 		const room = width >= FRAME_MIN.width && rows >= FRAME_MIN.height;
 		const screen: Screen<A> = room ? this.screen(width - 2, rows - 2) : { title: "", body: [], hits: [] };
 		const notice = this.noticeNow();
-		const bottom = notice ? noticeText(this.theme, notice) : this.theme.fg("dim", hintText(this.keys(), this.deps.keys));
+		const bottom = notice ? noticeText(this.theme, notice) : this.theme.fg("dim", hintText(this.keys(), this.#deps.keys));
 		const framed = frame(this.theme, width, rows, { title: screen.title, body: screen.body, bottom });
 		const inset = framed.inset;
-		this.clicks = [
+		this.#clicks = [
 			{ ...framed.close, action: { close: true } },
 			...screen.hits.map((h) => ({
 				row: h.row + inset,
@@ -136,7 +137,7 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 			this.wheel(event.wheelDelta);
 			return { handled: true };
 		}
-		return clickOf(this.clicks, event, (click, e) => {
+		return clickOf(this.#clicks, event, (click, e) => {
 			this.notice = undefined;
 			if ("close" in click) this.close("click");
 			else this.act(click.act, e.clickCount ?? 1);
@@ -145,7 +146,7 @@ export abstract class FloatingWindow<A> implements Component, Focusable {
 
 	handleInput(data: string): void {
 		this.notice = undefined;
-		if (!dispatchKey(data, this.keys(), this.deps.keys)) this.otherKey(data);
+		if (!dispatchKey(data, this.keys(), this.#deps.keys)) this.otherKey(data);
 		this.tui.requestRender();
 	}
 

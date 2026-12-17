@@ -4,7 +4,7 @@
 
 它是为 LSF 集群写的：bsub 把 pi 分到哪个节点都行，节点之间网络不通也行。消息先写进项目文件夹里的收件箱（`.pi/intercom/`），网络通的时候再用 TCP 通知对方，几乎即时到达；不通的时候对方每 2 秒检查一次收件箱，晚几秒到几十秒，但不会丢。
 
-`package.json` 没有 `dependencies`，也不起任何单独的进程：每个 pi 进程自己收发，只用 node 内置模块和 pi 自带的 `typebox`、`@earendil-works/pi-ai`、`@earendil-works/pi-tui`。拷过去就能用，`./install.sh` 会直接识别。
+`package.json` 没有 `dependencies`，也不起任何单独的进程：每个 pi 进程自己收发，只用 node 内置模块和 pi 自带的 `typebox`、`@earendil-works/pi-ai`、`@earendil-works/pi-tui`。聊天窗口用仓库根目录的公共界面库 `tui-kit/`（按相对路径引用，所以要和整个仓库文件夹放在一起，不能单独拷走 intercom 目录）。`./install.sh` 会直接识别。
 
 参考了 [pi-intercom](https://www.npmjs.com/package/pi-intercom)，但它的 broker 要 node + tsx 单独起进程，socket 和 pid 文件放在共享 HOME 里会让不同节点互相误判，所以这里换了一套做法，见下文“设计要点”。
 
@@ -166,9 +166,19 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 
 一个浮动窗口：看整个文件夹里的往来，并且直接给会话下指令。`[All]` 是整个文件夹的全部往来，每个组另有一个只看这个组的标签页（见下文“标签页”）。
 
-**在任何一个会话里点开。** 每个交互模式的会话，输入框下面都有一个 `[Group chat]` 按钮，点它，聊天窗口就浮在这个会话上面：和后台进程面板一样，居中，带圆角边框，占九成宽、八成半高，四周还能看到底下的会话。点顶栏最右边的 `[Back to session]` 回到这个会话。不用另开窗格，也不用起专门的进程。
+**在任何一个会话里点开。** 每个交互模式的会话，输入框下面都有一个 `[Group chat]` 按钮，点它，聊天窗口就浮在这个会话上面：和后台进程面板一样（两者都用仓库里的公共界面库 `tui-kit` 画，外观和按键是同一套），居中，带圆角边框，占九成宽、八成半高，四周还能看到底下的会话。点上边框最右边的 `[Close]`，或者按 `Esc`，回到这个会话。不用另开窗格，也不用起专门的进程。
 
-**全部用鼠标。** 窗口里没有快捷键：切标签、选发给谁、发送、翻看、管理组、关窗口，都是点或者滚轮。键盘只用来往输入框里打字（回车发送、`Shift+Enter` 换行，是输入框本来的用法；也可以点 `[Send]`）。`Ctrl+C`、`Esc`、`Tab`、`PgUp` 这些在窗口里什么也不做，也不会漏到底下的会话里：在会话里，`Ctrl+C` 按一下会清空它的输入框，连按两下会退出会话。
+**鼠标为主，窗口里也有几个键。** 切标签、选发给谁、发送、翻看、管理组、关窗口，都能点或者用滚轮。窗口打开时还有这些键（下边框写着此刻能用的键）：
+
+| 键 | 作用 |
+|---|---|
+| `Esc` | 关闭窗口；组面板开着时返回上一层（见下文“组面板”） |
+| `Tab` / `Shift+Tab` | 切到下一个、上一个标签页（不止一个标签时） |
+| `PgUp` / `PgDn` | 按页翻时间线（翻到顶还往上翻，加载更早的消息，和滚轮一样）；组面板开着时翻面板 |
+| `Ctrl+Home` / `Ctrl+End` | 跳到已加载的最早一条、回到最新；组面板开着时到面板顶、底 |
+| `Enter` / `Shift+Enter` | 输入框本来的用法：发送、换行（也可以点 `[Send]`） |
+
+其余的键都归输入框。选发给谁没有按键，只能点，免得按错键把话发给别人。`Ctrl+C` 在窗口里什么也不做；任何键都不会漏到底下的会话里：在会话里，`Ctrl+C` 按一下会清空它的输入框，连按两下会退出会话；`Esc` 会中断会话正在跑的一轮，所以用 `Esc` 关掉窗口后的一小会儿（400 毫秒，连按时顺延）里再按的 `Esc` 会被吞掉。翻页、跳转、切标签用的是 pi 的按键名（`tui.select.pageUp`、`tui.altScreen.top`、`tui.input.tab` 等），在 pi 里改过这些键的话这里跟着变；`Esc` 和 `Shift+Tab` 固定不变。窗口拦不住 pi 自己先处理的键（全屏模式下搜索记录的 `Ctrl+Shift+F`）。
 
 ```
  ──────────────────────────────────────
@@ -178,24 +188,28 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
  ~/proj • planner
 ```
 
-- 要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，窗口没法用，也关不掉，所以不打开；按钮那一行写的是 `The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)`。
+- 要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：窗口靠点按钮打开，常规模式下终端不把鼠标交给 pi，所以打不开；按钮那一行写的是 `The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)`。
 - **会话照常工作。** 窗口开着时，底下的会话继续跑它的这一轮、收信、被群唤醒，只是大半个界面被窗口挡住；它输入框里没发出去的字也原样留着。关掉窗口就看到它这段时间做了什么。
 - **窗口里说话的是你，不是这个会话。** 你在窗口里发的消息照样是“来自用户”的指令（见下文“送到之后”），和在哪个会话里打开的窗口无关；打开窗口的这个会话也在会话列表和发送对象里，发给全体时它也会收到。窗口不注册、不收信、不占组里的位置，只读会话注册、组目录和 `log/`，只写会话的收件箱、组帖子、`log/` 副本，以及名单 `roster.json`（见下文“组面板”）。几个会话里同时开着窗口也没关系，改名单时会互相检查冲突。
-- **会话要你回应时，窗口让开。** 底下的会话弹出问题或确认框（例如别的插件问你选哪一项）时，窗口自动关掉，会话里提示 `Chat window closed: this session is waiting for your answer`。否则那个问题被窗口盖着，你在窗口里打的字和回车都会落到它上面。
+- **键盘被别处拿走时，窗口让开。** 底下的会话弹出问题或确认框（例如别的插件问你选哪一项），或者 pi 打开它自己的搜索框（`Ctrl+Shift+F`），或者你点了窗口下方露出的别的插件的按钮（例如 bg-process 的 `[Processes]`）时，窗口自动关掉，会话里提示 `Chat window closed: something else in pi took the keyboard`。否则那个问题被窗口盖着，你在窗口里打的字和回车都会落到它上面。
 - 会话被换掉或重新加载时（`/new`、`/resume`、`/reload`，或者组的 leader 让它重开），窗口跟着关掉，回到会话界面，点 `[Group chat]` 再开。
-- 窗口的大小只跟着终端走，不随消息多少变化；别的插件在编辑器上下加的 widget 也不会挤小它。上边框写着 `intercom · <文件夹>`，里面第一行是顶栏，最后一行是按键提示。键盘一直归窗口的输入框；鼠标在窗口外面时归底下的会话：滚轮滚的是会话的记录，也可以选中会话里的文字。没有终端的运行（`pi -p`、`--mode rpc`）没有按钮。intercom 在这个文件夹里没有启用（例如根目录不安全：属于别人、别人可写）时，也没有按钮。
+- 窗口的大小只跟着终端走，不随消息多少变化；别的插件在编辑器上下加的 widget 也不会挤小它。上边框写着 `intercom · <文件夹>` 和 `[Close]`，里面第一行是顶栏；下边框写着此刻能用的键，点了按钮、按了键或发了消息之后改写成这次的结果（例如发送被拒的原因），到下一次点击或按键为止。窗口太小（宽不到 30 列或高不到 8 行）时只画一个 `[Close]`。窗口自己的键之外，键盘归窗口的输入框；鼠标在窗口外面时归底下的会话：滚轮滚的是会话的记录，也可以选中会话里的文字。没有终端的运行（`pi -p`、`--mode rpc`）没有按钮。intercom 在这个文件夹里没有启用（例如根目录不安全：属于别人、别人可写）时，也没有按钮。
 
 ### 标签页
 
-顶栏下面一行是标签：`[All]`，然后名单里每个组一个，按名字排；一行放不下时折到下一行，不截断。点哪个就看哪一页；面板开着时点标签，会先关掉面板。
+顶栏下面一行是标签：`[All]`，然后名单里每个组一个，按名字排；一行放不下时折到下一行，不截断。点哪个就看哪一页（`Tab` / `Shift+Tab` 也行）；面板开着时切标签，会先关掉面板。
 
 ```
-╭─ intercom · proj ────────────────────────────────────────────╮
-│[Groups]                ★ planner ● a ● c ●  [Back to session]│
-│[All]  [#alpha]  [#beta 3]                                    │
-│10:02 planner → #alpha  先把接口定下来                        │
-│10:03 a → planner  ask  接口里要不要带版本号？                │
-│To  (•) #alpha  ( ) a  ( ) c  ( ) planner               [Send]│
+╭─ intercom · proj ──────────────────────────────── [Close] ─╮
+│[Groups]                             ★ planner ●  a ●  c ●   │
+│[All]  [#alpha]  [#beta 3]                                   │
+│10:02 planner → #alpha  先把接口定下来                       │
+│10:03 a → planner  ask  接口里要不要带版本号？               │
+│To  (•) #alpha  ( ) a  ( ) c  ( ) planner              [Send]│
+│ ─────────────────────────────────────────────────────────── │
+│ 输入框                                                      │
+│ ─────────────────────────────────────────────────────────── │
+╰─ Esc close · Enter send · Shift+Enter new line · Tab/Shift… ╯
 ```
 
 - **All** 是整个文件夹的往来：每个组的帖子，所有点对点消息（组内的、跨组的、和不在组里的会话的），发给全体的消息，以及你发的每一条。打开窗口时停在这里。
@@ -207,7 +221,7 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 
 你发的消息显示为 `you → everyone`、`you → #design` 或 `you → alice`。每行是 `HH:MM 发送者 → 对象  正文`，`ask`、`reply` 会单独标出来；正文按窗口宽度折行，中日韩字符算两列宽；别处写进文件的名字和正文都先去掉转义序列和控制字符再显示。你发的每条消息下面还有一行暗色的投递结果，例如 `delivered to alice, bob; carol offline, gets it when back`、`left in the inbox of bob, read within seconds to a minute`；某个会话自己的收件箱写不进去时写 `sending to bob failed (<原因>)`，其余会话照常收到；发给全体或群时跳过了已经退出的会话，也在这里点名（`…; skipped carol, which exited`）。这一行只在这个窗口里、发出它的那个标签页里显示，不写进任何文件。
 
-**加载。** 窗口先画出来，再读历史，这段时间时间线里写 `Loading…`。打开时读今天和昨天 `log/` 的副本（超过时间线上限时只留最新的），以及每个群最近的 300 条帖子；每个标签页在内存里最多留 3000 条。在某一页已经在最上面还往上滚时，读这一页的来源（组页：这个组的帖子和 `log/`；All：`log/` 和每个组的帖子），每次再往前读最多 300 条，读到的消息照样归到各自的页；输入框上方写落在这一页的条数 `Loaded N older messages; scroll up to see them`（这一批里没有这一页的写 `No older messages for this tab in that batch; scroll up to look further`，没有更早的写 `No older messages`，这一页到上限写 `The timeline holds 3000 messages; no older ones load`）。加载完画面不动，新读进来的在上面，接着往上翻就能看到。一次只加载一批；没有更早的消息时，之后 2 秒内再碰到这一页的顶部不再读盘，所以在顶部一直滚滚轮不会反复去读 `log/`。
+**加载。** 窗口先画出来，再读历史，这段时间时间线里写 `Loading…`。打开时读今天和昨天 `log/` 的副本（超过时间线上限时只留最新的），以及每个群最近的 300 条帖子；每个标签页在内存里最多留 3000 条。在某一页已经在最上面还往上滚（或按 `PgUp`）时，读这一页的来源（组页：这个组的帖子和 `log/`；All：`log/` 和每个组的帖子），每次再往前读最多 300 条，读到的消息照样归到各自的页；下边框写落在这一页的条数 `Loaded N older messages; scroll up to see them`（这一批里没有这一页的写 `No older messages for this tab in that batch; scroll up to look further`，没有更早的写 `No older messages`，这一页到上限写 `The timeline holds 3000 messages; no older ones load`）。加载完画面不动，新读进来的在上面，接着往上翻就能看到。一次只加载一批；没有更早的消息时，之后 2 秒内再碰到这一页的顶部不再读盘，所以在顶部一直滚滚轮不会反复去读 `log/`。
 
 **刷新。** 每 `PI_INTERCOM_POLL_MS`（默认 2 秒）重新列一次群目录、今天和昨天的 `log/` 和会话注册，只读新出现的文件，读过的条目缓存在内存里。所有文件操作都是异步的，渲染只用缓存，打字不受刷新影响。停在底部时新消息自动滚进来。往上翻着看的时候，位置按行记住：下面来了新消息、上面加载了更早的消息，画面都不动，底部写 `↓ N new messages (click here for the latest)`（没有新消息时写 `↓ More messages below; scroll down or click here for the latest`），点这一行就回到最新；滚回最后一行也一样，恢复跟随最新消息。比一屏还高的消息也能从第一行读起。
 
@@ -220,21 +234,24 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 | 点 `[Send]` | 发送输入框里的文字；在输入框里按回车也一样 |
 | 滚轮 | 按行滚动时间线（鼠标在窗口里任何位置都行，按住 Alt 滚得更快；在窗口外滚的是底下会话的记录）；滚到最上面还往上滚，就加载更早的消息 |
 | 点 `↓` 那一行 | 回到最新的消息 |
-| 点 `[Groups]` | 打开或关闭组面板；面板里的一切都靠点（见下文“组面板”） |
-| 点 `[Back to session]` | 关闭窗口，回到会话 |
+| `PgUp` / `PgDn`、`Ctrl+Home` / `Ctrl+End` | 按页翻时间线；跳到已加载的最早一条、回到最新 |
+| 点标签、`Tab` / `Shift+Tab` | 切换标签页 |
+| 点 `[Groups]` | 打开或关闭组面板（见下文“组面板”） |
+| 点 `[Close]`、`Esc` | 关闭窗口，回到会话 |
 | 打字 | 输入框是 pi-tui 的多行编辑器：回车发送，`Shift+Enter` 换行 |
 
-输入框上方一行是 “To”：每个能发的对象一个单选项，点哪个就发给哪个，一行放不下时折到下一行，右边是 `[Send]`。对象跟着标签页走：All 里是 `To  (•) everyone  ( ) alice  ( ) ★ bob  ( ) carol`，everyone（全体），然后是所有正在跑的会话（按名字，组的 leader 前面加 `★`），默认全体，所以在 All 里就能直接点某个组的 leader 给它下指令；组的标签页里是 `To  (•) #design  ( ) carol  ( ) dave`，这个组，然后是它正在跑的成员（按名字），默认这个组。发给整个组要去它的标签页。记住的对象不在了（停了、被移出组）就回到这一页的默认对象；它 `/new` 接班了，就跟到接班的新会话。你正打着字、选中的会话停了时发送，消息**不会**改发给整个组或全体：窗口不发送，文字留在输入框里，提示 `Not sent: alice is no longer a target; the target is now [#design]. Check it, then click [Send]`。正文上限发给组 16 KiB、其余 64 KiB，和平时一样；超过时不发送，文字留在输入框里，上面提示例如 `The message is 17000 bytes, over the 16384-byte limit; put long content in a file in the project and send its path`。没有任何对象时也不发送（`No sessions`、`#design has no members`）；只剩已经退出的会话时同样不发送，写 `No running sessions; skipped carol, which exited`（群是 `#design has no running members; …`）；窗口刚打开、会话列表还没读完时，它的说法是 `Still loading the session list; wait a moment`，输入框里的字不会丢。
+输入框上方一行是 “To”：每个能发的对象一个单选项，点哪个就发给哪个，一行放不下时折到下一行，右边是 `[Send]`。对象跟着标签页走：All 里是 `To  (•) everyone  ( ) alice  ( ) ★ bob  ( ) carol`，everyone（全体），然后是所有正在跑的会话（按名字，组的 leader 前面加 `★`），默认全体，所以在 All 里就能直接点某个组的 leader 给它下指令；组的标签页里是 `To  (•) #design  ( ) carol  ( ) dave`，这个组，然后是它正在跑的成员（按名字），默认这个组。发给整个组要去它的标签页。记住的对象不在了（停了、被移出组）就回到这一页的默认对象；它 `/new` 接班了，就跟到接班的新会话。你正打着字、选中的会话停了时发送，消息**不会**改发给整个组或全体：窗口不发送，文字留在输入框里，提示 `Not sent: alice is no longer a target; the target is now [#design]. Check it, then click [Send]`。正文上限发给组 16 KiB、其余 64 KiB，和平时一样；超过时不发送，文字留在输入框里，下边框提示例如 `The message is 17000 bytes, over the 16384-byte limit; put long content in a file in the project and send its path`。没有任何对象时也不发送（`No sessions`、`#design has no members`）；只剩已经退出的会话时同样不发送，写 `No running sessions; skipped carol, which exited`（群是 `#design has no running members; …`）；窗口刚打开、会话列表还没读完时，它的说法是 `Still loading the session list; wait a moment`，输入框里的字不会丢。
 
 ### 组面板
 
-组面板全部用鼠标操作，没有快捷键。点顶栏最左边的 `[Groups]` 打开，面板占住时间线的位置，顶栏、标签行和输入框照旧；再点 `[Groups]` 或面板里的 `[Close]` 回到聊天。需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，面板点不开。
+组面板用鼠标操作，`Esc` 返回上一层。点顶栏最左边的 `[Groups]` 打开，面板占住时间线的位置，顶栏、标签行和输入框照旧；再点 `[Groups]`、面板里的 `[Back to chat]`，或者按 `Esc`，回到聊天。面板里每一层的第一行下面有一行暗色的说明。`Esc` 在面板里是“取消”：正在确认解散时取消这次解散，在新建组的命名、编辑组员时放弃改动回到组列表，在组列表时回到聊天。`PgUp` / `PgDn`、`Ctrl+Home` / `Ctrl+End` 翻动面板。勾选、设 leader、保存、解散都只能点。需要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：常规模式下终端不把鼠标交给 pi，窗口点不开。
 
 ```
 ╭─ intercom · proj ────────────────────────────────────────────╮
-│[Groups]              a ● ★ b ● ★ planner ●  [Back to session]│
+│[Groups]                       a ●  ★ b ●  ★ planner ●       │
 │[All]  [#alpha]  [#beta]                                      │
-│  [Close]  Groups                                             │
+│  [Back to chat]  Groups                                      │
+│  [Edit] changes a group, [Dissolve] dissolves it, [+ New g…  │
 │  [Edit] [Dissolve]  alpha    ★ planner · a, c                │
 │  [Edit] [Dissolve]  beta     ★ b · d                         │
 │  [+ New group]                                               │
@@ -245,6 +262,7 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 
   ```
     [Save] [Cancel]  Edit group alpha
+    Click a box to add or remove a member, ☆ to make the leader, then [Save] or [Cancel]
     [x] ★ planner   ●
     [x] ☆ a   ●
     [ ] ☆ b   in beta   ●
@@ -252,7 +270,7 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
     [ ] ☆ e   ◌ old version, restart it
   ```
 
-  点方框或名字勾选、取消；点 `☆` 设为 leader（没勾的同时勾上）；点 `[Save]` 保存，`[Cancel]` 放弃。会话多、一屏放不下时，用滚轮翻动面板。列出的是这个文件夹里**正在跑的**交互模式会话（有心跳的；批处理的 `pi -p` 不列），外加这个组里已经不在跑的成员（标 `○ exited` 或 `○`），好让你把它们移出去；以前出现过、现在不在跑的其他会话不列。旧版会话也能拉进组，但 leader 改它的名、让它重开要等它重启之后。被接替的旧会话写 `replaced by a`，勾进来就以它自己的身份入组。
+  点方框或名字勾选、取消；点 `☆` 设为 leader（没勾的同时勾上）；点 `[Save]` 保存，`[Cancel]`（或 `Esc`）放弃。会话多、一屏放不下时，用滚轮或 `PgUp` / `PgDn` 翻动面板。列出的是这个文件夹里**正在跑的**交互模式会话（有心跳的；批处理的 `pi -p` 不列），外加这个组里已经不在跑的成员（标 `○ exited` 或 `○`），好让你把它们移出去；以前出现过、现在不在跑的其他会话不列。旧版会话也能拉进组，但 leader 改它的名、让它重开要等它重启之后。被接替的旧会话写 `replaced by a`，勾进来就以它自己的身份入组。
 - **规则**：每组至少 2 个成员、要有一个 leader；一个会话只在一个组里，勾选别组的会话就是把它移过来，提示行写 `b moves from beta to alpha`；移走之后原来的组不满足规则（`beta would be left with 1 member; edit beta first`、`beta would have no leader; edit beta first`）时不保存。
 - **解散**：点 `[Dissolve]`，那一行变成 `[Confirm] [Cancel]  Dissolve alpha?`，再点 `[Confirm]` 才解散；解散会删掉这个组的帖子。新建的组如果有旧版留下的同名帖子目录，也先清掉。
 - **保存冲突**：另一个聊天窗口刚改过名单时不覆盖，提示 `The groups changed elsewhere and were reloaded; make the change again`。
@@ -279,7 +297,7 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 
 ### 顶栏的状态符号
 
-顶栏左边是 `[Groups]`，最右边是 `[Back to session]`，中间靠右是**正在跑的**会话（文件夹名写在窗口的上边框里），按名字排序：在 All 里是整个文件夹的，在组的标签页里只列这个组的成员；组的 leader 前面加 `★`。退出了的、没有心跳超过 90 秒的（例如被 `bkill`，它来不及写“已退出”）都不列；它恢复运行后会再出现，离线期间别人发给它的消息照常收到。
+顶栏左边是 `[Groups]`，右边是**正在跑的**会话（文件夹名和 `[Close]` 写在窗口的上边框里），按名字排序：在 All 里是整个文件夹的，在组的标签页里只列这个组的成员；组的 leader 前面加 `★`。退出了的、没有心跳超过 90 秒的（例如被 `bkill`，它来不及写“已退出”）都不列；它恢复运行后会再出现，离线期间别人发给它的消息照常收到。
 
 | 符号 | 意思 |
 |---|---|
@@ -302,7 +320,8 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
 6. 一条比窗口还高的消息（例如一份计划），用滚轮能翻到它的第一行。
 7. 点顶栏的 `[Groups]`，用鼠标建一个组、点 `☆` 指定 leader；在 leader 的窗格里让它给组员改名、让组员重开（`new_member` 带一句指令），组员窗格里看到改名提示和新会话；再在面板里换 leader、解散组。
 8. 建两个组，各自的消息只出现在自己的标签页里（All 里两边都有）；停在一个组时让另一个组的会话发帖，它的标签和 `[All]` 上出现未读数，点过去数字清零；在面板里解散正在看的组，窗口回到 All。
-9. 在一个正在干活的会话里打开窗口，过一会儿点 `[Back to session]`：会话这段时间的输出都在，输入框里原来打了一半的字还在；窗口开着时连按 `Ctrl+C`，窗口不关，会话的输入框不被清空，会话也不退出。
+9. 在一个正在干活的会话里打开窗口，过一会儿按 `Esc`（或点 `[Close]`）：会话这段时间的输出都在，输入框里原来打了一半的字还在，会话正在跑的那一轮没有被中断（连按几下 `Esc` 也一样）；窗口开着时连按 `Ctrl+C`，窗口不关，会话的输入框不被清空，会话也不退出。
+10. 窗口里按 `Tab` 切标签、`PgUp` 往上翻、`Ctrl+End` 回到最新；下边框的按键提示跟着变（只有一个标签时不列 `Tab`）。
 
 ## 会话身份与 resume
 

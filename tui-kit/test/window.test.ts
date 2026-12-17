@@ -282,3 +282,22 @@ test("ButtonBar: buttons in fullscreen, the mouse-only sentence otherwise", { sk
 	bar.dispose();
 	assert.equal(disposed, 1);
 });
+
+test("a subclass's own fields named like the base's do not break it", { skip }, async () => {
+	const w = await import("../window.ts");
+	const tuiMod = await import("@earendil-works/pi-tui");
+	const log: string[] = [];
+	class Clash extends w.FloatingWindow<never> {
+		deps = { mine: true };
+		clicks = 0;
+		isFocused = "no";
+		protected screen() { return { title: "C", body: [], hits: [] }; }
+		protected keys() { return [{ label: "close", on: { back: () => this.close("key") } }]; }
+		protected act() {}
+	}
+	const win = new Clash({ tui: fakeTui() as never, theme, keys: w.piKeySource(tuiMod.getKeybindings()), close: (how) => log.push(how) });
+	win.render(40);
+	win.handleInput(ESC);
+	win.handleMouse(ev("click", 31, 0));
+	assert.deepEqual(log, ["key", "click"]);
+});
