@@ -94,3 +94,9 @@ scripts/install-tools.sh [目录]
 - 本包根目录下：`node --experimental-strip-types --no-warnings test/test_extension.mjs`
 
 在服务器上运行：各工具目录下的 `run_tests.sh`。它会先把文件同步到 THU 的 `~/$TDIR`，再在那里跑集成测试。fsdbq 加上 `PARITY=1`，还会把 slang 和 KDB 的结果对照一遍。
+
+集成测试读取 THU 上 `~/Projects/fsdb_debug_lab/` 中的设计。这些设计由 `lab/` 生成，各目录在 THU 上只读：
+
+- `fixture/`：`lab/fixture/rebuild.sh`，检查用 `check_fixture.sh`
+- `covfix/`（covq 用）：`lab/covfix/rebuild.sh`，检查用 `check_covfix.sh`；`lab/covfix/spike/` 是当初探 pynpi cov 接口用的脚本
+- `cases/`（带种子 bug 的用例）：`lab/gen_cases.sh`，用 `lab/check_cases.sh` 检查。`lab/src/` 和 `lab/src_soc/` 是用例的源码，生成时先在本机展开 `BUG_*` 条件编译、去掉答案标记，再推到 THU。答案表写到 `$SCRATCH`（默认 `${TMPDIR:-/tmp}/fsdb_debug_lab`），不放进仓库，也不上传 THU。`lab/tools/test_strip_bugs.sh` 可在本机运行。

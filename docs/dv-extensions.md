@@ -21,7 +21,7 @@ skill 按流程分成 3 个 extension：本仓库的 `dv-rampup/`、`dv-vp/`、`
   - 转换时 `plan-review` 原来的 shell="ask" 改成了允许（pi 的子代理不能交互），edit 仍然禁止。
 - **编排命令**：`/ramp-up`、`/vp-orchestrator`、`/dv-mas` 在主会话里运行，用仓库里的 `subagents` 包派发子代理（2026-12-02 起替代第三方的 pi-subagents）。命令后面跟的文字会放到提示末尾作为任务，例如 `/ramp-up 分析 rtl/foo.sv`。没装 `subagents` 时，这些编排命令派发不出子代理。`/vp-orchestrator` 对 `traceability-audit` 用的“续接”就是 `subagent` 工具的 `resume`。
 - **同级目录在组内依然成立**：`verification-planning/dispatch.py` 以及文档里 `../<skill>` 这类路径照常可用。组与组之间只按名字引用。搬迁前后各跑了一遍全部测试，结果完全一致。
-- **dv-debug 带一个 MCP server**（2026-12-01 起；fsdbq/covq 原来在 `~/Projects/fsdb-waveform-skills` 单独开发，已经合并进来，那个仓库只留作历史）：fsdbq、covq、fsdbrc 的 29 个子命令都是工具（`fsdb_value`、`cov_items`、`fsdb_rc` 等），装上 dv-debug 后 pi 自动注册，调试时由 tool_search 按需加载。服务器上需要 Verdi（fsdbq/covq 自己加载 Verdi 环境），以及 3.6 以上的 python3；没有的话会自动改用 Verdi 自带的 Python。用法、ssh 远程配置、Claude Code 配置见仓库根目录的 README。
+- **dv-debug 带一个 MCP server**（2026-12-01 起；fsdbq/covq 原来在 `~/Projects/fsdb-waveform-skills` 单独开发，已经合并进来；2026-12-17 它的测试设计生成脚本搬到 `dv-tools/lab/`，那个仓库已删除）：fsdbq、covq、fsdbrc 的 29 个子命令都是工具（`fsdb_value`、`cov_items`、`fsdb_rc` 等），装上 dv-debug 后 pi 自动注册，调试时由 tool_search 按需加载。服务器上需要 Verdi（fsdbq/covq 自己加载 Verdi 环境），以及 3.6 以上的 python3；没有的话会自动改用 Verdi 自带的 Python。用法、ssh 远程配置、Claude Code 配置见仓库根目录的 README。
   - 已验证：本机 pi 能连上 server，28 个工具全部注册；断网安装到全新的 pi 配置目录后同样能连上；在清华服务器上用真实的 Verdi（Python 3.14 和 Verdi 自带的 3.6）跑通了单元测试和波形/覆盖率查询；DeepSeek 在 pi 里自己通过 tool_search 找到工具，答对了一个失败用例的错误、取值和驱动语句。
   - 2026-12-14 起 MCP server 和工具搬到了 **dv-tools** 包（server 名 `dv-tools`，51 个工具，新增只读 RTL 的 `rtl_*`）。skill 用命令名或 MCP 调用工具，不再写 skill 目录里的路径。说明见 `dv-tools/README.md`。
   - covq 也在 fsdbq 的后台进程里运行（2026-12-01 起），两个工具共用一个 Verdi license：只有第一次调用要签出（清华服务器上约 10 秒），之后每次调用都在 1 秒内。参数里带 `/dev/fd/N`（bash 的 `<(...)`）的调用会改为直接运行，因为后台打不开调用方的文件描述符。

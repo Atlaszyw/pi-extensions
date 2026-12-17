@@ -1,0 +1,14 @@
+FILES = rtl/soc_lut.sv rtl/soc_arb.sv rtl/soc_xform.sv rtl/soc_lane.sv rtl/soc_rob.sv rtl/soc_top.sv \
+        tb/soc_if.sv tb/soc_pkg.sv tb/soc_lane_chk.sv tb/tb_top.sv
+
+all: run
+
+simv: $(FILES)
+	vcs -full64 -sverilog -ntb_opts uvm-1.2 -kdb -lca -debug_access+all \
+	    -timescale=1ns/1ps $(FILES) -o simv -l comp.log
+
+run: simv
+	-./simv +UVM_TESTNAME=soc_test +ntb_random_seed=1 -l run.log
+
+clean:
+	rm -rf simv simv.daidir csrc novas.fsdb* *.log ucli.key verdiLog novas.conf
