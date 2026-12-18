@@ -20,12 +20,13 @@ import { basename } from "node:path";
 
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { Editor, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
+import type { EditorTheme, TUI } from "@earendil-works/pi-tui";
 
 import { cleanLabel, clean, drawRow, measure, type Notice } from "../../../tui-kit/draw.ts";
 import { INPUT_NEWLINE, INPUT_SUBMIT, type KeyGroup } from "../../../tui-kit/keys.ts";
 import { button, flow, type Hit, label, radio, type Seg, tab } from "../../../tui-kit/layout.ts";
-import { ButtonBar, FloatingWindow, openFloating, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
+import type { DockItem } from "../../../tui-kit/dock.ts";
+import { FloatingWindow, openFloating, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
 import { DoorbellClient } from "./doorbell.ts";
 import { type Draft, NameStash, SendGuard } from "./draft.ts";
 import { Feed, TIMELINE_MAX } from "./feed.ts";
@@ -896,11 +897,10 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
  * hands the mouse over in fullscreen mode, and the window is opened with the mouse; in regular mode
  * the line says so.
  */
-export function chatButton(open: () => void): (tui: TUI, theme: Theme) => Component {
-	return (tui, theme) =>
-		new ButtonBar<"open">(tui, theme, {
-			segs: () => [button("Group chat", "open")],
-			act: () => open(),
-			mouseOnly: "The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
-		});
+export function chatBar(open: () => void): DockItem<"open"> {
+	return {
+		segs: () => [button("Group chat", "open")],
+		act: () => open(),
+		mouseOnly: "The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
+	};
 }

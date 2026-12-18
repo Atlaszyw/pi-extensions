@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { Type } from "typebox";
 
+import { dock, type DockHandle } from "../../../tui-kit/dock.ts";
 import { AskWaiter, DeadPeerGrace, PendingAsks } from "./asks.ts";
 import {
 	askTimeoutMs,
@@ -16,7 +17,7 @@ import {
 	wakeMax,
 	wakeWindowMs,
 } from "./config.ts";
-import { chatButton, openChat } from "./chat.ts";
+import { chatBar, openChat } from "./chat.ts";
 import type { Draft } from "./draft.ts";
 import { DoorbellClient, parsePorts, startDoorbell, type DoorbellServer } from "./doorbell.ts";
 import {
@@ -73,8 +74,6 @@ import {
 const TOOL_NAME = "intercom";
 const GROUP_TOOL_NAME = "intercom_group";
 const STATUS_KEY = "intercom";
-/** The [Group chat] button under the input box. */
-const CHAT_WIDGET = "intercom-chat";
 const TEXT_LIMIT_NOTE = "The body limit is 64 KiB; write bigger content into a file in the project and send its path.";
 /** What a session that understands group leaders' control messages advertises. */
 const LEADER_CAP = "leader-ctl";
@@ -186,6 +185,7 @@ interface State {
 	wakeAt?: number;
 	/** The chat window is open over this session's screen. */
 	chatOpen: boolean;
+	chatDock?: DockHandle<"open">;
 	/** What was left unsent in the chat window when it last closed (kept in memory for this session only). */
 	chatDraft?: Draft;
 	stopped: boolean;
@@ -254,22 +254,24 @@ function canShowChat(ctx: ExtensionContext): boolean {
 	return ctx.mode === "tui" && ctx.hasUI;
 }
 
-/** The [Group chat] button under the input box, in a session that can show the window. */
+/** The [Group chat] button on the left of the dock row, in a session that can show the window. */
 function showChatButton(s: State): void {
 	if (!canShowChat(s.ctx)) return;
 	try {
-		s.ctx.ui.setWidget(CHAT_WIDGET, chatButton(() => openChatWindow(s, s.ctx)), { placement: "belowEditor" });
+		if (!s.chatDock) s.chatDock = dock<"open">(s.ctx.ui, "left");
+		s.chatDock.set(chatBar(() => openChatWindow(s, s.ctx)));
 	} catch {
 		// Without the button there is no window in this session; intercom itself still works.
 	}
 }
 
-function clearChatButton(ctx: ExtensionContext): void {
+function clearChatButton(s: State): void {
 	try {
-		if (canShowChat(ctx)) ctx.ui.setWidget(CHAT_WIDGET, undefined);
+		s.chatDock?.set(undefined);
 	} catch {
 		// Session being replaced.
 	}
+	s.chatDock = undefined;
 }
 
 /**
@@ -953,7 +955,7 @@ async function stopRuntime(s: State): Promise<void> {
 	if (s.stopped) return;
 	s.stopped = true;
 	clearStatus(s.ctx);
-	clearChatButton(s.ctx);
+	clearChatButton(s);
 	if (s.heartbeat) clearInterval(s.heartbeat);
 	s.heartbeat = undefined;
 	clearCatchTimers(s);

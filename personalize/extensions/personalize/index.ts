@@ -11,10 +11,12 @@
 import { join } from "node:path";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { getAgentDir } from "@earendil-works/pi-coding-agent";
+import { FooterComponent, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { registerCommentGuard } from "./comment-guard.ts";
 import { registerCompactionModel } from "./compaction-model.ts";
+import { installFooterStatus } from "./git-footer.ts";
+import { registerGitStatus } from "./git-status.ts";
 import { registerOpenSessions } from "./open-sessions.ts";
 import { fileStore } from "./settings.ts";
 
@@ -27,4 +29,6 @@ export default function personalize(pi: ExtensionAPI) {
 	registerCompactionModel(pi, store);
 	registerOpenSessions(pi, () => join(getAgentDir(), "open-sessions"));
 	registerCommentGuard(pi, store);
+	const gitStatus = registerGitStatus(pi);
+	installFooterStatus(FooterComponent, { key: "git-status", text: gitStatus.text, style: gitStatus.style });
 }

@@ -77,8 +77,9 @@ import {
 	type WatchSpec,
 } from "./manager.ts";
 import { detectDivertedOutput, detectOutputRedirect, detectShellBackground } from "./shell.ts";
+import { dock, type DockHandle } from "../../../tui-kit/dock.ts";
 import { openFloating } from "../../../tui-kit/window.ts";
-import { type CheckPolicy, keyCounts, MonitorWidget, oneLine, type ProcessBar, processBar, ProcessPanel } from "./ui.ts";
+import { type BarClick, type CheckPolicy, keyCounts, MonitorWidget, oneLine, processBar, ProcessPanel } from "./ui.ts";
 import {
 	CHECK_BRIEF_LINES,
 	CHECKS_OFF_NOTE,
@@ -183,8 +184,6 @@ const CHECK_TICK_MS = Math.min(1000, CHECK_MIN_S * 500);
 
 
 const MONITOR_KEY = "bg-process-monitor";
-/** The bar under the editor: [Processes], [Move to background]. */
-const BAR_KEY = "bg-process-bar";
 /** Whether the monitor starts on; it only shows while there is a process to show. */
 const MONITOR_DEFAULT = !/^(0|off|false|no)$/i.test(process.env.PI_BG_PROCESS_MONITOR?.trim() ?? "");
 /** Output lines in the monitor, shared by the processes shown. */
@@ -369,7 +368,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	/** The monitor widget while it is mounted. */
 	let monitor: MonitorWidget | undefined;
 	/** The bar under the editor while it is mounted. */
-	let bar: ProcessBar | undefined;
+	let bar: DockHandle<BarClick> | undefined;
 	/** The panel is open over the session. */
 	let panelOpen = false;
 	/** The session's context, for periodic checks (is the agent idle?). */
@@ -552,28 +551,21 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 
 	/** Mount the bar under the editor while there are processes or something to move to the background. */
 	function syncBar() {
-		const want = !!ui && uiMode === "tui" && ((manager?.list().length ?? 0) > 0 || blocking());
-		if (want && !bar) {
-			ui?.setWidget(
-				BAR_KEY,
-				(tui, theme) => {
-					const widget: ProcessBar = processBar(tui, theme, {
-						procs: () => manager?.list() ?? [],
-						blocking,
-						open: () => openPanel(),
-						background: () => ui?.notify(moveToBackground(), "info"),
-						onDispose: () => {
-							if (bar === widget) bar = undefined;
-						},
-					});
-					bar = widget;
-					return widget;
-				},
-				{ placement: "belowEditor" },
+		const currentUi = ui;
+		const want = !!currentUi && uiMode === "tui" && ((manager?.list().length ?? 0) > 0 || blocking());
+		if (want && currentUi) {
+			if (!bar) bar = dock<BarClick>(currentUi, "right");
+			bar.set(
+				processBar({
+					procs: () => manager?.list() ?? [],
+					blocking,
+					open: () => openPanel(),
+					background: () => ui?.notify(moveToBackground(), "info"),
+				}),
 			);
-		} else if (!want && bar) {
+		} else if (bar) {
+			bar.set(undefined);
 			bar = undefined;
-			ui?.setWidget(BAR_KEY, undefined);
 		}
 	}
 
@@ -789,7 +781,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		if (monitor) ui?.setWidget(MONITOR_KEY, undefined);
 		monitor = undefined;
 		monitorPin = undefined;
-		if (bar) ui?.setWidget(BAR_KEY, undefined);
+		if (bar) bar.set(undefined);
 		bar = undefined;
 		if (checkTimer) clearInterval(checkTimer);
 		checkTimer = undefined;

@@ -25,7 +25,8 @@ import { type BodyLine, clickOf, drawRow, measure } from "../../../tui-kit/draw.
 import { type Columns, hStep, hWindow, maxOffset } from "../../../tui-kit/hscroll.ts";
 import type { KeyGroup } from "../../../tui-kit/keys.ts";
 import { button, flow, type Hit, label, radio, type Seg } from "../../../tui-kit/layout.ts";
-import { ButtonBar, FloatingWindow, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
+import type { DockItem } from "../../../tui-kit/dock.ts";
+import { FloatingWindow, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
 import { classifyLine, type KeyKind } from "./digest.ts";
 import { describeStatus, formatDuration, formatInterval, type Line, type Proc } from "./manager.ts";
 
@@ -81,24 +82,24 @@ export interface BarHost {
 	blocking(): boolean;
 	open(): void;
 	background(): void;
-	onDispose(): void;
 }
 
-type BarClick = "open" | "background";
+export type BarClick = "open" | "background";
 
-export type ProcessBar = ButtonBar<BarClick>;
+export type ProcessBar = DockItem<BarClick>;
 
 /** [Processes] and what runs, and [Move to background] while something blocks the agent. */
-export function processBar(tui: TUI, theme: Theme, host: BarHost): ProcessBar {
-	return new ButtonBar<BarClick>(tui, theme, {
+export function processBar(host: BarHost): ProcessBar {
+	return {
 		segs: () => {
 			const procs = host.procs();
 			const running = procs.filter((p) => p.alive).length;
 			const failed = procs.filter((p) => p.status === "failed").length;
-			const segs: Seg<BarClick>[] = [button("Processes", "open")];
+			const segs: Seg<BarClick>[] = [];
 			const counts = [running ? `${running} running` : procs.length ? `${procs.length} finished` : "", failed ? `${failed} failed` : ""].filter(Boolean);
 			if (counts.length) segs.push(label(counts.join(" · "), failed ? "error" : "dim"));
 			if (host.blocking()) segs.push(button("Move to background", "background", true));
+			segs.push(button("Processes", "open"));
 			return segs;
 		},
 		act: (action) => {
@@ -106,8 +107,7 @@ export function processBar(tui: TUI, theme: Theme, host: BarHost): ProcessBar {
 			else host.background();
 		},
 		mouseOnly: "The process panel and Move to background work with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
-		onDispose: () => host.onDispose(),
-	});
+	};
 }
 
 // ---------------------------------------------------------------- monitor widget

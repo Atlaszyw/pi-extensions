@@ -13,6 +13,7 @@
 | `keys.ts` | 无 | 按键表 `KEY_TABLE`、`KeyGroup`、`KeySource`、`dispatchKey`、`hintText`、`keyLabel`、`keysLabel`、`INPUT_SUBMIT`、`INPUT_NEWLINE` |
 | `draw.ts` | pi-tui | `measure`（`visibleWidth`）、`paint`（样式名 → 主题颜色）、`drawRow`、`Notice`、`noticeText`、`BodyLine`、`frame`、`clean`、`cleanLabel`、`clickOf` |
 | `window.ts` | pi-tui | `FloatingWindow`（浮窗基类）、`Screen`、`WindowDeps`、`openFloating`、`guardEscape`、`ESC_GUARD_MS`、`piKeySource`、`ButtonBar` |
+| `dock.ts` | pi-tui | `dock`、`DockHandle`、`DockItem`、`DockSide`：底部状态栏上一行的共用按钮行，左右两侧分别由不同扩展放按钮 |
 
 纯 node 的三个文件不 import pi，扩展里不 import pi 的模块（例如 intercom 的 `panel.ts`）也能直接用它们产出段，并且能在单元测试里跑。颜色在这三个文件里只是样式名（`button`、`strong`、`dim`……），`draw.ts` 的 `paint` 才把它们换成主题颜色。
 
@@ -30,7 +31,8 @@
 - 上边框：标题，右端 `[Close]`。下边框：刚才的点击或按键的结果（`Notice`，`info` 用强调色，`problem` 用警告色），直到下一次点击或按键；没有结果时写此刻能用的键。
 - 比 `FRAME_MIN`（30 列 × 8 行）小时只画一个 `[Close]`：这时键盘只认 `Esc`（关窗口，不管停在哪一层），别的键都吞掉，免得打的字落到看不见的画面上；被边框截掉的行上的按钮也点不到。
 - 键盘被别处拿走时（底下的会话弹出问题、pi 打开自己的搜索框、点了别的插件的按钮打开另一个窗口），窗口让开：关掉，并用调用方给的中性措辞提示一句。
-- pi 只在全屏模式下把鼠标交给扩展。窗口由输入框上下的按钮栏（`ButtonBar`）打开，所以只能在全屏模式下打开；非全屏模式下按钮栏改写一句说明。
+- pi 只在全屏模式下把鼠标交给扩展。窗口由输入框上下的按钮栏（`ButtonBar`）或底部共用按钮行（`dock`）打开，所以只能在全屏模式下打开；非全屏模式下按钮栏改写一句说明。
+- **底部共用按钮行**：`dock(ui, "left" | "right")` 注册一行按钮，位于底部状态栏第一行正上方（也就是输入框下面那一行）。左侧的扩展和右侧的扩展共用同一行：左边的内容靠左，右边的内容靠右，中间用空格填满；宽度不够时按 `flow` 折到下一行。`bg-process` 的 `[Processes]` 放在右侧，`intercom` 的 `[Group chat]` 放在左侧，所以两者同时开着时在同一行的两端。每个扩展在 session_shutdown 时清掉自己那一侧；两侧都清掉后整行卸载。
 
 ## 按键
 
@@ -84,6 +86,19 @@ ctx.ui.setWidget("my-bar", (tui, theme) => new ButtonBar(tui, theme, {
 ```
 
 一行里有多个可点的段时，用 `flow` 排、`drawRow` 画，`drawRow` 会把点击区域记进 `hits`（行号从正文第一行算 0，列从框内第一列算 0）。别的进程写进文件的文字，显示前先过一遍 `clean` / `cleanLabel`。
+
+要在底部共用按钮行加按钮，用 `dock`：
+
+```ts
+type Action = "open";
+const bar = dock<Action>(ctx.ui, "right");
+bar.set({
+	segs: () => [button("My window", "open")],
+	act: () => void openFloating(...),
+	mouseOnly: "My window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
+});
+// 隐藏这一侧：bar.set(undefined)
+```
 
 ## 测试
 
