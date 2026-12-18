@@ -136,7 +136,7 @@ def build_parser(description=None):
     sp.add_argument("--class", dest="cls", help="substring of the class scope")
     sp.add_argument("--grep", help="substring of the object name or UVM path")
     sp = add("fields", "one object's fields at @T", ["--at", "--clk", "--max", "--bin"])
-    sp.add_argument("obj", metavar="OBJ")
+    sp.add_argument("obj", metavar="OBJ", help="class object name or UVM path")
     sp = add("value", "field values at one time: NAME... @T", ["--at", "--clk", "--max", "--bin"])
     sp.add_argument("sigs", nargs="+", metavar="NAME")
     wopts = ["-b", "-e", "--at", "--clk", "--rel", "--max", "--bin"]
@@ -152,7 +152,7 @@ def build_parser(description=None):
     sp.add_argument("--when", help="keep edges where expr holds, e.g. 'a.valid && a.ready'")
     sp.add_argument("sigs", nargs="+", metavar="NAME")
     sp = add("writers", "class-method statements that write a field, along the base classes (from slang)", ["--max"])
-    sp.add_argument("sig", metavar="NAME")
+    sp.add_argument("sig", metavar="NAME", help="field of an object")
     sp.add_argument("--kdb", help="simv.daidir of the compile (default: next to the FSDB)")
     return p
 
@@ -170,7 +170,7 @@ def parse_argv(argv):
 # clash (pa.item and pa.outer.item), a longer scope prefix is used.
 
 Obj = collections.namedtuple("Obj", "name cls pkg nfields")  # name as in the FSDB
-Field = collections.namedtuple("Field", "idcode kind width")  # kind: vec/string/handle/real
+Field = collections.namedtuple("Field", "idcode kind width enums")  # kind: vec/string/handle/real
 
 
 def _obj_forms(name, cls):
@@ -264,7 +264,14 @@ class ObjIndex(object):
                 continue
             fields = got.setdefault(c, collections.OrderedDict())
             if r.field not in fields:
-                fields[r.field] = Field(r.idcode, r.kind, r.width)
+                fields[r.field] = Field(r.idcode, r.kind, r.width, {})
+        ids = list(collections.OrderedDict.fromkeys(
+            f.idcode for fields in got.values() for f in fields.values()))
+        enum_map = self.helper.enums(ids) if ids else {}
+        for fields in got.values():
+            for name, fld in list(fields.items()):
+                if fld.idcode in enum_map:
+                    fields[name] = fld._replace(enums=enum_map[fld.idcode])
         for c in need:
             got.setdefault(c, collections.OrderedDict())
         for c, fields in got.items():
@@ -365,12 +372,25 @@ def _times(ctx, a, window):
     return core.times(ctx, ctx.clk, a, clock_edges(ctx, a), window=window)
 
 
+def dumpoff_note(ctx, b=None, e=None, t=None):
+    """# note: for each dump-off range covering t, or overlapping [b, e]."""
+    for db, de in getattr(ctx.helper, "dumpoff", []):
+        if t is not None:
+            hit = db <= t < de
+        else:
+            hit = db <= e and de >= b
+        if hit:
+            core.note("dump off %s..%s: values are not recorded there"
+                      % (ctx.clk.fmt(db), ctx.clk.fmt(de)))
+
+
 def _window(ctx, a):
     """(edges, b, e, rel) of a window command: the clock_edges, the -b/-e
     window (relative to @T when signed) and the rel column; '# at' (and the
     note that @T only sets rel) when @T is given."""
     edges = clock_edges(ctx, a)
     anchor, b, e = core.times(ctx, ctx.clk, a, edges, window=True)
+    dumpoff_note(ctx, b, e)
     return edges, b, e, core.window_rel(ctx.clk, a, anchor, edges, b, e)
 
 
@@ -423,11 +443,23 @@ def changes_from(hist, b):
             last = v
 
 
+def enum_name(fld, v):
+    """The enum literal of vector value v, or None."""
+    if not fld.enums or v is None or core.has_x(v):
+        return None
+    return fld.enums.get(str(v).lower())
+
+
 def cell(fld, v, radix):
-    """A value as printed: a vec with its width and radix, anything else as is."""
+    """A value as printed: a vec with its width and radix (and enum literal),
+    anything else as is."""
     if v is None:
         return ""
-    return core.fmt_val(v, radix) if fld.kind == "vec" else v
+    if fld.kind != "vec":
+        return v
+    out = core.fmt_val(v, radix)
+    name = enum_name(fld, v)
+    return "%s(%s)" % (out, name) if name else out
 
 
 # ---------------------------------------------------------------- names
@@ -449,21 +481,22 @@ def fsdbq_prog():
     return os.path.normpath(os.path.join(d, "..", "fsdb-tool", "fsdbq"))
 
 
-def reject_rtl(ctx, names, argv):
+def reject_rtl(ctx, names, argv, fsdbq_same=True):
     """names (every name the command reads) that start at an RTL top scope
-    are fsdbq's: exit 1. When all of them do, try: the same arguments with
-    fsdbq; RTL names mixed with object fields need two commands."""
+    are fsdbq's: exit 1. When all of them do and fsdbq has the same command,
+    try: the same arguments with fsdbq; RTL names mixed with object fields
+    need two commands, and commands fsdbq does not have (fields, writers)
+    get no try: line."""
     tops = set(t for t in ctx.info.tops if not t.startswith("$"))
     rtl = [n for n in names if n.split(".", 1)[0] in tops]
     if not rtl:
         return
     if len(rtl) < len(names):
         raise QError(EXIT_USAGE, "read RTL signals with fsdbq and class object fields with objq: %s" % rtl[0])
-    raise QError(
-        EXIT_USAGE,
-        "objq reads class object fields only: %s" % rtl[0],
-        tries=[" ".join([core.shell_quote(fsdbq_prog())] + [core.shell_quote(w) for w in argv])],
-    )
+    tries = []
+    if fsdbq_same:
+        tries = [" ".join([core.shell_quote(fsdbq_prog())] + [core.shell_quote(w) for w in argv])]
+    raise QError(EXIT_USAGE, "objq reads class object fields only: %s" % rtl[0], tries=tries)
 
 
 def _obj_part(name):
@@ -619,6 +652,7 @@ def cmd_list(ctx, a):
     empty = core.none_in(tw.b, tw.e, ctx.clk) if a.b or a.e else "(none)"
     idx = ctx.idx
     if not idx.objects:
+        core.note("no class objects in the FSDB: dump them with $fsdbDumpClassObjectByFile or UVM COMPWAVE")
         emit(COLS["list"], [], a.max, empty)
         return
     path_of = dict((c, p) for p, c in idx.uvm_paths().items())
@@ -635,6 +669,8 @@ def cmd_list(ctx, a):
             continue
         born = ctx.clk.fmt(o.born) if o.born is not None else "-"
         rows.append([c, o.cls, path_of.get(c, "-"), born, o.nfields])
+    if not rows and (a.cls or a.grep is not None or a.b or a.e):
+        core.note("%d class objects in the FSDB, none matched" % len(idx.objects))
     emit(COLS["list"], rows, a.max, empty)
 
 
@@ -653,9 +689,11 @@ def _obj_fields(ctx, canon, t, radix):
 
 def cmd_fields(ctx, a):
     """One object's fields at @T."""
+    reject_rtl(ctx, [a.obj], a.argv, False)
     core.need_at(a)
     _need_objects(ctx.idx, a.obj)
     t = _times(ctx, a, False).anchor
+    dumpoff_note(ctx, t=t)
     core.anchor_comment(ctx.clk, t, a)
     canon = _find_obj(ctx.idx, a.obj)
     emit(COLS["fields"], _obj_fields(ctx, canon, t, a.radix), a.max)
@@ -667,6 +705,7 @@ def cmd_value(ctx, a):
     reject_rtl(ctx, a.sigs, a.argv)
     core.need_at(a)
     t = _times(ctx, a, False).anchor
+    dumpoff_note(ctx, t=t)
     core.anchor_comment(ctx.clk, t, a)
     hits = fields_of(ctx.idx, a.sigs)
     vals = values_at(ctx, [f for _, _, f in hits if f is not None], t)
@@ -722,6 +761,8 @@ def cmd_find(ctx, a):
             return vec and core.has_x(v)
         if num is not None and core.to_int(v) == num:
             return True
+        if vec and enum_name(fld, v) == a.eq:
+            return True
         return a.eq in (cell(fld, v, "hex"), cell(fld, v, "bin"))  # a value as printed
 
     rows = []
@@ -770,7 +811,7 @@ def cmd_writers(ctx, a):
     (license-free: slang_db is pure Python)."""
     import slang_db
 
-    reject_rtl(ctx, [a.sig], a.argv)
+    reject_rtl(ctx, [a.sig], a.argv, False)
     canon, rest = split_name(ctx.idx, a.sig)
     field = re.sub(r"^(super\.)+", "", rest)
     if not field or "." in field:

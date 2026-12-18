@@ -16,6 +16,7 @@
 // any Object block (under $hidden_class) and read like ordinary signals.
 #include "ffrAPI.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,8 @@
 namespace {
 
 enum { SEEN_IN_OBJECT = 1, SEEN_OUTSIDE = 2 };
+
+typedef unsigned long long Tick;  // FSDB time: (H << 32) | L
 
 struct Field {
     std::string object, cls, name;
@@ -45,6 +48,15 @@ struct Sig {
     Sig() : id(-1), kind(NULL), width(0) {}
 };
 
+struct EnumVal {
+    std::string bits, name;
+};
+
+struct ScopeRead {
+    std::string path;
+    fsdbLUOff var_off;
+};
+
 struct Tree {
     std::string path;              // the enclosing scopes, joined with '.'
     std::vector<size_t> path_len;  // path's length before each enclosing scope
@@ -52,6 +64,11 @@ struct Tree {
     bool in_object;
     std::string object, cls;
     std::vector<Field> fields;
+    std::map<fsdbVarIdcode, ushort_T> var_dtid;  // idcode -> data type idcode
+    std::map<ushort_T, std::vector<EnumVal> > enums;  // data type idcode -> literals
+    std::vector<std::pair<Tick, Tick> > dumpoff;  // dump-off ranges [begin, end)
+    std::vector<ScopeRead> scope_reads;  // scopes to read variables from
+    std::vector<std::string> group_prefix;  // enclosing struct/record names
     std::vector<unsigned char> seen;  // per idcode: SEEN_* flags
     std::vector<std::string> tops;    // top-level scopes FsdbReader does not hide
     std::map<std::string, Sig> sigs;  // serve --sig names
@@ -86,12 +103,148 @@ int var_width(const fsdbTreeCBDataVar *v, const char *kind) {
     return strcmp(kind, "vec") ? 0 : abs(v->lbitnum - v->rbitnum) + 1;
 }
 
+std::string field_name(const Tree &t, const char *raw) {
+    std::string name = strip_range(raw);
+    std::string prefix;
+    for (size_t i = 0; i < t.group_prefix.size(); i++)
+        if (!t.group_prefix[i].empty()) prefix += t.group_prefix[i] + ".";
+    if (!prefix.empty() && name.compare(0, prefix.size(), prefix) != 0) name = prefix + name;
+    return name;
+}
+
+void add_enum(Tree &t, ushort_T id, byte_T val_type, uint_T val_len, ushort_T count,
+              char **literal_arr, byte_T **val_arr) {
+    if (!literal_arr || !val_arr ||
+        (val_type != FSDB_ENUM_VALUE_TYPE_LOGIC && val_type != FSDB_ENUM_VALUE_TYPE_VERILOG_LOGIC))
+        return;
+    std::vector<EnumVal> &out = t.enums[id];
+    out.clear();
+    for (ushort_T i = 0; i < count; i++) {
+        if (!literal_arr[i] || !val_arr[i]) continue;
+        std::string bits;
+        bool ok = true;
+        for (uint_T j = 0; j < val_len; j++) {
+            byte_T b = val_arr[i][j];
+            char c = b == FSDB_BT_VCD_0 ? '0' : b == FSDB_BT_VCD_1 ? '1'
+                   : b == FSDB_BT_VCD_X ? 'x' : b == FSDB_BT_VCD_Z ? 'z' : 0;
+            if (!c) { ok = false; break; }
+            bits += c;
+        }
+        if (ok && !bits.empty()) {
+            EnumVal e;
+            e.bits = bits;
+            e.name = literal_arr[i];
+            out.push_back(e);
+        }
+    }
+}
+
+bool path_component(const std::string &path, const char *name) {
+    size_t len = strlen(name);
+    size_t pos = 0;
+    while ((pos = path.find(name, pos)) != std::string::npos) {
+        bool left = pos == 0 || path[pos - 1] == '.';
+        bool right = pos + len == path.size() || path[pos + len] == '.';
+        if (left && right) return true;
+        pos += len;
+    }
+    return false;
+}
+
+struct ScopeFrame {
+    size_t prev_len;
+    bool has_child;
+    bool is_obj, is_hidden, is_sig;
+    fsdbLUOff var_off;
+};
+
+struct ScopeTreeState {
+    Tree *tree;
+    std::string path;
+    std::vector<ScopeFrame> stack;
+    std::set<std::string> sig_scopes;
+};
+
+void finish_scope(ScopeTreeState &s, const ScopeFrame &f, const std::string &path) {
+    if (!f.is_sig && (f.has_child || !(f.is_obj || f.is_hidden))) return;
+    ScopeRead r;
+    r.path = path;
+    r.var_off = f.var_off;
+    s.tree->scope_reads.push_back(r);
+}
+
+bool_T scope_cb(fsdbTreeCBType type, void *client, void *data) {
+    ScopeTreeState *s = (ScopeTreeState *)client;
+    if (type == FSDB_TREE_CBT_BEGIN_TREE) {
+        s->path.clear();
+        if (!s->stack.empty()) {
+            s->stack.clear();
+        }
+        return 1;
+    }
+    if (type == FSDB_TREE_CBT_SCOPE) {
+        const fsdbTreeCBDataScope *sc = (const fsdbTreeCBDataScope *)data;
+        if (s->stack.empty() && !sc->is_hidden_scope) {
+            std::string name = sc->name ? sc->name : "";
+            std::vector<std::string> &tops = s->tree->tops;
+            if (std::find(tops.begin(), tops.end(), name) == tops.end()) tops.push_back(name);
+        }
+        ScopeFrame f;
+        f.prev_len = s->path.size();
+        f.has_child = false;
+        if (!s->path.empty()) s->path += '.';
+        s->path += sc->name ? sc->name : "";
+        f.is_obj = s->path == "$object_root" ||
+                   s->path.compare(0, sizeof(OBJECT_ROOT) - 1, OBJECT_ROOT) == 0;
+        f.is_hidden = path_component(s->path, "$hidden_class");
+        f.is_sig = s->sig_scopes.count(s->path) != 0;
+        f.var_off = sc->var_start_log_uoff;
+        if (!s->stack.empty()) s->stack.back().has_child = true;
+        s->stack.push_back(f);
+        return 1;
+    }
+    if (type == FSDB_TREE_CBT_UPSCOPE) {
+        if (s->stack.empty()) return 1;
+        ScopeFrame f = s->stack.back();
+        s->stack.pop_back();
+        finish_scope(*s, f, s->path);
+        s->path.resize(f.prev_len);
+        return 1;
+    }
+    if (type == FSDB_TREE_CBT_END_TREE) {
+        while (!s->stack.empty()) {
+            ScopeFrame f = s->stack.back();
+            s->stack.pop_back();
+            finish_scope(*s, f, s->path);
+            s->path.resize(f.prev_len);
+        }
+        s->path.clear();
+        return 1;
+    }
+    return 1;
+}
+
+bool_T dt_cb(fsdbTreeCBType type, void *client, void *data) {
+    Tree *t = (Tree *)client;
+    if (type == FSDB_TREE_CBT_DT_ENUM3) {
+        const fsdbTreeCBDataEnum3 *e = (const fsdbTreeCBDataEnum3 *)data;
+        add_enum(*t, e->idcode, e->val_type, e->val_len, e->literal_count,
+                 e->literal_arr, e->val_arr);
+    } else if (type == FSDB_TREE_CBT_DT_ENUM2) {
+        const fsdbTreeCBDataEnum2 *e = (const fsdbTreeCBDataEnum2 *)data;
+        add_enum(*t, e->idcode, e->val_type, e->val_len, e->literal_count,
+                 e->literal_arr, e->val_arr);
+    }
+    return 1;  // keep traversing
+}
+
 bool_T tree_cb(fsdbTreeCBType type, void *client, void *data) {
     Tree *t = (Tree *)client;
     switch (type) {
     case FSDB_TREE_CBT_BEGIN_TREE:
         t->path.clear();
         t->path_len.clear();
+        t->group_prefix.clear();
         t->group_depth = 0;
         t->in_object = false;
         break;
@@ -114,15 +267,27 @@ bool_T tree_cb(fsdbTreeCBType type, void *client, void *data) {
             t->path_len.pop_back();
         }
         break;
-    case FSDB_TREE_CBT_STRUCT_BEGIN:
-    case FSDB_TREE_CBT_ARRAY_BEGIN:
-    case FSDB_TREE_CBT_RECORD_BEGIN:
+    case FSDB_TREE_CBT_STRUCT_BEGIN: {
+        const fsdbTreeCBDataStructBegin *g = (const fsdbTreeCBDataStructBegin *)data;
         t->group_depth++;
+        t->group_prefix.push_back(g && g->name ? g->name : "");
+        break;
+    }
+    case FSDB_TREE_CBT_RECORD_BEGIN: {
+        const fsdbTreeCBDataRecordBegin *g = (const fsdbTreeCBDataRecordBegin *)data;
+        t->group_depth++;
+        t->group_prefix.push_back(g && g->name ? g->name : "");
+        break;
+    }
+    case FSDB_TREE_CBT_ARRAY_BEGIN:
+        t->group_depth++;
+        t->group_prefix.push_back("");
         break;
     case FSDB_TREE_CBT_STRUCT_END:
     case FSDB_TREE_CBT_ARRAY_END:
     case FSDB_TREE_CBT_RECORD_END:
         if (t->group_depth > 0) t->group_depth--;
+        if (!t->group_prefix.empty()) t->group_prefix.pop_back();
         break;
     case FSDB_TREE_CBT_OBJECT_BEGIN: {
         t->in_object = true;
@@ -135,6 +300,7 @@ bool_T tree_cb(fsdbTreeCBType type, void *client, void *data) {
     }
     case FSDB_TREE_CBT_OBJECT_END:
         t->in_object = false;
+        t->group_prefix.clear();
         break;
     case FSDB_TREE_CBT_VAR: {
         const fsdbTreeCBDataVar *v = (const fsdbTreeCBDataVar *)data;
@@ -142,11 +308,12 @@ bool_T tree_cb(fsdbTreeCBType type, void *client, void *data) {
         if (id < 0) break;
         if ((size_t)id >= t->seen.size()) t->seen.resize(id + 1, 0);
         t->seen[id] |= t->in_object ? SEEN_IN_OBJECT : SEEN_OUTSIDE;
+        if (v->dtidcode) t->var_dtid[id] = v->dtidcode;
         if (t->in_object) {
             Field f;
             f.object = t->object;
             f.cls = t->cls;
-            f.name = strip_range(v->name);
+            f.name = field_name(*t, v->name);
             f.id = id;
             f.kind = field_kind(v);
             f.width = var_width(v, f.kind);
@@ -229,17 +396,24 @@ void put_field(FILE *out, const Field &f) {
 
 bool parse_id(const char *s, fsdbVarIdcode *id) {
     char *end;
+    errno = 0;
     long long v = strtoll(s, &end, 10);
-    if (*s == '\0' || *end != '\0' || v < FSDB_MIN_VAR_IDCODE) return false;
+    if (*s == '\0' || *end != '\0' || errno == ERANGE || v < FSDB_MIN_VAR_IDCODE ||
+        v > (long long)INT_MAX)
+        return false;
     *id = (fsdbVarIdcode)v;
     return true;
 }
 
 // ---- serve
 
-typedef unsigned long long Tick;  // FSDB time: (H << 32) | L
-
 Tick ticks(const fsdbTag64 &t) { return ((Tick)t.H << 32) | t.L; }
+
+Tick xtag_ticks(const fsdbXTag &x, fsdbXTagType type) {
+    if (type == FSDB_XTAG_TYPE_HL) return ((Tick)x.hltag.H << 32) | x.hltag.L;
+    if (type == FSDB_XTAG_TYPE_L) return (Tick)x.ltag.L;
+    return 0;
+}
 
 // The value changes of one signal, read on demand: serve never calls
 // ffrLoadSignals, and moving a traverse handle makes FsdbReader decompress
@@ -323,17 +497,48 @@ void rising_after(Cursor &c, bool from_start, Tick after, Tick until, size_t lim
     }
 }
 
-// The last `limit` rising edges of c before tick `before`, latest first.
-void rising_before(Cursor &c, Tick before, size_t limit, std::vector<Tick> &edges) {
-    if (before == 0 || !c.seek(before - 1)) return;
+// The `want`-th rising edge of c before tick `before`; `seen` counts the
+// edges found (less than want when there is no such edge). Walks backward
+// one change at a time, so a huge want holds no list of edges.
+bool nth_rising_before(Cursor &c, Tick before, size_t want, Tick *found, size_t *seen) {
+    *seen = 0;
+    if (before == 0 || !c.seek(before - 1)) return false;
     Tick t = c.time();
     int now = c.level();
-    while (edges.size() < limit && c.prev()) {
+    while (c.prev()) {
         int was = c.level();
-        if (was == 0 && now == 1) edges.push_back(t);
+        if (was == 0 && now == 1) {
+            if (++*seen == want) {
+                *found = t;
+                return true;
+            }
+        }
         t = c.time();
         now = was;
     }
+    return false;
+}
+
+// The `want`-th rising edge of c after tick `after` (or from its first
+// change when from_start), up to `until`; see nth_rising_before.
+bool nth_rising_after(Cursor &c, bool from_start, Tick after, Tick until, size_t want,
+                      Tick *found, size_t *seen) {
+    *seen = 0;
+    if (!((!from_start && c.seek(after)) || c.first())) return false;
+    int was = c.level();
+    while (c.next()) {
+        Tick t = c.time();
+        if (t > until) break;
+        int now = c.level();
+        if (was == 0 && now == 1) {
+            if (++*seen == want) {
+                *found = t;
+                return true;
+            }
+        }
+        was = now;
+    }
+    return false;
 }
 
 struct Object {
@@ -419,6 +624,8 @@ std::string req_info(Server &s, const Words &w) {
     if (w.size() != 1) return "usage: info";
     fprintf(s.out, "unit\t%s\nbegin\t%llu\nend\t%llu\n", s.fsdb->ffrGetScaleUnit(), s.begin, s.end);
     for (size_t i = 0; i < s.t.tops.size(); i++) fprintf(s.out, "top\t%s\n", s.t.tops[i].c_str());
+    for (size_t i = 0; i < s.t.dumpoff.size(); i++)
+        fprintf(s.out, "dumpoff\t%llu\t%llu\n", s.t.dumpoff[i].first, s.t.dumpoff[i].second);
     return "";
 }
 
@@ -478,6 +685,27 @@ std::string req_index(Server &s, const Words &w) {
     return "";
 }
 
+std::string req_enums(Server &s, const Words &w) {
+    if (w.size() < 2) return "usage: enums IDCODE...";
+    for (size_t k = 1; k < w.size(); k++) {
+        fsdbVarIdcode id;
+        std::string err = s.idcode(w[k], &id);
+        if (!err.empty()) return err;
+        std::map<fsdbVarIdcode, ushort_T>::const_iterator di = s.t.var_dtid.find(id);
+        if (di == s.t.var_dtid.end()) continue;
+        std::map<ushort_T, std::vector<EnumVal> >::const_iterator ei = s.t.enums.find(di->second);
+        if (ei == s.t.enums.end()) continue;
+        for (size_t i = 0; i < ei->second.size(); i++) {
+            fprintf(s.out, "%lld\t", (long long)id);
+            put_escaped(s.out, ei->second[i].bits.c_str());
+            fputc('\t', s.out);
+            put_escaped(s.out, ei->second[i].name.c_str());
+            fputc('\n', s.out);
+        }
+    }
+    return "";
+}
+
 std::string req_uvm(Server &s, const Words &w) {
     if (w.size() != 1) return "usage: uvm";
     for (size_t i = 0; i < s.objects.size(); i++) {
@@ -526,16 +754,20 @@ std::string req_edge(Server &s, const Words &w) {
     if (!err.empty()) return err;
     if (!parse_tick(w[2], &x)) return "bad time: " + w[2];
     char *e;
+    errno = 0;
     long long n = strtoll(w[3].c_str(), &e, 10);
-    if (w[3].empty() || *e != '\0' || n == 0) return "bad edge count: " + w[3];
+    if (w[3].empty() || *e != '\0' || errno == ERANGE || n == 0)
+        return "bad edge count: " + w[3];
     Cursor c(s.fsdb, s.t, id);
     if (!c.one_bit()) return "idcode " + w[1] + " is not a 1-bit signal";
-    std::vector<Tick> edges;
-    size_t want = n > 0 ? (size_t)n : (size_t)-n;
-    if (n > 0) rising_after(c, false, std::min(x, s.end), s.end, want, edges);
-    else rising_before(c, std::min(x, s.end + 1), want, edges);
-    if (edges.size() == want) fprintf(s.out, "%llu\n", edges.back());
-    else fprintf(s.out, "short\t%u\n", (unsigned)edges.size());
+    size_t want = n > 0 ? (size_t)n : (size_t)(-(n + 1)) + 1;
+    Tick found = 0;
+    size_t seen = 0;
+    bool ok;
+    if (n > 0) ok = nth_rising_after(c, false, std::min(x, s.end), s.end, want, &found, &seen);
+    else ok = nth_rising_before(c, std::min(x, s.end + 1), want, &found, &seen);
+    if (ok) fprintf(s.out, "%llu\n", (unsigned long long)found);
+    else fprintf(s.out, "short\t%u\n", (unsigned)seen);
     return "";
 }
 
@@ -564,7 +796,8 @@ const struct {
     Request fn;
 } REQUESTS[] = {
     {"info", req_info}, {"sig", req_sig},   {"objects", req_objects}, {"index", req_index},
-    {"uvm", req_uvm},   {"vc", req_vc},     {"edge", req_edge},       {"rising", req_rising},
+    {"enums", req_enums}, {"uvm", req_uvm}, {"vc", req_vc},           {"edge", req_edge},
+    {"rising", req_rising},
 };
 
 // Each request is one stdin line of TAB-separated words; the reply is zero or
@@ -573,12 +806,13 @@ const struct {
 // the next request is served as usual. Times are FSDB ticks, (H << 32) | L.
 // Values: a bit string (01xz) for a vector, %.17g for a real, the text
 // (escaped: \\, \t, \n) of a string or handle.
-//   info                  unit U, begin T, end T, then top NAME per top-level scope
+//   info                  unit U, begin T, end T, top NAME per top-level scope, dumpoff B E per range
 //   sig                   NAME IDCODE KIND WIDTH|- (or NAME -) per --sig NAME
 //   objects CLASS|- 0|1   OBJECT CLASS NFIELDS BORN|- for the objects whose class
 //                         contains CLASS; BORN (with 1): earliest change of its own fields
 //   index OBJECT...       OBJECT CLASS FIELD IDCODE KIND WIDTH|- for each field of
 //                         the objects with that FSDB name
+//   enums IDCODE...       IDCODE BITS NAME per enum literal of the field's type
 //   uvm                   OBJECT CLASS M_NAME for the objects with m_name and m_parent
 //   vc T0 T1 IDCODE...    IDCODE TIME VALUE: the value in effect at T0, then each
 //                         change in (T0, T1]
@@ -647,8 +881,42 @@ int main(int argc, char **argv) {
     }
     Tree t;
     for (size_t i = 0; i < sig_names.size(); i++) t.sigs[sig_names[i]] = Sig();
-    fsdb->ffrSetTreeCBFunc(tree_cb, &t);
-    fsdb->ffrReadScopeVarTree();
+    if (fsdb->ffrHasScopeTree()) {
+        ScopeTreeState sc;
+        sc.tree = &t;
+        for (size_t i = 0; i < sig_names.size(); i++) {
+            size_t dot = sig_names[i].rfind('.');
+            if (dot != std::string::npos) sc.sig_scopes.insert(sig_names[i].substr(0, dot));
+        }
+        fsdb->ffrReadScopeTree2(scope_cb, &sc);
+        fsdb->ffrSetTreeCBFunc(tree_cb, &t);
+        for (size_t i = 0; i < t.scope_reads.size(); i++) {
+            t.path = t.scope_reads[i].path;
+            t.path_len.clear();
+            t.group_prefix.clear();
+            t.in_object = false;
+            fsdbLUOff off = t.scope_reads[i].var_off;
+            fsdb->ffrReadVarByLogUOff(&off);
+        }
+    } else {
+        fsdb->ffrSetTreeCBFunc(tree_cb, &t);
+        fsdb->ffrReadScopeVarTree();
+    }
+    if (fsdb->ffrHasDataTypeDef()) {
+        uint_T blk = 0;
+        fsdb->ffrReadDataTypeDefByBlkIdx2(dt_cb, &t, blk);
+    }
+    if (fsdb->ffrHasDumpOffRange()) {
+        uint_T n = 0;
+        fsdbDumpOffRange *r = NULL;
+        if (fsdb->ffrGetDumpOffRange(n, r) == FSDB_RC_SUCCESS && r) {
+            fsdbXTagType xt = fsdb->ffrGetXTagType();
+            for (uint_T i = 0; i < n; i++) {
+                Tick b = xtag_ticks(r[i].begin, xt), e = xtag_ticks(r[i].end, xt);
+                if (e > b) t.dumpoff.push_back(std::make_pair(b, e));
+            }
+        }
+    }
 
     int rc = serve(out, fsdb, t, sig_names);
     fsdb->ffrClose();

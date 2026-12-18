@@ -81,10 +81,10 @@ S=$(rows $U sig --sig tb_top.clk --sig no.such)
 printf '%s\n' "$S" | grep -qxP 'tb_top\.clk\t\d+\tvec\t1' && pass || { fail "sig clk"; printf '%s\n' "$S" | sed 's/^/  got:  /'; }
 printf '%s\n' "$S" | grep -qxP 'no\.such\t-' && pass || fail "sig unknown name"
 CID=$(printf '%s\n' "$S" | awk -F'\t' '$1=="tb_top.clk"{print $2}')
-same "rising" "5000 15000 25000 35000 " "$(rows $U $'rising\t'$CID$'\t0\t40000' | tr '\n' ' ')"
-same "edge 2 after" "25000" "$(rows $U $'edge\t'$CID$'\t5000\t2')"
-same "edge 2 before" "5000" "$(rows $U $'edge\t'$CID$'\t25000\t-2')"
-same "edge short" $'short\t4' "$(rows $U $'edge\t'$CID$'\t0\t100000000')"
+same "rising" "5000 15000 25000 35000 " "$(rows $U $'rising\t'$CID$'\t0\t40000' --sig tb_top.clk | tr '\n' ' ')"
+same "edge 2 after" "25000" "$(rows $U $'edge\t'$CID$'\t5000\t2' --sig tb_top.clk)"
+same "edge 2 before" "5000" "$(rows $U $'edge\t'$CID$'\t25000\t-2' --sig tb_top.clk)"
+same "edge short" $'short\t4' "$(rows $U $'edge\t'$CID$'\t0\t100000000' --sig tb_top.clk)"
 out=$(printf 'bogus\ninfo\n' | $H $U 2>/dev/null)
 printf '%s\n' "$out" | head -1 | grep -q '^!'$'\t' && [ "$(printf '%s\n' "$out" | sed -n 2p)" = . ] && pass \
   || { fail "bad request: ! line and ."; printf '%s\n' "$out" | head -3 | sed 's/^/  got:  /'; }
@@ -98,7 +98,7 @@ expect_row "RTL-only FSDB: info top" $'top\tfixture' ask $F info
 # one process, several requests: each cursor unloads what it read, and a later request reads
 # the same idcodes again (objects - 1 opens a cursor on every field)
 out=$(printf 'objects\t-\t1\nvc\t0\t40000\t%s\nvc\t0\t40000\t%s\t%s\nrising\t%s\t0\t40000\nedge\t%s\t5000\t2\n' \
-  $ID $ID $LID $CID $CID | $H $U 2>/dev/null)
+  $ID $ID $LID $CID $CID | $H $U --sig tb_top.clk 2>/dev/null)
 # nth K  -- the rows of the Kth reply in $out
 nth() { printf '%s\n' "$out" | awk -v k=$1 '$0=="."{n++; next} n==k-1'; }
 same "stream: one . per request" 5 "$(printf '%s\n' "$out" | grep -cx '\.')"
@@ -115,20 +115,24 @@ same "vc before birth: no rows" "" "$(rows $U $'vc\t0\t10000\t'$A)"
 same "vc from before birth: the first change" "$A 20000 00100000" "$(rows $U $'vc\t10000\t30000\t'$A | tr '\t' ' ')"
 same "vc past the end: the last value" "$ID 40000 00000000000000000000000000000100" \
   "$(rows $U $'vc\t50000\t60000\t'$ID | tr '\t' ' ')"
-same "rising past the end: none" "" "$(rows $U $'rising\t'$CID$'\t50000\t60000')"
-same "edge -1 from past the end" 35000 "$(rows $U $'edge\t'$CID$'\t60000\t-1')"
-same "edge 1 from past the end" $'short\t0' "$(rows $U $'edge\t'$CID$'\t60000\t1')"
-same "rising: both bounds inclusive" "5000 15000 25000 " "$(rows $U $'rising\t'$CID$'\t5000\t25000' | tr '\n' ' ')"
-same "edge -1 with none before" $'short\t0' "$(rows $U $'edge\t'$CID$'\t5000\t-1')"
+same "rising past the end: none" "" "$(rows $U $'rising\t'$CID$'\t50000\t60000' --sig tb_top.clk)"
+same "edge -1 from past the end" 35000 "$(rows $U $'edge\t'$CID$'\t60000\t-1' --sig tb_top.clk)"
+same "edge 1 from past the end" $'short\t0' "$(rows $U $'edge\t'$CID$'\t60000\t1' --sig tb_top.clk)"
+same "rising: both bounds inclusive" "5000 15000 25000 " "$(rows $U $'rising\t'$CID$'\t5000\t25000' --sig tb_top.clk | tr '\n' ' ')"
+same "edge -1 with none before" $'short\t0' "$(rows $U $'edge\t'$CID$'\t5000\t-1' --sig tb_top.clk)"
 # x to 1 is no edge: fixture.clk2 is x at 0, 1 at 3000, then 0 at 8000 and 1 at 13000
 C2=$(rows $F sig --sig fixture.clk2 | cut -f2)
-same "clk2 goes x->1 at 3000" "$C2 0 x|$C2 3000 1" "$(rows $F $'vc\t0\t5000\t'$C2 | tr '\t' ' ' | paste -sd'|')"
-same "x->1 is no rising edge" "13000 23000 33000 " "$(rows $F $'rising\t'$C2$'\t0\t40000' | tr '\n' ' ')"
-same "x->1 is no edge" 13000 "$(rows $F $'edge\t'$C2$'\t0\t1')"
+same "clk2 goes x->1 at 3000" "$C2 0 x|$C2 3000 1" "$(rows $F $'vc\t0\t5000\t'$C2 --sig fixture.clk2 | tr '\t' ' ' | paste -sd'|')"
+same "x->1 is no rising edge" "13000 23000 33000 " "$(rows $F $'rising\t'$C2$'\t0\t40000' --sig fixture.clk2 | tr '\n' ' ')"
+same "x->1 is no edge" 13000 "$(rows $F $'edge\t'$C2$'\t0\t1' --sig fixture.clk2)"
 same "error: bad time" $'!\tbad time: abc\n.' "$(ask $U $'vc\tabc\t10\t'$ID)"
 same "error: window begin after its end" $'!\twindow begin 20 is after its end 10\n.' "$(ask $U $'vc\t20\t10\t'$ID)"
-same "error: edge count 0" $'!\tbad edge count: 0\n.' "$(ask $U $'edge\t'$CID$'\t0\t0')"
+same "error: edge count 0" $'!\tbad edge count: 0\n.' "$(ask $U $'edge\t'$CID$'\t0\t0' --sig tb_top.clk)"
 same "error: idcode not in the FSDB" $'!\tno idcode 99999999\n.' "$(ask $U $'vc\t0\t10\t99999999')"
+same "error: edge count overflow" $'!\tbad edge count: 99999999999999999999\n.' \
+  "$(ask $U $'edge\t'$CID$'\t0\t99999999999999999999' --sig tb_top.clk)"
+same "error: idcode overflow does not alias a real idcode" $'!\tbad idcode: 4294967303\n.' \
+  "$(ask $U $'vc\t0\t10\t4294967303')"
 same "error: not a 1-bit signal" $'!\tidcode '$ID$' is not a 1-bit signal\n.' "$(ask $U $'edge\t'$ID$'\t0\t1')"
 
 # ---- objq: values and names (from fsdbq's class-object queries)
@@ -202,6 +206,10 @@ expect_err "not an FSDB: exit 4" 4 "objq info: error: cannot open FSDB: $OUT/emp
 # an RTL name is fsdbq's: exit 1, and the try: line (fsdbq, so it needs the license) runs
 expect_err "RTL name: exit 1" 1 "objq value: error: objq reads class object fields only: tb_top.clk" $O value $U tb_top.clk @0
 same "RTL name: try: line" "try: $D/fsdbq value $U tb_top.clk @0" "$($O value $U tb_top.clk @0 2>&1 | grep '^try: ')"
+expect_err "RTL name in fields: exit 1" 1 "objq fields: error: objq reads class object fields only: tb_top.clk" $O fields $U tb_top.clk @0
+same "RTL name in fields: no bogus try: line" "" "$($O fields $U tb_top.clk @0 2>&1 | grep '^try: ')"
+expect_err "RTL name in writers: exit 1" 1 "objq writers: error: objq reads class object fields only: tb_top.clk" $O writers $U tb_top.clk
+same "RTL name in writers: no bogus try: line" "" "$($O writers $U tb_top.clk 2>&1 | grep '^try: ')"
 ( unset SNPSLMD_LICENSE_FILE LM_LICENSE_FILE; source ~/.bashrc >/dev/null 2>&1; export FSDBQ_DAEMON=0
   try_ok $O value $U tb_top.clk @0 ) </dev/null && pass || fail "RTL name: the try: line runs (fsdbq)"
 
@@ -213,7 +221,12 @@ expect_row "FSDB path with a space" $'my_sb@1.match_cnt\t32\'h00000002' $O value
 expect_row "info of a path with a space" "file	$OUT/a b.fsdb" $O info "$OUT/a b.fsdb"
 
 # Review Focus 5: an RTL-only FSDB has no objects
-same "RTL-only FSDB: list is the header and (none)" $'object\tclass\tuvm_path\tborn\tfields\n(none)' "$($O list $F)"
+same "RTL-only FSDB: list is the note, header and (none)" \
+  $'# note: no class objects in the FSDB: dump them with $fsdbDumpClassObjectByFile or UVM COMPWAVE\nobject\tclass\tuvm_path\tborn\tfields\n(none)' \
+  "$($O list $F)"
+same "list filter matches none: note names the object count" \
+  $'# note: 52 class objects in the FSDB, none matched\nobject\tclass\tuvm_path\tborn\tfields\n(none)' \
+  "$($O list $U --class no_such_class)"
 expect_err "RTL-only FSDB: value exit 2" 2 "objq value: error: object not found: my_sb@1 (no class objects)" $O value $F my_sb@1.x @0
 # one fsdbobj process per command (a logging wrapper as the helper)
 BW=$OUT/bw; mkdir -p $BW

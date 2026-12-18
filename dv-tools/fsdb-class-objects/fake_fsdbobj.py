@@ -5,6 +5,7 @@ same line protocol from the JSON file $FAKE_OBJ_DATA instead of an FSDB:
   {"info": [[field, ...], ...], "sig": [[name, idcode, kind, width], ...],
    "objects": [[object, class, nfields, born], ...], "index": {"<object>": [[...], ...]},
    "uvm": [[object, class, path], ...], "vc": {"<idcode>": [[t, "value"], ...]},
+   "enums": {"<idcode>": [[bits, literal], ...]},
    "edges": {"<idcode>": [rising edge time, ...]}, "raw": {"<request>": [[field, ...], ...]}}
 
 Rows are written as given (fields joined by TAB), values verbatim: they must already be
@@ -71,6 +72,8 @@ def request(d, sigs, req):
         out([r if f[2] == "1" else r[:3] + ["-"] for r in rows])
     elif cmd == "index":
         out([r for o in f[1:] for r in d["index"].get(o, [])])
+    elif cmd == "enums":
+        out([[i, bits, name] for i in f[1:] for bits, name in d.get("enums", {}).get(i, [])])
     elif cmd == "uvm":
         out(d["uvm"])
     elif cmd == "vc":
@@ -112,8 +115,8 @@ def serve(argv):
     except (OSError, ValueError) as ex:
         sys.stderr.write("fake_fsdbobj: %s\n" % ex)
         return 3
-    for k, v in (("info", []), ("sig", []), ("objects", []), ("index", {}), ("uvm", []),
-                 ("vc", {}), ("edges", {})):
+    for k, v in (("info", []), ("sig", []), ("objects", []), ("index", {}), ("enums", {}),
+                 ("uvm", []), ("vc", {}), ("edges", {})):
         d.setdefault(k, v)
     log("start")
     for line in sys.stdin:

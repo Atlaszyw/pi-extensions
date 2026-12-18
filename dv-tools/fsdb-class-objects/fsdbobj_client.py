@@ -149,6 +149,7 @@ class Helper(object):
     def __init__(self, fsdb, sigs=()):
         self._started = False  # a reply has come: the FSDB opened
         self._sigs = None
+        self.dumpoff = []
         self._err = tempfile.TemporaryFile()
         args = [ensure_fsdbobj(), "serve", fsdb]
         for s in sigs:
@@ -238,7 +239,8 @@ class Helper(object):
         rows = self._ask("info")
 
         def build(_):
-            kv = dict((r[0], r[1]) for r in rows if r[0] != "top")
+            kv = dict((r[0], r[1]) for r in rows if r[0] not in ("top", "dumpoff"))
+            self.dumpoff = [(int(r[1]), int(r[2])) for r in rows if r[0] == "dumpoff"]
             return Info(
                 kv["unit"], int(kv["begin"]), int(kv["end"]),
                 [r[1] for r in rows if r[0] == "top"],
@@ -269,6 +271,17 @@ class Helper(object):
             "index", *names,
             fn=lambda r: FieldRow(r[0], r[1], r[2], int(r[3]), r[4], 0 if r[5] == "-" else int(r[5]))
         )
+
+    def enums(self, ids):
+        """{idcode: {bit string: literal}} of the enum fields among ids."""
+        out = {}
+
+        def add(r):
+            out.setdefault(int(r[0]), {})[r[1]] = r[2]
+
+        if ids:
+            self._each(("enums",) + tuple(ids), add)
+        return out
 
     def uvm(self):
         return [u for u in self._ask("uvm", fn=lambda r: UvmRow(r[0], r[1], r[2])) if u.path]

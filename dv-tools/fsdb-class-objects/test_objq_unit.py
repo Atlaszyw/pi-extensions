@@ -404,6 +404,39 @@ class TestCommands(unittest.TestCase):
         self.assertEqual(self.objq("writers", "F", "my_sb@1.nope", **env)[0], 2)
         self.assertEqual(self.objq("writers", "F", "my_sb@1.match_cnt", "--kdb", "/nonexistent", **env)[0], 3)
 
+    def test_dumpoff_note(self):
+        d = json.loads(json.dumps(OBJ_DATA))
+        d["info"].append(["dumpoff", "20000", "40000"])
+        self.write(d)
+        self.assertRow("# note: dump off 20000ps..40000ps: values are not recorded there",
+                       "value", "F", "my_sb@1.match_cnt", "@25000ps")
+        out = self.assertRow("# note: dump off 20000ps..40000ps: values are not recorded there",
+                             "changes", "F", "my_sb@1.match_cnt", "-b", "15ns", "-e", "25ns")
+        self.assertEqual(out[0], "# note: dump off 20000ps..40000ps: values are not recorded there")
+        rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "@5000ps")
+        self.assertFalse([x for x in out if x.startswith("# note: dump off")])
+        rc, out, err = self.objq("changes", "F", "my_sb@1.match_cnt", "-b", "0", "-e", "10ns")
+        self.assertFalse([x for x in out if x.startswith("# note: dump off")])
+
+    def test_enum_names(self):
+        d = json.loads(json.dumps(OBJ_DATA))
+        d["index"]["my_sb@1"].append(["my_sb@1", "$unit.my_sb", "state", "20", "vec", "2"])
+        d["vc"]["20"] = [[0, "00"], [10000, "01"], [30000, "10"]]
+        d["enums"] = {"20": [["00", "IDLE"], ["01", "RUN"], ["10", "DONE"]]}
+        self.write(d)
+        self.assertRow("my_sb@1.state\t2'h1(RUN)", "value", "F", "my_sb@1.state", "@10000ps")
+        self.assertRow("state\t2\t2'h1(RUN)", "fields", "F", "my_sb@1", "@10000ps")
+        self.assertRow("10000ps\t2'h1(RUN)", "changes", "F", "my_sb@1.state", "-e", "40ns")
+        self.assertRow("10000ps\t2'h1(RUN)", "find", "F", "my_sb@1.state", "--eq", "RUN")
+        self.assertRow("1\t15000ps\t2'h1(RUN)", "sample", "F", "--clk", "tb_top.clk",
+                       "my_sb@1.state", "-e", "40ns")
+        self.assertRow("my_sb@1.state\t2'b01(RUN)", "value", "F", "my_sb@1.state", "@10000ps", "--bin")
+        # x/z values have no literal
+        d["vc"]["20"] = [[0, "00"], [30000, "1x"]]
+        self.write(d)
+        rc, out, err = self.objq("value", "F", "my_sb@1.state", "@30000ps")
+        self.assertEqual(out[-1], "my_sb@1.state\t2'hx")
+
     def test_value_handles(self):
         self.assertRow("my_sb@1.last\tmy_item@2", "value", "F", "my_sb@1.last", "@25000ps")
         self.assertRow("my_sb@1.last\tnull", "value", "F", "my_sb@1.last", "@5000ps")
@@ -431,6 +464,16 @@ class TestCommands(unittest.TestCase):
         tries = [ln for ln in err if ln.startswith("try: ")]
         self.assertEqual(len(tries), 1, err)
         self.assertIn("fsdbq value F tb_top.clk @0", tries[0])
+
+    def test_fields_rtl_name(self):
+        rc, out, err = self.objq("fields", "F", "tb_top.clk", "@0")
+        self.assertEqual((rc, out), (1, []))
+        self.assertEqual(err, ["objq fields: error: objq reads class object fields only: tb_top.clk"])
+
+    def test_writers_rtl_name(self):
+        rc, out, err = self.objq("writers", "F", "tb_top.clk")
+        self.assertEqual((rc, out), (1, []))
+        self.assertEqual(err, ["objq writers: error: objq reads class object fields only: tb_top.clk"])
 
     def test_value_rtl_and_object_names(self):
         rc, out, err = self.objq("value", "F", "my_sb@1.match_cnt", "tb_top.clk", "tb_top.rst", "@0")
@@ -483,7 +526,9 @@ class TestCommands(unittest.TestCase):
         self.assertEqual((rc, out), (2, []))
         self.assertEqual(err[0], "objq value: error: object not found: my_sb@1 (no class objects)")
         self.assertEqual(self.objq("list", "F")[:2],
-                         (0, ["object\tclass\tuvm_path\tborn\tfields", "(none)"]))
+                         (0, ["# note: no class objects in the FSDB: dump them with"
+                              " $fsdbDumpClassObjectByFile or UVM COMPWAVE",
+                              "object\tclass\tuvm_path\tborn\tfields", "(none)"]))
         rc, out, err = self.objq("fields", "F", "my_sb@1", "@0")
         self.assertEqual(err[0], "objq fields: error: object not found: my_sb@1 (no class objects)")
 
@@ -501,7 +546,13 @@ class TestCommands(unittest.TestCase):
         rc, out, err = self.objq("list", "F", "--class", "my_item", "-b", "15ns", "-e", "25ns")
         self.assertEqual(out[1:], ["my_item@3\t$unit.my_item\t-\t20000ps\t26"])
         rc, out, err = self.objq("list", "F", "--class", "my_item", "-e", "5ns")
-        self.assertEqual(out[1:], ["(none in 0ps..5000ps)"])
+        self.assertEqual(out, ["# note: 7 class objects in the FSDB, none matched",
+                               "object\tclass\tuvm_path\tborn\tfields",
+                               "(none in 0ps..5000ps)"])
+        rc, out, err = self.objq("list", "F", "--class", "no_such_class")
+        self.assertEqual(out[:2], ["# note: 7 class objects in the FSDB, none matched",
+                                   "object\tclass\tuvm_path\tborn\tfields"])
+        self.assertEqual(out[2:], ["(none)"])
 
     def test_fields(self):
         out = self.assertRow("last\thandle\tmy_item@2", "fields", "F", "my_sb@1", "@25000ps")
@@ -526,7 +577,7 @@ class TestCommands(unittest.TestCase):
         self.assertRow("my_sb@1.last\tmy_item@2", "value", "F", "my_sb@1.match_cnt", "my_sb@1.last",
                        "@25000ps", FAKE_OBJ_LOG=log)
         with open(log) as f:
-            self.assertEqual(f.read().split(), ["start", "info", "objects", "index", "vc"])
+            self.assertEqual(f.read().split(), ["start", "info", "objects", "index", "enums", "vc"])
 
     def test_changes(self):
         out = self.assertRow("40000ps\t32'h00000004", "changes", "F", "my_sb@1.match_cnt", "-b", "0", "-e", "40ns")
