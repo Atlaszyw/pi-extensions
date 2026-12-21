@@ -68,6 +68,14 @@ class TestSetupOpencode(unittest.TestCase):
             )
         self.assertIn("linked:", out)
 
+    def test_makes_mcp_server_executable(self):
+        os.chmod(SERVER, 0o644)
+        self.addCleanup(os.chmod, SERVER, 0o755)
+        p = self.run_setup()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(os.access(SERVER, os.X_OK))
+        self.assertIn("made mcp/dv-tools-mcp executable", p.stdout)
+
     def test_runs_again_without_changes(self):
         self.assertEqual(self.run_setup().returncode, 0)
         before = self.read_config()

@@ -3,6 +3,14 @@ set -euo pipefail
 pkg=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 server=$pkg/mcp/dv-tools-mcp
 
+if [ ! -x "$server" ]; then
+	if chmod +x "$server"; then
+		echo "opencode: made ${server#"$pkg"/} executable"
+	else
+		echo "warning: could not make $server executable: its MCP server will not start" >&2
+	fi
+fi
+
 py=${DV_TOOLS_PYTHON:-python3}
 command -v "$py" >/dev/null 2>&1 || { echo "error: $py not found (needed to update the opencode config)" >&2; exit 1; }
 
