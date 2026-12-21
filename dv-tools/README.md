@@ -1,6 +1,6 @@
 # dv-tools
 
-dv-tools 是一组仿真调试和 RTL 查询的命令行工具，外加一个 MCP server，把这些工具包装成 MCP 工具。它不依赖任何 skill 包。pi、Claude Code、Codex 等任何 MCP 客户端都可以直接调用；dv-debug、dv-vp、dv-rampup 里的 skill 也调用它。
+dv-tools 是一组仿真调试和 RTL 查询的命令行工具，外加一个 MCP server，把这些工具包装成 MCP 工具。它不依赖任何 skill 包。pi、Claude Code、OpenCode、Codex 等任何 MCP 客户端都可以直接调用；dv-debug、dv-vp、dv-rampup 里的 skill 也调用它。
 
 | 命令 | MCP 工具 | 用途 |
 |---|---|---|
@@ -42,6 +42,18 @@ pi install <仓库>/dv-tools
 - 把 `bin/*` 链接到 `~/.local/bin`。
 
 这样，`~/.claude/skills` 里链接进来的 skill 也能直接在命令行运行这些工具。脚本可以重复运行：已经存在的配置保持不变；同名但不是本包的命令不会被覆盖，脚本会提示出来。
+
+## 在 OpenCode 里
+
+```
+<仓库>/dv-tools/scripts/setup-opencode.sh
+```
+
+这个脚本做两件事：
+- 在 OpenCode 的全局配置里注册 server：已有 `opencode.jsonc` 或 `opencode.json`（按 `XDG_CONFIG_HOME`，默认 `~/.config/opencode`）就改已有文件，都没有就新建 `~/.config/opencode/opencode.json`。新配置写在 `mcp.servers.dv-tools`，已有旧格式 `mcp.dv-tools` 的保持原布局；原有字段、注释和 JSONC 的尾随逗号都保留。
+- 把 `bin/*` 链接到 `~/.local/bin`（与 Claude Code 脚本相同）。
+
+脚本可以重复运行：已经注册且路径一致的保持不变，指向别的 checkout 的条目会改到本目录。OpenCode 也会直接读取 `~/.claude/skills`，所以那里链接进来的 skill 不用再复制一份。
 
 ## 其他 MCP 客户端
 
@@ -90,7 +102,7 @@ scripts/install-tools.sh [目录]
 - `fsdb-class-objects/` 目录下：`python3 -m unittest test_objq_unit`
 - `vcs-coverage-tool/` 目录下：`python3 -m unittest test_covq_unit test_covq_daemon`
 - `fsdb-rc/` 目录下：`python3 -m unittest test_fsdbrc`
-- `scripts/` 目录下：`python3 -m unittest test_dvtools_path test_setup_claude`
+- `scripts/` 目录下：`python3 -m unittest test_dvtools_path test_setup_claude test_setup_opencode`
 - 本包根目录下：`node --experimental-strip-types --no-warnings test/test_extension.mjs`
 
 在服务器上运行：各工具目录下的 `run_tests.sh`。它会先把文件同步到 THU 的 `~/$TDIR`，再在那里跑集成测试。fsdbq 加上 `PARITY=1`，还会把 slang 和 KDB 的结果对照一遍。

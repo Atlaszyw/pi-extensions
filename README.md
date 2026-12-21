@@ -11,7 +11,7 @@
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 仿真调试的 skill：波形调试（FSDB）、覆盖率库查询（VCS vdb）、类对象查询、Verdi signal.rc 视图（5 个 skill）；用到的工具在 `dv-tools` | – |
-| `dv-tools` | 仿真调试和 RTL 查询的命令行工具 fsdbq、objq、covq、fsdbrc、rtlq，以及把它们包成 43 个 MCP 工具的 server；不依赖任何 skill 包，Claude Code 等其他 agent 也能直接用；说明见 `dv-tools/README.md` | – |
+| `dv-tools` | 仿真调试和 RTL 查询的命令行工具 fsdbq、objq、covq、fsdbrc、rtlq，以及把它们包成 43 个 MCP 工具的 server；不依赖任何 skill 包，Claude Code、OpenCode 等其他 agent 也能直接用；说明见 `dv-tools/README.md` | – |
 
 `dv-rampup` 和 `dv-vp` 互相引用对方的 skill，要一起装。`dv-debug`、`dv-vp`、`dv-rampup` 里调用的工具都在 `dv-tools`，用到工具时要装它。
 
@@ -55,6 +55,7 @@ pi 直接从这些目录加载，`git pull` 之后重启 pi 或 `/reload` 即可
   { "mcpServers": { "dv-tools": { "command": "ssh", "args": ["HOST", "<那台机器上的 dv-tools>/mcp/dv-tools-mcp"], "exposure": "deferred", "timeout": 600 } } }
   ```
 - **Claude Code**：运行 `dv-tools/scripts/setup-claude.sh`，它用 `claude mcp add --scope user` 注册 server，并把 `fsdbq`、`rtlq` 等命令链接到 `~/.local/bin`，`~/.claude/skills` 里链接进来的 skill 也就能在命令行直接调用。
+- **OpenCode**：运行 `dv-tools/scripts/setup-opencode.sh`，它在全局 `~/.config/opencode/opencode.json(c)`（遵循 `XDG_CONFIG_HOME`）里写好 `mcp.servers.dv-tools`（已有旧的 `mcp.dv-tools` 条目就原地更新），并把 `fsdbq`、`rtlq` 等命令链接到 `~/.local/bin`。OpenCode 也会直接读 `~/.claude/skills`，链接进去的 skill 不用再复制。
 - 环境变量：`DV_TOOLS_OUT`（保存输出的目录，默认 `~/fsdbq_out/mcp-<时间>-<pid>`）、`DV_TOOLS_TOOL_DIR`（改用一个平铺安装的工具目录）、`FSDBQ_LICENSE`（只列出提供 NPI 的 license 服务器，缩短第一次签出的时间）、`FSDBQ_DAEMON=0`（不用后台，每次调用单独签 license）。旧名 `DV_DEBUG_*` 在新名没设时仍然有效。
 - 平铺安装：`dv-tools/scripts/install-tools.sh [目录]` 把所有工具复制到一个目录（默认 `~/Tools/fsdb_tool`），给 `DV_TOOLS_TOOL_DIR` 用，或者部署到服务器。
 - 从旧的 dv-debug MCP 迁移：mcp.json 里名为 `dv-debug` 的条目改名为 `dv-tools`，路径改为 `dv-tools/mcp/dv-tools-mcp`（旧的启动脚本已删除）；Claude Code 里旧的 `dv-debug` 注册用 `claude mcp remove dv-debug` 去掉。
@@ -84,10 +85,12 @@ skill 之间按同级目录互相定位（`<skill>/../<other-skill>`），同一
 
 `tui-kit/` 不是 pi 包，是插件共用的界面库：按钮行、点击区域、圆角浮窗和窗口里的快捷键。`bg-process` 和 `intercom` 运行时按相对路径引用它，所以这两个插件的目录不能脱离仓库单独拷走，部署时拷整个文件夹即可。新插件要画界面时也用它，说明见 `tui-kit/README.md`。
 
-## 在 Claude Code 里用
+## 在 Claude Code / OpenCode 里用
 
 把各个 skill 目录链接到 `~/.claude/skills/`：
 
 ```sh
 for d in ~/Projects/pi-extensions/dv-*/skills/*/; do ln -sfn "$d" ~/.claude/skills/; done
 ```
+
+OpenCode 也直接读取 `~/.claude/skills`，会自动发现这些 skill；MCP 工具用 `dv-tools/scripts/setup-opencode.sh` 接入（见上文 dv-tools 的说明）。
