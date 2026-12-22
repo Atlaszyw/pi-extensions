@@ -46,6 +46,15 @@ const SCRIPT = {
 	WAIT_FOR_JOB: ["process", { action: "wait", id: "job", until: "done-marker", timeout: 10 }],
 	LIST: ["process", { action: "list" }],
 	SLEEPER: ["process", { action: "start", name: "sleeper", command: "sleep 300", notify: "none" }],
+	COLOURED: [
+		"process",
+		{
+			action: "start",
+			name: "colour",
+			command: "printf '\\033[31mred-line\\033[0m \\033[1;32mgreen-line\\033[0m \\033]9;bgp-osc\\007plain\\033[2K\\n'; sleep 60",
+			notify: "none",
+		},
+	],
 	LINGER: ["process", { action: "start", name: "linger", command: "sleep 300 & echo started-child" }],
 	WAIT_SLEEPER: ["process", { action: "wait", id: "sleeper", timeout: 30 }],
 	BASHLONG: ["bash", { command: "echo begin; sleep 3; echo end" }],
@@ -1238,6 +1247,27 @@ test("a click on a process in the monitor opens its log; [Hide] hides the monito
 		await tui.click("( ) on", "Monitor");
 		await tui.click("[Close]");
 		await eventually(() => tui.since(mark).includes("click a process for its log"), 5000, "the monitor back");
+	} finally {
+		await tui.stop();
+	}
+});
+
+test("process colours show in the monitor and the log view, other escapes do not", async () => {
+	requests = [];
+	const tui = startTui();
+	try {
+		await tui.ready();
+		await tui.type("COLOURED please");
+		await eventually(() => tui.screen().includes("\x1b[31mred-line\x1b[0m"), 15000, "the coloured line in the monitor");
+		const monitor = tui.screen();
+		assert.ok(monitor.includes("\x1b[31mred-line\x1b[0m"), "SGR colours of the process reach the monitor");
+		assert.ok(monitor.includes("\x1b[1;32mgreen-line\x1b[0m"), "bold and colour together");
+		assert.ok(!monitor.includes("\x1b]9;bgp-osc"), "OSC sequences are dropped");
+		await tui.click("· 1 lines");
+		await eventually(() => tui.posOf("[Back to list]") !== undefined, 5000, "the log view");
+		const log = tui.screen();
+		assert.ok(log.includes("\x1b[31mred-line\x1b[0m"), "SGR colours show in the log view too");
+		assert.ok(!log.includes("\x1b]9;bgp-osc"), "OSC sequences are dropped from the log view");
 	} finally {
 		await tui.stop();
 	}

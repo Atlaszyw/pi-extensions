@@ -9,6 +9,8 @@ import { after, test } from "node:test";
 import {
 	cleanLine,
 	compilePattern,
+	parseLine,
+	stripAnsi,
 	describeStatus,
 	defaultName,
 	detectDivertedOutput,
@@ -56,6 +58,21 @@ test("cleanLine strips ANSI, keeps the last carriage-return segment", () => {
 	assert.equal(cleanLine("\x1b]8;;http://x\x07link\x1b]8;;\x07"), "link");
 	assert.equal(cleanLine("tab\tkept\x07"), "tab\tkept");
 	assert.ok(cleanLine("x".repeat(LIMITS.lineChars + 10)).endsWith("…[line cut]"));
+});
+
+test("parseLine keeps SGR colours for display, drops other escapes and control characters", () => {
+	const line = parseLine("\x1b[1;31mboom\x1b[0m \x1b[2Kdone\x07");
+	assert.equal(line.text, "boom done");
+	assert.equal(line.ansi, "\x1b[1;31mboom\x1b[0m done");
+	assert.equal(parseLine("plain").ansi, undefined);
+	assert.equal(parseLine("\x1b]8;;http://x\x07link\x1b]8;;\x07").ansi, undefined);
+	assert.equal(parseLine("\x1b[32mprogress 10%\rprogress 90%").ansi, "\x1b[32mprogress 90%");
+	assert.equal(parseLine("\x1b[32mprogress 10%\rprogress 90%").text, "progress 90%");
+	assert.equal(parseLine("\x1b[31mred\x1b[0m\rplain").ansi, undefined);
+	const long = parseLine(`\x1b[32m${"x".repeat(LIMITS.lineChars + 10)}`);
+	assert.ok(long.text.endsWith("…[line cut]"));
+	assert.ok(long.ansi?.endsWith("\x1b[0m …[line cut]"));
+	assert.equal(stripAnsi(long.ansi ?? ""), long.text);
 });
 
 test("compilePattern: literal by default, regex on request, rejects empty and bad", () => {
@@ -234,6 +251,19 @@ test("start captures stdout/stderr, exit code and a log file", async () => {
 	assert.match(log, /err\n/);
 	assert.match(log, /no newline\n/);
 	await m.shutdown();
+});
+
+test("coloured output keeps SGR in memory for display; log file, watches and waits see plain text", async () => {
+	const { m, events } = makeManager();
+	const p = m.start({ command: "printf '\\033[32mready\\033[0m done\\n'; sleep 0.1", cwd: root, watches: [{ pattern: "ready done" }] });
+	await until(() => p.lines.length > 0);
+	assert.ok(events.some((e) => e.kind === "match" && e.line.text === "ready done"));
+	const line = p.tail(1)[0];
+	assert.equal(line.text, "ready done");
+	assert.equal(line.ansi, "\x1b[32mready\x1b[0m done");
+	assert.equal(p.recent()[0].ansi, "\x1b[32mready\x1b[0m done");
+	await p.finished;
+	assert.equal(readFileSync(p.logPath, "utf8"), "ready done\n");
 });
 
 test("a zero exit is 'exited'; env and cwd are applied; names default from the command", async () => {

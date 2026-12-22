@@ -61,6 +61,8 @@ const COLS: Columns = { width: visibleWidth, slice: (s, a, n) => sliceByColumn(s
 
 const untab = (text: string) => text.replace(/\t/g, "    ");
 
+const closeSgr = (text: string) => (text.includes("\x1b") ? `${text}\x1b[0m` : text);
+
 /** Plain text from column off, one column more than view (pad() then marks a cut on the right with …). */
 function visibleSlice(text: string, off: number, view: number): string {
 	if (off <= 0 && !Number.isFinite(view)) return text;
@@ -210,6 +212,10 @@ export class MonitorWidget implements Component {
 			if (!lines.length) out.push(fit(t.fg("dim", "  (no output yet)")));
 			for (const l of lines) {
 				const kind = classifyLine(l.text);
+				if (l.ansi !== undefined) {
+					out.push(fit(closeSgr(`  ${untab(l.ansi)}`)));
+					continue;
+				}
 				const text = `  ${l.text.replace(/\t/g, "    ")}`;
 				out.push(fit(kind && kind !== "summary" ? t.fg(KIND_COLOR[kind], text) : t.fg("dim", text)));
 			}
@@ -605,6 +611,7 @@ export class ProcessPanel extends FloatingWindow<PanelClick> {
 
 	/** An output line, scrolled to column off of a view `view` columns wide. */
 	private styleLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
+		if (l.ansi !== undefined) return closeSgr(` ${visibleSlice(untab(l.ansi), off, view)}`);
 		const text = ` ${visibleSlice(untab(l.text), off, view)}`;
 		return l.stream === "stderr" ? this.theme.fg("warning", text) : this.theme.fg("toolOutput", text);
 	}
@@ -612,6 +619,7 @@ export class ProcessPanel extends FloatingWindow<PanelClick> {
 	/** A key line with its log line number, colored by kind. */
 	private styleKeyLine(l: Line, off = 0, view = Number.POSITIVE_INFINITY): string {
 		const num = this.theme.fg("dim", ` ${`L${l.n ?? "…"}`.padStart(7)} `);
+		if (l.ansi !== undefined) return num + closeSgr(visibleSlice(untab(l.ansi), off, view));
 		return num + this.theme.fg(KIND_COLOR[classifyLine(l.text) ?? "summary"], visibleSlice(untab(l.text), off, view));
 	}
 

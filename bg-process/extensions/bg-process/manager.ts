@@ -62,6 +62,7 @@ export interface Watch extends WatchSpec {
 export interface Line {
 	stream: Stream;
 	text: string;
+	ansi?: string;
 	at: number;
 	/** Line number in the log file (set by recent(); none for an unfinished line). */
 	n?: number;
@@ -165,22 +166,99 @@ const GITIGNORE = "*\n";
 /** Pending log text is written once it reaches this size, and after every chunk of output. */
 const LOG_FLUSH_CHARS = 64 * 1024;
 
-// CSI / OSC / two-byte escapes, then any C0 control except tab.
-const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f]/g;
+// CSI / OSC / two-byte escapes, then any C0 control except tab and C1 controls.
+const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+const LINE_TOKEN = /\x1b\[([0-9;:]*)m|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
+
+const SGR_AT = /^\x1b\[[0-9;:]*m/;
+
+const OPEN_SGR_MAX = 8;
 
 export function stripAnsi(text: string): string {
 	return text.replace(ANSI, "");
 }
 
-/** One raw line (no \n) as a terminal shows it: the last carriage-return segment wins. */
-export function cleanLine(raw: string): string {
-	let text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-	if (text.includes("\r")) {
-		const parts = text.split("\r");
-		text = parts.filter((p) => p.length > 0).at(-1) ?? "";
+export interface CleanedLine {
+	text: string;
+	ansi?: string;
+}
+
+function scanSegment(segment: string, open: string[]): { text: string; ansi: string; sgr: boolean } {
+	let text = "";
+	let ansi = "";
+	let sgr = false;
+	let at = 0;
+	const keep = (s: string) => {
+		if (!s) return;
+		text += s;
+		ansi += s;
+	};
+	LINE_TOKEN.lastIndex = 0;
+	let m: RegExpExecArray | null;
+	while ((m = LINE_TOKEN.exec(segment))) {
+		keep(segment.slice(at, m.index));
+		at = m.index + m[0].length;
+		if (m[1] === undefined) continue;
+		ansi += m[0];
+		sgr = true;
+		const params = m[1].split(/[;:]/);
+		const reset = params.every((p) => /^0*$/.test(p));
+		if (reset) open.length = 0;
+		else {
+			open.push(m[0]);
+			if (open.length > OPEN_SGR_MAX) open.shift();
+		}
 	}
-	text = stripAnsi(text);
-	return text.length > LIMITS.lineChars ? `${text.slice(0, LIMITS.lineChars)} …[line cut]` : text;
+	keep(segment.slice(at));
+	return { text, ansi, sgr };
+}
+
+function cutSgr(text: string, chars: number): string {
+	let out = "";
+	let n = 0;
+	let i = 0;
+	while (i < text.length && n < chars) {
+		if (text.charCodeAt(i) === 0x1b) {
+			const seq = SGR_AT.exec(text.slice(i))?.[0];
+			if (seq) {
+				out += seq;
+				i += seq.length;
+				continue;
+			}
+		}
+		out += text[i++];
+		n++;
+	}
+	return out;
+}
+
+/** One raw line (no \n) as a terminal shows it: the last carriage-return segment wins, without colours. */
+export function cleanLine(raw: string): string {
+	return parseLine(raw).text;
+}
+
+const PLAIN_LINE = /^[^\x1b\r\x00-\x08\x0b-\x1f\x7f-\x9f]*$/;
+
+export function parseLine(raw: string): CleanedLine {
+	if (PLAIN_LINE.test(raw)) {
+		return { text: raw.length > LIMITS.lineChars ? `${raw.slice(0, LIMITS.lineChars)} …[line cut]` : raw };
+	}
+	const open: string[] = [];
+	let shown: { text: string; ansi: string; colored: boolean } | undefined;
+	for (const segment of raw.split("\r")) {
+		const prefix = open.join("");
+		const r = scanSegment(segment, open);
+		if (!r.text) continue;
+		shown = { text: r.text, ansi: prefix + r.ansi, colored: r.sgr || prefix !== "" };
+	}
+	if (!shown) return { text: "" };
+	let { text, ansi, colored } = shown;
+	if (text.length > LIMITS.lineChars) {
+		text = `${text.slice(0, LIMITS.lineChars)} …[line cut]`;
+		ansi = colored ? `${cutSgr(ansi, LIMITS.lineChars)}\x1b[0m …[line cut]` : text;
+	}
+	return colored ? { text, ansi } : { text };
 }
 
 function escapeRegex(text: string): string {
@@ -419,7 +497,7 @@ export class Proc {
 	private fail(message: string): void {
 		if (this.exitDone || this.endedAt) return;
 		this.error = message;
-		this.appendLine("stderr", `[bg-process] ${message}`);
+		this.appendLine("stderr", { text: `[bg-process] ${message}` });
 		this.onExit(127, null);
 	}
 
@@ -428,12 +506,12 @@ export class Proc {
 		let text = this.partial[stream] + this.decoders[stream].write(chunk);
 		let nl = text.indexOf("\n");
 		while (nl !== -1) {
-			this.appendLine(stream, cleanLine(text.slice(0, nl)));
+			this.appendLine(stream, parseLine(text.slice(0, nl)));
 			text = text.slice(nl + 1);
 			nl = text.indexOf("\n");
 		}
 		if (text.length > LIMITS.partialChars) {
-			this.appendLine(stream, cleanLine(text));
+			this.appendLine(stream, parseLine(text));
 			text = "";
 		}
 		this.partial[stream] = text;
@@ -445,7 +523,7 @@ export class Proc {
 		for (const stream of ["stdout", "stderr"] as const) {
 			const rest = this.partial[stream] + this.decoders[stream].end();
 			this.partial[stream] = "";
-			if (rest.length > 0) this.appendLine(stream, cleanLine(rest));
+			if (rest.length > 0) this.appendLine(stream, parseLine(rest));
 		}
 	}
 
@@ -453,22 +531,22 @@ export class Proc {
 	partialLines(): Line[] {
 		const out: Line[] = [];
 		for (const stream of ["stdout", "stderr"] as const) {
-			if (this.partial[stream]) out.push({ stream, text: cleanLine(this.partial[stream]), at: Date.now() });
+			if (this.partial[stream]) out.push({ stream, ...parseLine(this.partial[stream]), at: Date.now() });
 		}
 		return out;
 	}
 
-	private appendLine(stream: Stream, text: string): void {
-		const line: Line = { stream, text, at: Date.now() };
+	private appendLine(stream: Stream, cleaned: CleanedLine): void {
+		const line: Line = { stream, ...cleaned, at: Date.now() };
 		this.lines.push(line);
 		this.lineCount++;
 		this.keys.add(this.lineCount, line);
 		if (this.lines.length > LIMITS.bufferLines * 1.2) this.lines.splice(0, this.lines.length - LIMITS.bufferLines);
-		this.writeLog(text);
+		this.writeLog(line.text);
 		// Watches first: a match on the line that also ends a wait goes to that waiter.
 		for (const watch of this.watches) this.checkWatch(watch, line);
 		for (const w of [...this.waiters]) {
-			if (w.until && streamMatches(w.stream, stream) && w.until.test(text)) w.finish("match", line);
+			if (w.until && streamMatches(w.stream, stream) && w.until.test(line.text)) w.finish("match", line);
 		}
 	}
 
