@@ -15,6 +15,7 @@ import { FooterComponent, getAgentDir } from "@earendil-works/pi-coding-agent";
 
 import { registerCommentGuard } from "./comment-guard.ts";
 import { registerCompactionModel } from "./compaction-model.ts";
+import { registerEarlyCompaction } from "./early-compaction.ts";
 import { installFooterStatus } from "./git-footer.ts";
 import { registerGitStatus } from "./git-status.ts";
 import { registerOpenSessions } from "./open-sessions.ts";
@@ -26,7 +27,9 @@ export default function personalize(pi: ExtensionAPI) {
 		// Where the compaction model was kept before this package was personalize.
 		() => join(getAgentDir(), "compaction-model.json"),
 	);
-	registerCompactionModel(pi, store);
+	const early = registerEarlyCompaction(pi);
+	const summarizer = registerCompactionModel(pi, store, early.takeReady);
+	early.setSummarizer(summarizer);
 	registerOpenSessions(pi, () => join(getAgentDir(), "open-sessions"));
 	registerCommentGuard(pi, store);
 	const gitStatus = registerGitStatus(pi);

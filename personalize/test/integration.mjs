@@ -59,6 +59,17 @@ const server = createServer(async (req, res) => {
 		const last = body.messages?.at(-1);
 		const lastText = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
 		const textOf = (c) => (typeof c === "string" ? c : (c ?? []).map((p) => p.text ?? "").join(""));
+		const normalUsage = { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 };
+		const hugeUsage = { prompt_tokens: 120_000, completion_tokens: 10, total_tokens: 120_010 };
+		const fullUsage = { prompt_tokens: 127_500, completion_tokens: 10, total_tokens: 127_510 };
+		const replyUsage =
+			!summary && last?.role === "user"
+				? lastText.includes("FULLUSAGE")
+					? fullUsage
+					: lastText.includes("HUGEUSAGE")
+						? hugeUsage
+						: normalUsage
+				: normalUsage;
 		if (!summary) {
 			lastSystem = (body.messages ?? [])
 				.filter((m) => m.role === "system" || m.role === "developer")
@@ -107,7 +118,7 @@ const server = createServer(async (req, res) => {
 				{
 					...base,
 					choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-					usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+					usage: replyUsage,
 				},
 			],
 			[null, "[DONE]"],
@@ -217,6 +228,7 @@ after(() => server.close());
 beforeEach(() => {
 	requests = [];
 	anthropicFails = false;
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
 	writeFileSync(join(agentDir, "personalize.json"), "{}\n");
 	rmSync(join(agentDir, "compaction-model.json"), { force: true });
 	rmSync(join(agentDir, "open-sessions"), { recursive: true, force: true });
@@ -338,6 +350,69 @@ test("file lists survive consecutive extension compactions", async () => {
 		assert.equal(second.details.compactionModel, "mock-compact/compact-model");
 		assert.ok(second.details.readFiles.some((f) => f.endsWith("notes.txt")), JSON.stringify(second.details));
 		assert.match(second.summary, /<read-files>[\s\S]*notes\.txt/);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("early compaction precomputes in the background and switches only when pi compacts", async () => {
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({ compaction: { reserveTokens: 1_000, keepRecentTokens: 10_000 } }),
+	);
+	writeFileSync(join(agentDir, "personalize.json"), JSON.stringify({ compactionModel: "mock-compact/compact-model" }));
+	const pi = startPi();
+	try {
+		await pi.prompt("first question about apples");
+		await pi.prompt(`HUGEUSAGE ${"x".repeat(60_000)}`);
+		assert.ok(
+			pi.notifications().some((m) => m.includes("[early-compact]") && m.includes("summarizing in the background")),
+			pi.notifications().join("\n"),
+		);
+		await pi.waitFor(
+			(m) => m.type === "extension_ui_request" && m.method === "notify" && m.message.includes("[early-compact]") && m.message.includes("summary ready"),
+		);
+		assert.equal(requests.filter((r) => r.summary).length, 1);
+		assert.ok(requests.some((r) => r.api === "anthropic" && r.summary), JSON.stringify(requests));
+		assert.equal(
+			pi.events.filter((m) => m.type === "compaction_end").length,
+			0,
+			"the conversation is untouched until pi compacts",
+		);
+		assert.equal(
+			pi.events.filter((m) => m.type === "entry_appended" && m.entry?.type === "compaction").length,
+			0,
+		);
+
+		await pi.prompt("FULLUSAGE question");
+		const compaction = pi.events.find((m) => m.type === "compaction_end")?.result;
+		assert.ok(compaction, JSON.stringify(pi.events.map((e) => e.type)));
+		assert.match(compaction.summary, /MOCK-SUMMARY-FROM-ANTHROPIC/);
+		assert.equal(compaction.details.earlyCompaction, true);
+		assert.equal(compaction.details.compactionModel, "mock-compact/compact-model");
+		assert.equal(requests.filter((r) => r.summary).length, 1, "the ready summary is reused without another model call");
+
+		await pi.prompt("follow-up question after compaction");
+		assert.deepEqual(pi.assistantErrors(), []);
+		assert.equal(pi.events.filter((m) => m.type === "compaction_end").length, 1);
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("pi compaction disabled: no background summarization and no compaction", async () => {
+	writeFileSync(
+		join(agentDir, "settings.json"),
+		JSON.stringify({ compaction: { enabled: false, reserveTokens: 1_000, keepRecentTokens: 10_000 } }),
+	);
+	const pi = startPi();
+	try {
+		await pi.prompt("first question about apples");
+		await pi.prompt(`HUGEUSAGE ${"x".repeat(60_000)}`);
+		await pi.prompt("FULLUSAGE question");
+		assert.equal(pi.events.filter((m) => m.type === "compaction_end").length, 0);
+		assert.ok(requests.every((r) => !r.summary), JSON.stringify(requests));
+		assert.ok(!pi.notifications().some((m) => m.startsWith("[early-compact]")), pi.notifications().join("\n"));
 	} finally {
 		await pi.stop();
 	}

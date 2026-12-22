@@ -14,7 +14,7 @@
  * If the chosen model is missing, has no credentials, or its request fails, the
  * extension warns and lets pi fall back to the default compaction.
  */
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionBeforeCompactEvent } from "@earendil-works/pi-coding-agent";
 import { compact } from "@earendil-works/pi-coding-agent";
 
 import {
@@ -44,8 +44,44 @@ const SOURCE_LABEL: Record<SpecSource, string> = {
 };
 
 type Model = NonNullable<ExtensionContext["model"]>;
+export type Preparation = Parameters<typeof compact>[0];
+export type CompactionResult = Awaited<ReturnType<typeof compact>>;
+type RequestAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string; env?: Record<string, string> };
 
-export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) {
+export interface CompactionSummarizer {
+	summarize(preparation: Preparation, ctx: ExtensionContext, signal?: AbortSignal): Promise<CompactionResult>;
+}
+
+async function runCompact(
+	ctx: ExtensionContext,
+	preparation: Preparation,
+	model: Model,
+	auth: RequestAuth,
+	ref: ModelRef | undefined,
+	signal: AbortSignal | undefined,
+	customInstructions?: string,
+): Promise<{ result: CompactionResult; label: string; thinkingLevel: ThinkingLevel }> {
+	const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+	const wanted = ref?.thinkingLevel ?? DEFAULT_THINKING;
+	const thinkingLevel = supportedThinkingLevels(model).includes(wanted) ? wanted : "off";
+	const label = formatModelRef({ provider: model.provider, modelId: model.id });
+	const result = await compact(
+		preparation,
+		requestModel,
+		auth.apiKey,
+		auth.headers,
+		customInstructions,
+		signal,
+		thinkingLevel,
+		(m, context, options) => ctx.modelRegistry.streamSimple(m, context, options),
+		auth.env,
+	);
+	return { result, label, thinkingLevel };
+}
+
+export type ReadyCompactionHook = (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<CompactionResult | undefined>;
+
+export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore, takeReady?: ReadyCompactionHook): CompactionSummarizer {
 	/** Model refs offered by argument completion; refreshed whenever we see a context. */
 	let completionRefs: string[] = [];
 
@@ -119,6 +155,10 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 	});
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		if (takeReady) {
+			const ready = await takeReady(event, ctx);
+			if (ready) return { compaction: ready };
+		}
 		const { spec } = currentSpec();
 		if (!spec) return; // nothing configured: pi default
 
@@ -134,11 +174,6 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 			ctx.ui.notify(`[${NAME}] ${spec} credentials unavailable (${auth.error}); using pi's default compaction`, "warning");
 			return;
 		}
-		const requestModel = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-
-		// Clamp the requested level to what this model supports; unsupported → off.
-		const wanted = ref.thinkingLevel ?? DEFAULT_THINKING;
-		const thinkingLevel = supportedThinkingLevels(model).includes(wanted) ? wanted : "off";
 
 		// Carry file lists from our own previous summary (pi skips hook-made ones).
 		const { preparation } = event;
@@ -153,17 +188,14 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		ctx.ui.notify(`[${NAME}] summarizing with ${label} (${event.reason})…`, "info");
 
 		try {
-			const result = await compact(
+			const { result, thinkingLevel } = await runCompact(
+				ctx,
 				{ ...preparation, fileOps },
-				requestModel,
-				auth.apiKey,
-				auth.headers,
-				event.customInstructions,
+				model,
+				auth,
+				ref,
 				event.signal,
-				thinkingLevel,
-				// Stream through the registry so extension-registered providers work too.
-				(m, context, options) => ctx.modelRegistry.streamSimple(m, context, options),
-				auth.env,
+				event.customInstructions,
 			);
 			return {
 				compaction: {
@@ -250,4 +282,35 @@ export function registerCompactionModel(pi: ExtensionAPI, store: SettingsStore) 
 		if (level === undefined) return null;
 		return level === DEFAULT_THINKING ? choice : `${choice}:${level}`;
 	}
+
+	async function summarize(preparation: Preparation, ctx: ExtensionContext, signal?: AbortSignal): Promise<CompactionResult> {
+		const { spec } = currentSpec();
+		if (spec) {
+			const resolved = resolve(ctx, spec);
+			if (!resolved.ok) {
+				ctx.ui.notify(`[${NAME}] ${resolved.error}; using pi's default compaction`, "warning");
+			} else {
+				const auth = await ctx.modelRegistry.getApiKeyAndHeaders(resolved.model);
+				if (!auth.ok) {
+					ctx.ui.notify(`[${NAME}] ${spec} credentials unavailable (${auth.error}); using pi's default compaction`, "warning");
+				} else {
+					try {
+						const { result, label, thinkingLevel } = await runCompact(ctx, preparation, resolved.model, auth, resolved.ref, signal);
+						return { ...result, details: { ...(result.details as object), compactionModel: label, thinkingLevel } };
+					} catch (err) {
+						if (signal?.aborted) throw err;
+						ctx.ui.notify(`[${NAME}] ${spec} compaction failed: ${(err as Error).message}; using pi's default compaction`, "error");
+					}
+				}
+			}
+		}
+		const conversation = ctx.model;
+		if (!conversation) throw new Error("no conversation model selected");
+		const auth = await ctx.modelRegistry.getApiKeyAndHeaders(conversation);
+		if (!auth.ok) throw new Error(`credentials unavailable (${auth.error})`);
+		const { result } = await runCompact(ctx, preparation, conversation, auth, undefined, signal);
+		return result;
+	}
+
+	return { summarize };
 }

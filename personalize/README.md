@@ -1,10 +1,11 @@
 # personalize：pi 的个性化设置
 
-一个放个人定制的 pi 包。每项功能是一个独立模块，共用一个设置文件 `~/.pi/agent/personalize.json`。目前有四项：
+一个放个人定制的 pi 包。每项功能是一个独立模块，共用一个设置文件 `~/.pi/agent/personalize.json`。目前有五项：
 
 | 功能 | 作用 | 命令 |
 |---|---|---|
 | 压缩模型 | 上下文压缩（自动压缩和 `/compact`）改用你指定的 provider/模型，对话模型不变 | `/compaction-model` |
+| 提前压缩 | 上下文进入 `上限 - keepRecentTokens`（学 opencode 的 `reserved`）就在后台生成摘要，正常对话不受影响；到 pi 触发压缩时直接用已算好的摘要切换，keep 用 pi 设置里的 `compaction.keepRecentTokens` | 无 |
 | 打开中的会话 | `/resume` 窗口里标出正在别的 pi 里打开的会话，不让恢复；启动时打开了这样的会话就警告 | 无 |
 | 注释拦截 | 模型用 edit / write 往代码里加注释时，拒绝这次修改，让它去掉注释重交 | `/comments` |
 | Git 仓库状态 | 在 git 仓库里时，底部状态栏显示分支和改动状态 | 无 |
@@ -218,7 +219,29 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 
 ### 已知限制
 
-- 只接管上下文压缩。`/tree` 切换分支时生成的分支摘要（`session_before_tree`）仍然使用对话模型。
+- 只接管上下文压缩。`/tree` 切换分支生成的分支摘要（`session_before_tree`）仍然使用对话模型。
+
+## 提前压缩
+
+pi 默认在 `上下文 > 上下文上限 - reserveTokens`（`reserveTokens` 默认 16384）时才压缩，压缩时才开始生成摘要，窗口快满了还得停下来等摘要。这项功能学习 opencode 的 `compaction.reserved`：**上下文一进入 `上限 - keepRecentTokens` 这个区间就在后台开始生成摘要**，但正常对话（上下文里还是完整消息）不受影响；等 pi 自己触发压缩（窗口快满、溢出或手动 `/compact`）时，直接把已经算好的摘要交给 pi，立刻切换，不再等一次摘要请求。
+
+### 工作原理
+
+- 在每轮结束（`turn_end`）和运行结束前（`agent_before_settle`）两个边界检查上下文用量：`tokens >= contextWindow - keepRecentTokens` 就开始在后台调用模型生成摘要（只发请求，不改会话）。
+- keep 用的是 pi 自己的设置 `compaction.keepRecentTokens`（`~/.pi/agent/settings.json`，支持 `compaction.modelOverrides`），插件不另设参数；压完保留多少上下文也由它决定。默认 `keepRecentTokens` 20000 比 `reserveTokens` 16384 大一点，所以摘要能比 pi 的压缩点早一点开始算；想给摘要更多时间就把 `keepRecentTokens` 调大。
+- 摘要的切点、上一份摘要的迭代更新、长轮次拆分（split turn）、`<read-files>` / `<modified-files>` 文件追踪都用 pi 导出的 `estimateTokens` / `compact()`，格式和 pi 默认压缩一致。文件列表会从上一份压缩记录（无论 pi 生成的还是扩展生成的）延续下来。
+- 用 `compaction-model.ts` 选定的压缩模型（设置、参数、环境变量都生效）；没设置或指定的模型不可用、请求失败时回退到对话模型。
+- pi 触发压缩时（`session_before_compact`）：已经算好的摘要直接返回给 pi 使用，切点用当时算好的 `firstKeptEntryId`，因此只会压缩当时已经摘要过的旧消息，之后新增的消息原样保留；pi 的 `tokensBefore` 和压缩格式照常。后台请求还没跑完时会等它（并跟着本次压缩的取消信号一起取消）；算出的摘要已经失效（例如会话被切走、分支变化、之前的消息被 `context_edit` 改过）就丢弃，交回 pi 正常压缩。
+- 手动 `/compact` 带了指令时不用预计算的摘要，丢弃它，让 pi 按指令重新生成。
+- pi 的 `compaction.enabled` 为 `false` 时整个功能跟着关掉；后台摘要失败会发警告并交回 pi 正常压缩，当前叶节点变化前不重试。摘要成功应用后记录带 `details.earlyCompaction: true`。
+
+没有命令，也没有自己的设置项。后台开始时底部状态栏显示 `early-compact: summarizing…`，算完或失败时清除，并发出对应的 `[early-compact]` 通知。
+
+### 已知限制
+
+- 只在轮次边界开始后台摘要；如果单轮对话一步就从阈值以下冲到窗口溢出，仍由 pi 自己的溢出恢复处理（可能触发得比后台摘要更早）。
+- `keepRecentTokens` 设成 0 或非常小（小于 `reserveTokens`）时，pi 自己的压缩更早，后台摘要来不及提前算完，就是普通的 pi 压缩。
+- 压不下去的上下文（整段对话都还没超过 `keepRecentTokens`）不会开始后台摘要。
 
 ## 当前状态（2026-12-13）
 
@@ -233,8 +256,8 @@ pi 默认用**当前对话模型**生成压缩摘要（自动压缩和 `/compact
 ## 测试
 
 ```bash
-npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断、注释识别（70 个）
-npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），16 个场景
+npm test                  # 单元测试：模型引用解析、设置文件读写与旧文件迁移、会话登记与存活判断、注释识别、提前压缩阈值与切点（80 个）
+npm run test:integration  # 端到端：真实 pi 进程（RPC 模式）+ 本地 mock（同时模拟 OpenAI/Anthropic 两种接口），18 个场景
 npm run test:resume       # /resume 窗口标记接 pi 真实的 SessionSelectorComponent：圆点、说明行、回车被拦下、只包一层、关掉后不标、/reload 后由新代码接管（5 个）
 npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash，压缩 deepseek-anthropic/deepseek-v4-flash
                           # 可用 --main / --compact 换模型，例如：
@@ -250,6 +273,7 @@ npm run test:real         # 真实 DeepSeek：主对话 deepseek/deepseek-flash�
 - `/compaction-model` 的保存、读取、重置
 - 拒绝不存在的模型，且不改动设置文件
 - 连续两次扩展压缩之间，文件列表能够延续（做过反向验证：去掉合并逻辑后这个用例会失败）
+- 提前压缩：上下文超过 `上限 - keepRecentTokens` 时在后台生成摘要（对话内容不变），到 pi 自己的 `reserveTokens` 阈值触发压缩时直接使用预计算摘要、不再发摘要请求；`compaction.enabled: false` 时完全不启动
 - 旧的 `compaction-model.json` 能被读到，下一次保存时并入 `personalize.json` 并删除
 - 一个 pi 开着的会话，另一个 pi 恢复时被拦下，通知里有前者的 pid；前者退出后删掉了登记，可以恢复
 - 用 `--session` 启动到别处正开着的会话时发出警告
@@ -276,6 +300,8 @@ extensions/personalize/index.ts              入口：设置文件位置，挂�
 extensions/personalize/settings.ts           personalize.json 读写、校验、旧文件迁移（纯逻辑）
 extensions/personalize/compaction-model.ts   功能：压缩模型（钩子、命令、参数、状态栏）
 extensions/personalize/model-ref.ts          压缩模型的纯逻辑：模型引用解析、优先级、思考级别、文件列表
+extensions/personalize/early-compaction.ts   功能：提前压缩（后台摘要、边界检查、压缩准备、session_before_compact 接管）
+extensions/personalize/early-compaction-rules.ts  提前压缩的纯逻辑：阈值判断
 extensions/personalize/open-sessions.ts      功能：打开中的会话（登记、心跳、拦截恢复、启动警告）
 extensions/personalize/open-registry.ts      打开中的会话的纯逻辑：登记文件读写、存活判断、位置说明
 extensions/personalize/resume-marks.ts       /resume 窗口里的圆点、说明行和回车拦截
@@ -288,6 +314,7 @@ test/open-registry.test.ts                   单元测试：会话登记
 test/resume-marks.mjs                        /resume 窗口标记接真实 SessionSelectorComponent
 test/comment-scan.test.ts                    单元测试：注释识别
 test/comment-guard.test.ts                   单元测试：拒绝理由的文字
+test/early-compaction.test.ts                单元测试：提前压缩的阈值和切点
 test/harness.mjs                             以 RPC 模式驱动 pi 的测试工具
 test/integration.mjs                         mock 端到端测试
 test/real-deepseek.mjs                       真实 API 冒烟测试

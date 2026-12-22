@@ -2,7 +2,7 @@
   "name": "pi-personalize",
   "version": "0.2.0",
   "private": true,
-  "description": "Pi extension: personal customizations — compaction on a model of your choice; /resume marks and refuses sessions open in another pi; edits that add comments to code are rejected; footer shows git repository status.",
+  "description": "Pi extension: personal customizations — compaction on a model of your choice and background summary precomputed at context - keepRecentTokens and applied when pi compacts; /resume marks and refuses sessions open in another pi; edits that add comments to code are rejected; footer shows git repository status.",
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
