@@ -297,6 +297,134 @@ class TestReviewFixes(unittest.TestCase):
         text = rc_of(["--seen", seen, "--seen", SEEN2, "--group", "E=tb_top.dut.out_data"])
         self.assertTrue(re.search(r"^addSignal .*-UNSIGNED -HEX /tb_top/dut/out_data$", text, re.M), text)
 
+    def test_note_writes_marker_at_point(self):
+        rc = rc_of(CASES["basic"] + ["--note", "60ns@CHAIN", "point note",
+                                      "--note", "40ns..90ns", "range note"])
+        self.assertEqual(re.findall(r"(?m)^userMarker (\d+) (\S+) (\S+)", rc),
+                         [("100000", "first_error", "ID_YELLOW5"),
+                          ("55000", "divergence", "ID_RED5"),
+                          ("40000", "note", "ID_ORANGE5"),
+                          ("60000", "note", "ID_ORANGE5"),
+                          ("90000", "note", "ID_ORANGE5")])
+        rc = rc_of(CASES["basic"] + ["--note", "55ns", "same time"])
+        self.assertEqual(re.findall(r"(?m)^userMarker (\d+) (\S+)", rc),
+                         [("100000", "first_error"), ("55000", "divergence")])
+        code, out, err = run(CASES["basic"] + ["--max-markers", "1", "--marker", "60ns:a",
+                                               "--marker", "70ns:b", "--note", "80ns", "n",
+                                               "-o", tmp("nm")])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(re.findall(r"(?m)^userMarker (\d+) (\S+)", read(tmp("nm"))),
+                         [("100000", "first_error"), ("80000", "note")])
+        self.assertIn("markers\tfirst_error@100000ps note@80000ps", out.splitlines())
+
+
+class TestStoryOptions(unittest.TestCase):
+    def expect(self, args, code, line):
+        c, out, err = run(args + ["-o", tmp("story_x")])
+        self.assertEqual(c, code, err)
+        self.assertIn(line, (err if code else out).splitlines(), err or out)
+        return err
+
+    def test_story_sections_in_order(self):
+        rc = rc_of(BASE + ["--story", "STAGE1", "--story", "STAGE2",
+                           "--note", "55ns@STAGE1", "stage one",
+                           "--note", "70ns@STAGE2", "stage two"])
+        self.assertEqual(re.findall(r'(?m)^addGroup "([^"]*)"', rc),
+                         ["STAGE1", "STAGE2", "CLK_RST", "CHAIN"])
+        self.assertLess(rc.index('"stage one"'), rc.index('addGroup "STAGE2"'))
+        self.assertLess(rc.index('addGroup "STAGE2"'), rc.index('"stage two"'))
+        self.assertIn('-legendcmt  "STAGE1"', rc)
+        rc = rc_of(BASE + ["--story", "STAGE1", "--note", "55ns@STAGE1", "stage one",
+                           "--note", "60ns", "unanchored"])
+        self.assertEqual(re.findall(r'(?m)^addGroup "([^"]*)"', rc),
+                         ["STAGE1", "BUG STORY", "CLK_RST", "CHAIN"])
+
+    def test_story_warnings_and_conflicts(self):
+        c, out, err = run(["--seen", SEEN, "--story", "EMPTY", "-o", tmp("s1")])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# note: story section 'EMPTY' has no notes", out.splitlines())
+        self.expect(["--seen", SEEN, "--story", "CLK_RST"], 1,
+                    "fsdbrc: error: --story CLK_RST: CLK_RST is reserved")
+        self.expect(["--seen", SEEN, "--group", "FOO=fixture.cnt", "--story", "FOO"], 1,
+                    "fsdbrc: error: --story FOO conflicts with --group FOO")
+        self.expect(["--seen", SEEN, "--story", "A", "--story", "A"], 1,
+                    "fsdbrc: error: --story A given twice")
+
+    def test_declared_bug_story_takes_added(self):
+        rc = rc_of(["--seen", SEEN, "--story", "BUG STORY", "--note", "70ns@fixture.cnt", "added"])
+        self.assertEqual(re.findall(r'(?m)^addGroup "([^"]*)"', rc),
+                         ["BUG STORY", "CLK_RST"])
+        self.assertRegex(rc, r'addGroup "BUG STORY"\n(?:activeDirFile[^\n]*\n)?addSignal .*/fixture/cnt\nCMT_NODE_BEGIN')
+
+    def test_multiple_anchors(self):
+        rc = rc_of(["--seen", SEEN, "--group", "CHAIN=fixture.p3,fixture.p2", "--group", "EVID=fixture.p2",
+                    "--note", "55ns@fixture.p2@EVID", "shared note"])
+        self.assertEqual(rc.count('"shared note"'), 2)
+        self.assertEqual(rc.count("-legendcmt"), 2)
+
+    def test_signal_occurrence_anchor(self):
+        args = ["--seen", SEEN, "--group", "CHAIN=fixture.p3,fixture.p2", "--group", "EVID=fixture.p2"]
+        rc = rc_of(args + ["--note", "55ns@fixture.p2#2", "second row"])
+        pos = rc.index('"second row"')
+        self.assertGreater(pos, rc.index('addGroup "EVID"'))
+        self.assertLess(pos, rc.index('\n', rc.index('/fixture/p2', rc.index('addGroup "EVID"'))) + 200)
+        self.expect(args + ["--note", "55ns@fixture.p2#3", "x"], 1,
+                    "fsdbrc: error: note 1: fixture.p2#3: fixture.p2 appears 2 time(s) in the rc; "
+                    "groups: CLK_RST | CHAIN | EVID")
+
+    def test_note_file_tsv_json_and_sort(self):
+        tsv = write("notes.tsv", "# comment\n90ns@fixture.p2\tlate note\n30ns@fixture.p2\tearly note\n")
+        js = write("notes.json", '[{"where": "70ns@fixture.p2", "text": "json note"}]\n')
+        args = ["--seen", SEEN, "--group", CHAIN, "--note-file", tsv, "--note-file", js, "--sort-notes"]
+        rc = rc_of(args)
+        self.assertLess(rc.index('"early note"'), rc.index('"json note"'))
+        self.assertLess(rc.index('"json note"'), rc.index('"late note"'))
+        rc2 = rc_of(["--seen", SEEN, "--group", CHAIN, "--note-file", tsv])
+        self.assertLess(rc2.index('"late note"'), rc2.index('"early note"'))
+        bad = write("bad.tsv", "no tab here\n")
+        self.expect(["--seen", SEEN, "--note-file", bad], 1,
+                    "fsdbrc: error: %s line 1: expected WHERE<TAB>TEXT" % bad)
+
+    def test_view_cursor_and_no_at_view(self):
+        rc = rc_of(CASES["basic"] + ["--view", "50ns..60ns", "--cursor", "80ns"])
+        self.assertIn("zoom 50000.000000 60000.000000\n", rc)
+        self.assertIn("cursor 80000.000000\n", rc)
+        rc = rc_of(["--seen", SEEN, "--note", "30ns", "note only", "--no-at-view"])
+        self.assertIn("zoom 28400.000000 31600.000000\n", rc)
+        self.expect(CASES["basic"] + ["--view", "60ns..50ns"], 1,
+                    "fsdbrc: error: --view: range end must be after its start")
+
+    def test_marker_limits_and_colors(self):
+        c, out, err = run(CASES["basic"] + ["--marker", "60ns:a", "--marker", "70ns:b", "--marker", "80ns:c",
+                                             "--max-markers", "4", "--marker-color", "first_error=cyan",
+                                             "--marker-color", "divergence=green", "-o", tmp("mk")])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# note: 5 markers given, kept 4; dropped: c@80000ps", out.splitlines())
+        rc = read(tmp("mk"))
+        self.assertIn("userMarker 100000 first_error ID_CYAN5 long_dashed", rc)
+        self.assertIn("userMarker 55000 divergence ID_GREEN5 long_dashed", rc)
+        self.assertIn("userMarker 60000 a ID_YELLOW5 long_dashed", rc)
+        self.expect(["--seen", SEEN, "--marker-color", "first_error=pink", "--note", "55ns", "x"], 1,
+                    "fsdbrc: error: bad --marker-color COLOR 'pink' (use red|orange|yellow|green|cyan|blue|purple|gray or ID_...)")
+        self.expect(["--seen", SEEN, "--max-markers", "0", "--note", "55ns", "x"], 1,
+                    "fsdbrc: error: --max-markers must be 1 or more")
+
+    def test_wave_px_and_max_height(self):
+        c, out, err = run(CASES["layout"] + ["--max-height", "500", "-o", tmp("h1")])
+        self.assertEqual(c, 0, err)
+        self.assertIn("viewPort 0 29 1920 500 496 34", read(tmp("h1")))
+        self.assertTrue(any(ln.startswith("# note: view height ") and "capped" in ln for ln in out.splitlines()))
+        rc0 = rc_of(CASES["layout"] + ["--max-height", "0"])
+        self.assertIn("viewPort 0 29 1920 737 496 34", rc0)
+        rcw = rc_of(CASES["layout"] + ["--wave-px", "2000"])
+        box = lambda t: [(int(a), int(b)) for a, b in re.findall(r'-l (\d+) -r (\d+)', t)]
+        self.assertLess(box(rcw)[0][1] - box(rcw)[0][0], box(rc0)[0][1] - box(rc0)[0][0])
+
+    def test_added_signal_hint(self):
+        c, out, err = run(["--seen", SEEN, "--group", CHAIN, "--note", "70ns@fixture.cnt", "x", "-o", tmp("a")])
+        self.assertEqual(c, 0, err)
+        self.assertIn("# note: note: fixture.cnt is not in any group; added under BUG STORY", out.splitlines())
+
 
 def tearDownModule():
     shutil.rmtree(TMP, ignore_errors=True)

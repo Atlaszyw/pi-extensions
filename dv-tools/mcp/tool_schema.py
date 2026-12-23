@@ -60,7 +60,7 @@ DESCRIBE = {
     "rtl_depends": "Whether signal depends on from_signal in the same cycle (assign/always_comb/ports): the shortest chain of statements, or (none); through_regs also follows registers.",
     "rtl_clocks": "Clock domains of RTL: each clock traced through ports, buffers and gates to its source, edges, register count, resets.",
     "cov_remap": "Waiver (.el) entries that no longer apply in this vdb, each matched to what it is now (matched, ambiguous, now_covered, gone, ...); draft writes the matched ones as an id<TAB>reason file for cov_exclude, every reason marked UNCONFIRMED until checked against the new RTL.",
-    "fsdb_rc": "Write a Verdi signal.rc view of the debug session: the groups of signals you name, the first error and divergence markers, colors, notes; the FSDB, its time scale and the signal widths come from saved fsdb_value/fsdb_sample/fsdb_changes outputs; starts no Verdi.",
+    "fsdb_rc": "Write a Verdi signal.rc view of the debug session: the groups of signals you name, the first error and divergence markers, colors, notes (each note also writes a note marker at its time); the FSDB, its time scale and the signal widths come from saved fsdb_value/fsdb_sample/fsdb_changes outputs; starts no Verdi.",
 }
 
 # Positional parameter names (argparse dest -> parameter), per tool family.

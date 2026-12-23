@@ -59,18 +59,36 @@ $R --seen $O/ev.tsv -o $O/signal.rc \
 - `--group NAME=s1,s2` (repeatable): one group per option, in that order, names written as given.
   fsdbrc reads no log: the first error is `--marker <T>:first_error`, the signals it is about a group.
   More than 40 signals: all kept, with a `# note:`.
-- `--marker T:LABEL`: at most 3; `first_error` (the cursor) and `divergence` (drawn red) are kept first.
+- `--marker T:LABEL`: at most `--max-markers` (default 3); `first_error` (the cursor) and
+  `divergence` (drawn red) are kept first. `--marker-color LABEL=COLOR` recolors a label (colors as
+  for `--color`); `--cursor T` sets the cursor instead of the `first_error` marker. Notes add their
+  own `note` markers on top of this cap.
 - Times as fsdbq prints them, with a unit (`2095000ps`, `2085000ps-1ps`); no `cyc` (no clock edges
-  here). The first view spans the markers, notes and `# at` times, with a margin.
+  here). The first view spans the markers, notes and `# at` times, with a margin; `--view T1..T2`
+  fixes it, `--no-at-view` leaves the `# at` times out of that span.
+- `--wave-px N` sets the waveform width used to size note boxes (default 1000); `--max-height N`
+  caps the view height (default 1000; `0` = no cap).
 
 `--note WHERE 'TEXT'` writes a comment into the waveform view. WHERE = `T` (box pointing at T)
-or `T1..T2` (box over the range), then `@SIG` (row under that signal), `@GROUP` (group-name prefix:
-row at its end) or nothing (top `BUG STORY` group). TEXT: one short ASCII sentence.
+or `T1..T2` (box over the range), then optionally anchors: `@SIG` (row under that signal; `@SIG#N`
+picks its Nth occurrence in the rc), `@GROUP` (exact name, else a prefix ending at a space: row at
+its end), `@STORY` or nothing (a story section; nothing is `BUG STORY`). Several anchors may follow
+each other (`55ns@fixture.p2@CHAIN`). TEXT: one short ASCII sentence. Every note also writes an
+orange `note` marker at its time (both ends of a `T1..T2` range); a marker already at that time is
+reused, and these are added on top of `--max-markers`.
 
-`--color COLOR=s1,s2` colors signals already in the rc (`--group` lists). Any other signal exits 1:
-add it to a `--group` first. Convention: `red` = the divergence, `purple` = handshake (valid/ready,
-req/ack, gnt), `green` = data/payload on the chain, `yellow` = control and state (FSM state,
-counters, pointers, flags). Orange marks the notes: do not use it.
+`--story NAME` (repeatable) adds a narrative section group at the top, before `CLK_RST`, in the
+order given; it holds only its notes. `BUG STORY` is added after them when notes are unanchored or
+anchor a signal no group lists (that signal is added there, with a `# note:` hint).
+
+`--note-file FILE` (repeatable) reads notes from a TSV (`WHERE<TAB>TEXT`, `#` comments and blank
+lines skipped) or JSON (`[{where, text}]`) file, appended after the `--note` entries in the order
+given. `--sort-notes` puts notes in time order before layout.
+
+`--color COLOR=s1,s2` colors signals already in the rc (`--group` lists, plus added signals). Any
+other signal exits 1: add it to a `--group` first. Convention: `red` = the divergence, `purple` =
+handshake (valid/ready, req/ack, gnt), `green` = data/payload on the chain, `yellow` = control and
+state (FSM state, counters, pointers, flags). Orange marks the notes: do not use it.
 
 ## Output
 

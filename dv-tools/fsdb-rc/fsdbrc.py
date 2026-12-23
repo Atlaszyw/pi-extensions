@@ -18,6 +18,7 @@ command), 4 internal failure. Python 3.6, standard library only.
 import argparse
 import collections
 import difflib
+import json
 import os
 import re
 import sys
@@ -25,7 +26,10 @@ import sys
 EXIT_OK, EXIT_USAGE, EXIT_ENV = 0, 1, 4
 USAGE = (
     "fsdbrc --seen FILE [--seen FILE2]... [--clk C] [--rst SIG] "
-    "[--group NAME=s1,s2]... [--marker T:LABEL]... [--note WHERE TEXT]... [--color COLOR=s1,s2]... -o OUT"
+    "[--group NAME=s1,s2]... [--story NAME]... [--marker T:LABEL]... [--note WHERE TEXT]... "
+    "[--note-file FILE]... [--sort-notes] [--view T1..T2] [--no-at-view] [--cursor T] "
+    "[--max-markers N] [--marker-color LABEL=COLOR]... [--wave-px N] [--max-height N] "
+    "[--color COLOR=s1,s2]... -o OUT"
 )
 UNITS_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12, "s": 10**15}
 
@@ -248,6 +252,44 @@ def read_meta(paths):
     return meta, [t for t in (r1_ticks(a, scale) for a in ats) if t is not None]
 
 
+def parse_range(spec, meta, what):
+    if ".." not in spec:
+        raise RcError("%s: bad range %r (use T1..T2)" % (what, spec))
+    a, b = spec.split("..", 1)
+    t0, _ = parse_time(a, meta.scale, meta.begin, meta.end, what)
+    t1, _ = parse_time(b, meta.scale, meta.begin, meta.end, what)
+    if t1 <= t0:
+        raise RcError("%s: range end must be after its start" % what)
+    return t0, t1
+
+
+def read_note_file(path):
+    lines = read_file(path)
+    joined = "\n".join(lines).lstrip()
+    pairs = []
+    if joined.startswith("["):
+        try:
+            data = json.loads(joined)
+        except ValueError as ex:
+            raise RcError("%s: bad JSON: %s" % (path, ex))
+        if not isinstance(data, list):
+            raise RcError("%s: JSON must be a list of {where, text}" % path)
+        for i, item in enumerate(data, 1):
+            if (not isinstance(item, dict) or not isinstance(item.get("where"), str)
+                    or not isinstance(item.get("text"), str)):
+                raise RcError("%s: item %d: need {where, text} strings" % (path, i))
+            pairs.append((item["where"], item["text"]))
+        return pairs
+    for i, ln in enumerate(lines, 1):
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        if "\t" not in ln:
+            raise RcError("%s line %d: expected WHERE<TAB>TEXT" % (path, i))
+        where, text = ln.split("\t", 1)
+        pairs.append((where.strip(), text))
+    return pairs
+
+
 def read_seen(paths):
     """--seen files -> OrderedDict name -> width (int; 0 a struct; None
     unknown): the signal column of every table, and sample's signal columns."""
@@ -296,7 +338,7 @@ NOTE_LINE_PX = 24
 NOTE_MIN_CHARS = 12
 NOTE_ROWS_WARN = 4
 NOTE_VIEW_H_MAX = 1000
-Note = collections.namedtuple("Note", "idx t0 t1 anchor text")
+Note = collections.namedtuple("Note", "idx t0 t1 anchors text")
 RC_HEAD = """Magic 271485
 Revision Verdi_S-2021.09-SP2-9
 
@@ -365,12 +407,12 @@ def clean_note_text(text, idx):
     return s
 
 
-def _note_legend(kind, key):
-    if kind == "story":
-        return "story"
-    if kind == "group":
+def _note_legend(key):
+    if key[0] == "story":
+        return "story" if key[1] == "BUG STORY" else key[1]
+    if key[0] == "group":
         return "note"
-    return "^ " + key.rsplit(".", 1)[-1]
+    return "^ " + key[1].rsplit(".", 1)[-1]
 
 
 def _wrap_lines(text, chars):
@@ -408,14 +450,14 @@ def _point_box(a, txt, px, z1):
     return _note_box("ATTACHED", l, r, a, txt, chars)
 
 
-def layout_notes(notes, anchors, z0, z1):
+def layout_notes(entries, z0, z1, wave_px=NOTE_WAVE_PX):
     """{(kind, key): [row, ...]}, row = [box, ...], box = dict(t, l, r, a, h,
     dy, txt). Sized for the first view (zoom z0..z1 over NOTE_WAVE_PX pixels);
     boxes that overlap in time go to the next row of the same anchor."""
-    px = NOTE_WAVE_PX / float(max(1, z1 - z0))
+    px = wave_px / float(max(1, z1 - z0))
     pad = 5 / px
     rows = collections.OrderedDict()
-    for n, an in zip(notes, anchors):
+    for n, an in entries:
         if n.t1 is None:
             boxes = [_point_box(n.t0, n.text, px, z1)]
         else:
@@ -504,12 +546,32 @@ def parse_notes(pairs, meta):
                 raise
             if t1 <= t0:
                 raise RcError("%s: range end must be after its start" % what)
+        raw = m.group("anchor")
+        anchors = [a.strip() for a in raw.split("@")] if raw else [None]
+        if any(not a for a in anchors if a is not None):
+            raise RcError("%s: empty anchor after @" % what)
+        anchors = list(collections.OrderedDict.fromkeys(anchors))
         s = clean_note_text(text, i)
         if not s:
             raise RcError("%s: empty text" % what)
-        anchor = m.group("anchor").strip() if m.group("anchor") else None
-        notes.append(Note(i, t0, t1, anchor, s))
+        notes.append(Note(i, t0, t1, anchors, s))
     return notes
+
+
+def parse_marker_colors(specs):
+    colors = {}
+    for spec in specs or []:
+        if "=" not in spec:
+            raise RcError("bad --marker-color %r (use LABEL=COLOR)" % spec)
+        label, c = spec.split("=", 1)
+        label, c = label.strip(), c.strip()
+        cid = PLAIN_COLORS.get(c.lower()) or (c if _COLOR_ID.match(c) else None)
+        if cid is None:
+            raise RcError("bad --marker-color COLOR %r (use %s or ID_...)" % (c, "|".join(PLAIN_COLORS)))
+        if not label:
+            raise RcError("bad --marker-color %r (empty label)" % spec)
+        colors[label] = cid
+    return colors
 
 
 def parse_colors(specs, groups):
@@ -540,28 +602,55 @@ def parse_colors(specs, groups):
 
 
 _SEL = re.compile(r"^(.*)\[(\d+)(?::(\d+))?\]$")
+_OCC = re.compile(r"^(?P<name>.+?)#(?P<occ>\d+)$")
 
 
-def resolve_note_anchor(note_, groups, known):
+def resolve_note_anchor(anchor, idx, groups, known, story_names):
     """Where a note goes: ("story", None), ("signal", rc signal name: its
     first occurrence), ("group", group name: its end; a prefix that ends at a
     space), ("added", a signal the rc lacks that an input names)."""
-    a = note_.anchor
-    if a is None or a == "BUG STORY":
-        return ("story", None)
+    if anchor is None or anchor == "BUG STORY":
+        return ("story", "BUG STORY")
+    if anchor in story_names:
+        return ("story", anchor)
+    m = _OCC.match(anchor)
+    base, want = (m.group("name"), int(m.group("occ"))) if m else (anchor, None)
+    sigs = [s for g in groups for s in g[1]]
+    hits = []
+    for i, s in enumerate(sigs):
+        sm = _SEL.match(s)
+        if s == base or (sm and sm.group(1) == base):
+            hits.append(i)
+    if hits:
+        n = 1 if want is None else want
+        if n < 1 or n > len(hits):
+            raise RcError(
+                "note %d: %s: %s appears %d time(s) in the rc; groups: %s"
+                % (idx, anchor, base, len(hits), " | ".join(g[0] for g in groups)),
+                near=[sigs[i] for i in hits][:5],
+            )
+        name = sigs[hits[n - 1]]
+        occ = sum(1 for x in sigs[: hits[n - 1]] if x == name)
+        return ("signal", name, occ)
+    if want is not None:
+        if want == 1 and base in known:
+            return ("added", base)
+        raise RcError(
+            "note %d: no signal or group '%s'; groups: %s"
+            % (idx, anchor, " | ".join(g[0] for g in groups)),
+            near=difflib.get_close_matches(base, list(known), n=5, cutoff=0.5),
+        )
     for g in groups:
-        for s in g[1]:
-            m = _SEL.match(s)
-            if s == a or (m and m.group(1) == a):
-                return ("signal", s)
-    for g in groups:
-        if g[0] == a or g[0].startswith(a + " "):
+        if g[0] == anchor:
             return ("group", g[0])
-    if a in known:
-        return ("added", a)
+    for g in groups:
+        if g[0].startswith(anchor + " "):
+            return ("group", g[0])
+    if anchor in known:
+        return ("added", anchor)
     raise RcError(
-        "note %d: no signal or group '%s'; groups: %s" % (note_.idx, a, " | ".join(g[0] for g in groups)),
-        near=difflib.get_close_matches(a, list(known), n=5, cutoff=0.5),
+        "note %d: no signal or group '%s'; groups: %s" % (idx, anchor, " | ".join(g[0] for g in groups)),
+        near=difflib.get_close_matches(anchor, list(known), n=5, cutoff=0.5),
     )
 
 
@@ -569,19 +658,36 @@ def gen_rc(o, meta, ats, seen, markers):
     """The rc text and the summary for parsed options o. ats: the '# at'
     times of the inputs; seen: name -> width; markers: [(t, label)]."""
     scale = meta.scale
-    notes = parse_notes(o.note, meta)
+    pairs = list(o.note or [])
+    for path in o.note_file or []:
+        pairs.extend(read_note_file(path))
+    notes = parse_notes(pairs, meta)
+    if o.sort_notes:
+        notes.sort(key=lambda n: (n.t0, n.t1 if n.t1 is not None else n.t0, n.idx))
+    max_markers = o.max_markers if o.max_markers is not None else 3
+    if max_markers < 1:
+        raise RcError("--max-markers must be 1 or more")
     prio = {"first_error": 0, "divergence": 1}
     markers = sorted(markers, key=lambda x: prio.get(x[1], 2))
-    if len(markers) > 3:
+    if len(markers) > max_markers:
         note(
-            "%d markers given, kept 3; dropped: %s"
-            % (len(markers), " ".join("%s@%s" % (lab, scale.fmt(t)) for t, lab in markers[3:]))
+            "%d markers given, kept %d; dropped: %s"
+            % (len(markers), max_markers,
+               " ".join("%s@%s" % (lab, scale.fmt(t)) for t, lab in markers[max_markers:]))
         )
-        markers = markers[:3]
+        markers = markers[:max_markers]
+    have_t = set(t for t, _ in markers)
+    forced = collections.OrderedDict()
+    for n in notes:
+        for t in ((n.t0,) if n.t1 is None else (n.t0, n.t1)):
+            if t not in have_t:
+                forced.setdefault(t, None)
+    markers += [(t, "note") for t in sorted(forced)]
+    marker_colors = parse_marker_colors(o.marker_color)
     mt = dict((lab, t) for t, lab in reversed(markers))
     widths = dict(seen)
 
-    groups = []  # [name, [signal names]]; a signal may be in several groups, once in each
+    groups = []
 
     def add_group(name, sigs):
         out = []
@@ -595,81 +701,147 @@ def gen_rc(o, meta, ats, seen, markers):
             n, k = "%s #%d" % (name, k), k + 1
         groups.append([n, out])
 
-    clk = o.clk or meta.clk
-    add_group("CLK_RST", ([clk] if clk else []) + ([o.rst] if o.rst else []))
     extra = []
     for g in o.group or []:
         if "=" not in g:
             raise RcError("bad --group %r (use NAME=sig1,sig2)" % g)
         nm, sl = g.split("=", 1)
         extra.append((nm, [s.strip() for s in sl.split(",") if s.strip()]))
+    declared = []
+    for raw in o.story or []:
+        nm = raw.strip()
+        if not nm:
+            raise RcError("bad --story %r (give a section name)" % raw)
+        if nm in declared:
+            raise RcError("--story %s given twice" % nm)
+        if nm == "CLK_RST":
+            raise RcError("--story CLK_RST: CLK_RST is reserved")
+        if any(nm == x for x, _ in extra):
+            raise RcError("--story %s conflicts with --group %s" % (nm, nm))
+        declared.append(nm)
+    story_names = list(declared)
+    for nm in declared:
+        groups.append([nm, []])
+
+    clk = o.clk or meta.clk
+    add_group("CLK_RST", ([clk] if clk else []) + ([o.rst] if o.rst else []))
     for nm, sl in extra:
         add_group(nm, sl)
     total = len(set(s for g in groups for s in g[1]))
     if total > RC_MAX_SIGNALS:
         note("%d signals > %d: all kept; the view reads better with fewer" % (total, RC_MAX_SIGNALS))
 
-    # names an input shows exist: the --seen tables, and the clock their '# at' line names
     inputs = set(widths) | (set([meta.clk]) if meta.clk else set())
     known = inputs | set(s for g in groups for s in g[1])
-    anchors = [resolve_note_anchor(n, groups, known) for n in notes]
-    if notes:
-        added = []
-        for kind, key in anchors:
-            if kind == "added" and key not in added:
-                added.append(key)
-        groups.insert(0, ["BUG STORY", added])
+    anchors_by_note = []
+    added = []
+    for n in notes:
+        keys = []
+        for a in n.anchors:
+            k = resolve_note_anchor(a, n.idx, groups, known, story_names)
+            if k not in keys:
+                keys.append(k)
+            if k[0] == "added" and k[1] not in added:
+                added.append(k[1])
+        anchors_by_note.append(keys)
+    need_bug = ((not declared and bool(notes))
+                or any(k[0] == "story" and k[1] == "BUG STORY" for keys in anchors_by_note for k in keys)
+                or bool(added))
+    if need_bug:
+        if "BUG STORY" in story_names:
+            for g in groups:
+                if g[0] == "BUG STORY":
+                    for s in added:
+                        if s not in g[1]:
+                            g[1].append(s)
+                    break
+        else:
+            groups.insert(len(declared), ["BUG STORY", added])
+            story_names.append("BUG STORY")
+    for s in added:
+        note("note: %s is not in any group; added under BUG STORY" % s)
+    for nm in declared:
+        if not any(k[0] == "story" and k[1] == nm for keys in anchors_by_note for k in keys):
+            note("story section '%s' has no notes" % nm)
+    story_set = set(story_names)
+    entries = []
+    for n, keys in zip(notes, anchors_by_note):
+        for k in keys:
+            entries.append((n, k))
     colors = parse_colors(o.color, groups)
 
-    # first view: the markers, notes and '# at' times, with a margin; else the whole dump
-    times = [t for t, _ in markers] + [t for n in notes for t in (n.t0, n.t1) if t is not None] + list(ats)
-    if times:
-        lo, hi = min(times), max(times)
-        margin = max((hi - lo) // 4, (meta.end - meta.begin) // 100, 1)
-        z0, z1 = max(meta.begin, lo - margin), min(meta.end, hi + margin)
+    if o.view:
+        z0, z1 = parse_range(o.view, meta, "--view")
     else:
-        z0, z1 = meta.begin, meta.end
-    cur = mt.get("first_error", 0)
+        times = [t for t, _ in markers] + [t for n in notes for t in (n.t0, n.t1) if t is not None]
+        if not o.no_at_view:
+            times += list(ats)
+        if times:
+            lo, hi = min(times), max(times)
+            margin = max((hi - lo) // 4, (meta.end - meta.begin) // 100, 1)
+            z0, z1 = max(meta.begin, lo - margin), min(meta.end, hi + margin)
+        else:
+            z0, z1 = meta.begin, meta.end
+    if o.cursor:
+        cur, _ = parse_time(o.cursor, meta.scale, meta.begin, meta.end, "--cursor")
+    else:
+        cur = mt.get("first_error", 0)
 
     fsdb = meta.fsdb
-    nrows = layout_notes(notes, anchors, z0, z1) if notes else {}
+    wave_px = o.wave_px if o.wave_px is not None else NOTE_WAVE_PX
+    if wave_px <= 0:
+        raise RcError("--wave-px must be positive")
+    max_height = NOTE_VIEW_H_MAX if o.max_height is None else o.max_height
+    if max_height < 0:
+        raise RcError("--max-height must be 0 (no cap) or positive")
+    nrows = layout_notes(entries, z0, z1, wave_px) if entries else {}
     nrow_total = sum(len(v) for v in nrows.values())
     if nrow_total > NOTE_ROWS_WARN:
-        note("%d note rows; the first view may not show the signals" % nrow_total)
-    # docked height = BUG STORY (story rows, added signals and their rows) on top of the default
-    story_rows = list(nrows.get(("story", None), []))
-    for s in (groups[0][1] if notes else []):
+        note("%d note rows; the first view may not show the signals (try --view or --wave-px)" % nrow_total)
+    added_sigs = [s for g in groups if g[0] in story_set for s in g[1]]
+    story_rows = []
+    for nm in story_names:
+        story_rows += nrows.get(("story", nm), [])
+    for s in added_sigs:
         story_rows += nrows.get(("added", s), [])
-    vh = 489 + 25 * (len(groups[0][1]) if notes else 0)
+    vh = 489 + 25 * len(added_sigs)
     vh += sum(max(b["h"] for b in row) + 20 for row in story_rows)
-    vh = min(NOTE_VIEW_H_MAX, vh)
+    if max_height and vh > max_height:
+        if max_height != NOTE_VIEW_H_MAX or o.max_height is not None:
+            note("view height %d > %d: capped (use --max-height 0 for no cap)" % (vh, max_height))
+        vh = max_height
     out = [RC_HEAD % {"fsdb": fsdb, "z0": z0, "z1": z1, "cur": cur, "vh": vh}]
-    cols = {"divergence": RC_RED}
+    cols = {"divergence": RC_RED, "note": NOTE_COLOR}
     for t, lab in markers:
-        out.append("userMarker %d %s %s long_dashed\n" % (t, lab, cols.get(lab, RC_YELLOW)))
+        out.append("userMarker %d %s %s long_dashed\n"
+                   % (t, lab, marker_colors.get(lab) or cols.get(lab, RC_YELLOW)))
     out.append(RC_MID)
-    done = set()
 
     def emit_notes(key):
-        if key in nrows and key not in done:
-            done.add(key)
-            out.append(note_rows_text(_note_legend(*key), nrows[key]))
+        if key in nrows:
+            out.append(note_rows_text(_note_legend(key), nrows[key]))
 
     first = True
+    occ_seen = {}
     for gi, (name, sigs) in enumerate(groups):
         out.append('addGroup "%s"\n' % name)
         if first:
             out.append('activeDirFile "" "%s"\n' % fsdb)
             first = False
-        story = bool(notes) and gi == 0
+        story = name in story_set
         if story:
-            emit_notes(("story", None))
+            emit_notes(("story", name))
         for s in sigs:
             cid = colors.get(s)
             opt = ("-c %s -ls solid -lw 1 " % cid) if cid else ""
             bus = (widths.get(s) or 0) > 1
             out.append("addSignal %s-h 25 %s%s\n" % (opt, "-UNSIGNED -HEX " if bus else "", "/" + s.replace(".", "/")))
-            emit_notes(("added", s) if story else ("signal", s))
+            if story:
+                emit_notes(("added", s))
+            else:
+                occ = occ_seen.get(s, 0)
+                occ_seen[s] = occ + 1
+                emit_notes(("signal", s, occ))
         if not story:
             emit_notes(("group", name))
     out.append(RC_TAIL)
@@ -706,9 +878,29 @@ def build_parser():
     p.add_argument("--rst", help="reset signal for the CLK_RST group")
     p.add_argument("--group", action="append", metavar="NAME=s1,s2", help="extra group, names written verbatim")
     p.add_argument("--marker", action="append", metavar="T:LABEL",
-                   help="userMarker; labels first_error / divergence are special (max 3)")
+                   help="userMarker; labels first_error / divergence are special (max --max-markers); note markers are added on top")
     p.add_argument("--note", nargs=2, action="append", metavar=("WHERE", "TEXT"),
-                   help="WHERE = T or T1..T2, optionally @SIGNAL or @GROUP; one short ASCII sentence")
+                   help="WHERE = T or T1..T2, optionally @SIGNAL[#N], @GROUP or @STORY (several: @A@B); one short ASCII sentence; also writes a note marker at T (both ends for a range)")
+    p.add_argument("--note-file", action="append", metavar="FILE",
+                   help="TSV WHERE<TAB>TEXT or JSON [{where, text}] notes (repeatable, read after --note)")
+    p.add_argument("--story", action="append", metavar="NAME",
+                   help="narrative section group before CLK_RST (repeatable); anchor notes with @NAME")
+    p.add_argument("--sort-notes", action="store_true",
+                   help="sort notes by time before layout")
+    p.add_argument("--view", metavar="T1..T2",
+                   help="first view range (default: span of markers, notes and '# at' times, with a margin)")
+    p.add_argument("--no-at-view", action="store_true",
+                   help="do not use '# at' times for the first view")
+    p.add_argument("--cursor", metavar="T",
+                   help="cursor time (default: the first_error marker, else 0)")
+    p.add_argument("--max-markers", type=int, metavar="N",
+                   help="markers kept (default 3)")
+    p.add_argument("--marker-color", action="append", metavar="LABEL=COLOR",
+                   help="color a marker label (divergence is red, others yellow)")
+    p.add_argument("--wave-px", type=int, metavar="N",
+                   help="waveform pixels for note sizing (default %d)" % NOTE_WAVE_PX)
+    p.add_argument("--max-height", type=int, metavar="N",
+                   help="view height cap (default %d; 0 = no cap)" % NOTE_VIEW_H_MAX)
     p.add_argument("--color", action="append", metavar="COLOR=s1,s2",
                    help="color these rc rows (%s or ID_...)" % "|".join(PLAIN_COLORS))
     p.add_argument("-o", dest="out", metavar="OUT", help="the rc file to write")
