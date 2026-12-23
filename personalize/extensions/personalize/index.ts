@@ -16,6 +16,7 @@ import { FooterComponent, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { registerCommentGuard } from "./comment-guard.ts";
 import { registerCompactionModel } from "./compaction-model.ts";
 import { registerEarlyCompaction } from "./early-compaction.ts";
+import { registerExitCommand } from "./exit-command.ts";
 import { installFooterStatus } from "./git-footer.ts";
 import { registerGitStatus } from "./git-status.ts";
 import { registerOpenSessions } from "./open-sessions.ts";
@@ -32,6 +33,7 @@ export default function personalize(pi: ExtensionAPI) {
 	early.setSummarizer(summarizer);
 	registerOpenSessions(pi, () => join(getAgentDir(), "open-sessions"));
 	registerCommentGuard(pi, store);
+	registerExitCommand(pi);
 	const gitStatus = registerGitStatus(pi);
 	installFooterStatus(FooterComponent, { key: "git-status", text: gitStatus.text, style: gitStatus.style });
 }
