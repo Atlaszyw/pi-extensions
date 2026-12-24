@@ -61,8 +61,12 @@ $R --seen $O/ev.tsv -o $O/signal.rc \
   More than 40 signals: all kept, with a `# note:`.
 - `--marker T:LABEL`: at most `--max-markers` (default 3); `first_error` (the cursor) and
   `divergence` (drawn red) are kept first. `--marker-color LABEL=COLOR` recolors a label (colors as
-  for `--color`); `--cursor T` sets the cursor instead of the `first_error` marker. Notes add their
-  own `note` markers on top of this cap.
+  for `--color`); `--marker-style LABEL=STYLE` sets its line style (default `long_dashed`; Verdi
+  styles such as `solid`, `short_dashed`, `dash_dot_l`, `dot_dashed`, the last one for a label wins);
+  a label used at several times gets its time appended in the rc (`note@40000ps`) because Verdi
+  keeps only the last marker of a name (color and style still match the plain label);
+  `--cursor T` sets the cursor instead of the `first_error` marker. Notes add their own `note`
+  markers on top of this cap.
 - Times as fsdbq prints them, with a unit (`2095000ps`, `2085000ps-1ps`); no `cyc` (no clock edges
   here). The first view spans the markers, notes and `# at` times, with a margin; `--view T1..T2`
   fixes it, `--no-at-view` leaves the `# at` times out of that span.

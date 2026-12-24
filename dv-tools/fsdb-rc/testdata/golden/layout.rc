@@ -23,10 +23,10 @@ marker 0.000000
 ; user define markers
 ; userMarker time_pos marker_name color linestyle
 userMarker 55000 divergence ID_RED5 long_dashed
-userMarker 30000 note ID_ORANGE5 long_dashed
-userMarker 50000 note ID_ORANGE5 long_dashed
-userMarker 51000 note ID_ORANGE5 long_dashed
-userMarker 90000 note ID_ORANGE5 long_dashed
+userMarker 30000 note@30000ps ID_ORANGE5 long_dashed
+userMarker 50000 note@50000ps ID_ORANGE5 long_dashed
+userMarker 51000 note@51000ps ID_ORANGE5 long_dashed
+userMarker 90000 note@90000ps ID_ORANGE5 long_dashed
 
 ; visible top row signal index
 top 0

@@ -303,9 +303,9 @@ class TestReviewFixes(unittest.TestCase):
         self.assertEqual(re.findall(r"(?m)^userMarker (\d+) (\S+) (\S+)", rc),
                          [("100000", "first_error", "ID_YELLOW5"),
                           ("55000", "divergence", "ID_RED5"),
-                          ("40000", "note", "ID_ORANGE5"),
-                          ("60000", "note", "ID_ORANGE5"),
-                          ("90000", "note", "ID_ORANGE5")])
+                          ("40000", "note@40000ps", "ID_ORANGE5"),
+                          ("60000", "note@60000ps", "ID_ORANGE5"),
+                          ("90000", "note@90000ps", "ID_ORANGE5")])
         rc = rc_of(CASES["basic"] + ["--note", "55ns", "same time"])
         self.assertEqual(re.findall(r"(?m)^userMarker (\d+) (\S+)", rc),
                          [("100000", "first_error"), ("55000", "divergence")])
@@ -406,8 +406,40 @@ class TestStoryOptions(unittest.TestCase):
         self.assertIn("userMarker 60000 a ID_YELLOW5 long_dashed", rc)
         self.expect(["--seen", SEEN, "--marker-color", "first_error=pink", "--note", "55ns", "x"], 1,
                     "fsdbrc: error: bad --marker-color COLOR 'pink' (use red|orange|yellow|green|cyan|blue|purple|gray or ID_...)")
+        c, out, err = run(CASES["basic"] + ["--marker", "60ns:a", "--marker-style", "first_error=solid",
+                                             "--marker-style", "divergence=dash_dot_l", "--marker-style", "a=short_dashed",
+                                             "-o", tmp("ms")])
+        self.assertEqual(c, 0, err)
+        rc = read(tmp("ms"))
+        self.assertIn("userMarker 100000 first_error ID_YELLOW5 solid", rc)
+        self.assertIn("userMarker 55000 divergence ID_RED5 dash_dot_l", rc)
+        self.assertIn("userMarker 60000 a ID_YELLOW5 short_dashed", rc)
+        self.expect(["--seen", SEEN, "--marker-style", "first_error", "--note", "55ns", "x"], 1,
+                    "fsdbrc: error: bad --marker-style 'first_error' (use LABEL=STYLE)")
+        self.expect(["--seen", SEEN, "--marker-style", "first_error=so lid", "--note", "55ns", "x"], 1,
+                    "fsdbrc: error: bad --marker-style STYLE 'so lid' (a Verdi line style such as solid, long_dashed, short_dashed, dash_dot_l, dot_dashed)")
+        self.expect(["--seen", SEEN, "--marker-style", "=solid", "--note", "55ns", "x"], 1,
+                    "fsdbrc: error: bad --marker-style '=solid' (empty label)")
         self.expect(["--seen", SEEN, "--max-markers", "0", "--note", "55ns", "x"], 1,
                     "fsdbrc: error: --max-markers must be 1 or more")
+
+    def test_note_marker_style(self):
+        rc = rc_of(["--seen", SEEN, "--note", "55ns", "x", "--marker-style", "note=solid"])
+        self.assertIn("userMarker 55000 note ID_ORANGE5 solid", rc)
+        rc = rc_of(["--seen", SEEN, "--note", "30ns..90ns", "x", "--marker-style", "note=solid",
+                    "--marker-style", "first_error=short_dashed"])
+        self.assertIn("userMarker 30000 note@30000ps ID_ORANGE5 solid", rc)
+        self.assertIn("userMarker 90000 note@90000ps ID_ORANGE5 solid", rc)
+        rc = rc_of(CASES["basic"] + ["--marker-style", "first_error=short_dashed"])
+        self.assertIn("userMarker 100000 first_error ID_YELLOW5 short_dashed", rc)
+
+    def test_duplicate_marker_labels_get_unique_names(self):
+        rc = rc_of(CASES["basic"] + ["--max-markers", "4", "--marker", "60ns:a", "--marker", "70ns:a",
+                                      "--marker-style", "a=dotted"])
+        self.assertIn("userMarker 60000 a@60000ps ID_YELLOW5 dotted", rc)
+        self.assertIn("userMarker 70000 a@70000ps ID_YELLOW5 dotted", rc)
+        rc = rc_of(CASES["basic"] + ["--note", "40ns", "n"])
+        self.assertIn("userMarker 40000 note ID_ORANGE5 long_dashed", rc)
 
     def test_wave_px_and_max_height(self):
         c, out, err = run(CASES["layout"] + ["--max-height", "500", "-o", tmp("h1")])

@@ -28,7 +28,8 @@ USAGE = (
     "fsdbrc --seen FILE [--seen FILE2]... [--clk C] [--rst SIG] "
     "[--group NAME=s1,s2]... [--story NAME]... [--marker T:LABEL]... [--note WHERE TEXT]... "
     "[--note-file FILE]... [--sort-notes] [--view T1..T2] [--no-at-view] [--cursor T] "
-    "[--max-markers N] [--marker-color LABEL=COLOR]... [--wave-px N] [--max-height N] "
+    "[--max-markers N] [--marker-color LABEL=COLOR]... [--marker-style LABEL=STYLE]... "
+    "[--wave-px N] [--max-height N] "
     "[--color COLOR=s1,s2]... -o OUT"
 )
 UNITS_FS = {"fs": 1, "ps": 10**3, "ns": 10**6, "us": 10**9, "ms": 10**12, "s": 10**15}
@@ -332,6 +333,9 @@ _COLOR_ID = re.compile(
 # --note layout (docs/rc-comment-spike.md): Verdi draws comment text ~15px per
 # char, 24px per line; layout assumes a 1000px waveform area (docked nWave).
 NOTE_COLOR = "ID_ORANGE5"
+MARKER_STYLES = ("solid", "long_dashed", "short_dashed", "dash_dot_l", "dot_dashed")
+MARKER_STYLE_DEFAULT = "long_dashed"
+_MARKER_STYLE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 NOTE_WAVE_PX = 1000
 NOTE_CHAR_PX = 15
 NOTE_LINE_PX = 24
@@ -574,6 +578,39 @@ def parse_marker_colors(specs):
     return colors
 
 
+def unique_marker_names(markers, scale):
+    counts = collections.Counter(lab for _, lab in markers)
+    used = set()
+    out = []
+    for t, lab in markers:
+        name = lab
+        if counts[lab] > 1:
+            name = "%s@%s" % (lab, scale.fmt(t))
+            k = 2
+            while name in used:
+                name = "%s@%s#%d" % (lab, scale.fmt(t), k)
+                k += 1
+        used.add(name)
+        out.append((t, lab, name))
+    return out
+
+
+def parse_marker_styles(specs):
+    styles = {}
+    for spec in specs or []:
+        if "=" not in spec:
+            raise RcError("bad --marker-style %r (use LABEL=STYLE)" % spec)
+        label, s = spec.split("=", 1)
+        label, s = label.strip(), s.strip()
+        if not _MARKER_STYLE.match(s):
+            raise RcError("bad --marker-style STYLE %r (a Verdi line style such as %s)"
+                           % (s, ", ".join(MARKER_STYLES)))
+        if not label:
+            raise RcError("bad --marker-style %r (empty label)" % spec)
+        styles[label] = s
+    return styles
+
+
 def parse_colors(specs, groups):
     """--color COLOR=s1,s2 list -> {rc signal name: Verdi color id}; the last
     one wins. A signal the rc does not show is an error."""
@@ -684,6 +721,8 @@ def gen_rc(o, meta, ats, seen, markers):
                 forced.setdefault(t, None)
     markers += [(t, "note") for t in sorted(forced)]
     marker_colors = parse_marker_colors(o.marker_color)
+    marker_styles = parse_marker_styles(o.marker_style)
+    marker_names = unique_marker_names(markers, scale)
     mt = dict((lab, t) for t, lab in reversed(markers))
     widths = dict(seen)
 
@@ -812,9 +851,10 @@ def gen_rc(o, meta, ats, seen, markers):
         vh = max_height
     out = [RC_HEAD % {"fsdb": fsdb, "z0": z0, "z1": z1, "cur": cur, "vh": vh}]
     cols = {"divergence": RC_RED, "note": NOTE_COLOR}
-    for t, lab in markers:
-        out.append("userMarker %d %s %s long_dashed\n"
-                   % (t, lab, marker_colors.get(lab) or cols.get(lab, RC_YELLOW)))
+    for t, lab, name in marker_names:
+        out.append("userMarker %d %s %s %s\n"
+                   % (t, name, marker_colors.get(lab) or cols.get(lab, RC_YELLOW),
+                      marker_styles.get(lab) or MARKER_STYLE_DEFAULT))
     out.append(RC_MID)
 
     def emit_notes(key):
@@ -897,6 +937,8 @@ def build_parser():
                    help="markers kept (default 3)")
     p.add_argument("--marker-color", action="append", metavar="LABEL=COLOR",
                    help="color a marker label (divergence is red, others yellow)")
+    p.add_argument("--marker-style", action="append", metavar="LABEL=STYLE",
+                   help="line style of a marker label (default long_dashed; e.g. %s)" % ", ".join(MARKER_STYLES))
     p.add_argument("--wave-px", type=int, metavar="N",
                    help="waveform pixels for note sizing (default %d)" % NOTE_WAVE_PX)
     p.add_argument("--max-height", type=int, metavar="N",
