@@ -1,0 +1,15 @@
+{
+  "name": "pi-token-ps",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: live and per-turn token/s (TPS) and TTFT calculator with footer status and /tps session statistics.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/token-ps/index.ts"]
+  },
+  "scripts": {
+    "test": "node --import ../tui-kit/test/pi-modules.mjs --test test/*.test.ts",
+    "test:integration": "node test/integration.mjs"
+  }
+}
