@@ -49,6 +49,7 @@ import {
 	childArgs,
 	childTrust,
 	discoverAgents,
+	emptyProgress,
 	findSessionFile,
 	formatDuration,
 	formatUsage,
@@ -56,14 +57,17 @@ import {
 	nextRunId,
 	type ParseFrontmatter,
 	parseIntEnv,
+	type Progress,
 	type RunStatus,
 	safeName,
 	Semaphore,
 	sessionExists,
 	sessionNameFor,
+	shellCommand,
 	shortDescription,
 } from "./core.ts";
-import { ephemeralRootFor, killGroup, spawnChild, waitOrKill } from "./run.ts";
+import { ephemeralRootFor, killGroup, piInvocation, progressPump, spawnChild, waitOrKill } from "./run.ts";
+import type { ProcessManager } from "../../../bg-process/extensions/bg-process/manager.ts";
 import {
 	type Details,
 	formatRunText,
@@ -79,6 +83,17 @@ import {
 
 const TOOL = "subagent";
 const ENTRY = "subagent-run";
+const MESSAGE_TYPE = "subagent-result";
+const BRIDGE_KEY = Symbol.for("pi-bg-process.bridge");
+
+interface BgBridge {
+	manager(): ProcessManager;
+}
+
+const bgBridge = (): BgBridge | undefined => {
+	const b = (globalThis as Record<symbol, unknown>)[BRIDGE_KEY] as Partial<BgBridge> | undefined;
+	return b && typeof b.manager === "function" ? (b as BgBridge) : undefined;
+};
 const CONCURRENCY = parseIntEnv(process.env.PI_SUBAGENT_CONCURRENCY, 4, 1, 32);
 const DEPTH = parseIntEnv(process.env.PI_SUBAGENT_DEPTH, 0, 0, 1000);
 const MAX_DEPTH = parseIntEnv(process.env.PI_SUBAGENT_MAX_DEPTH, 3, 1, 20);
@@ -123,6 +138,7 @@ export default function subagents(pi: ExtensionAPI) {
 	/** Ids of runs queued or running, reserved while a call is validated (parallel calls see each other). */
 	const claimed = new Set<string>();
 	const live = new Set<ChildProcess>();
+	const bgPromptDirs = new Set<string>();
 	const semaphore = new Semaphore(CONCURRENCY);
 	/** skill name -> SKILL.md: inherited from the parent, then this session's own catalog. */
 	const skillFiles = new Map<string, string>();
@@ -240,6 +256,8 @@ export default function subagents(pi: ExtensionAPI) {
 	// before it exits. Unsaved sessions stay until the process exits: /reload and /fork keep them.
 	pi.on("session_shutdown", async () => {
 		closed = true;
+		for (const dir of bgPromptDirs) rmSync(dir, { recursive: true, force: true });
+		bgPromptDirs.clear();
 		const procs = [...live];
 		for (const proc of procs) killGroup(proc, "SIGTERM");
 		runningIds.clear();
@@ -250,6 +268,115 @@ export default function subagents(pi: ExtensionAPI) {
 	});
 
 	// ------------------------------------------------------------ one run
+
+	function prepareChild(
+		view: RunView,
+		agent: AgentDef,
+		cwd: string,
+		resumeFile: string | undefined,
+		ctx: ExtensionContext,
+	): { args: string[]; envExtra: Record<string, string>; sessionDir: string; promptDir?: string } {
+		let promptDir: string | undefined;
+		let promptFile: string | undefined;
+		if (agent.prompt.trim() && agent.systemPromptMode === "append") {
+			promptDir = mkdtempSync(join(tmpdir(), "pi-subagent-prompt-"));
+			promptFile = join(promptDir, `${safeName(agent.name)}.md`);
+			writeFileSync(promptFile, agent.prompt, { mode: 0o600 });
+		}
+		const sessionDir = baseDir();
+		mkdirSync(sessionDir, { recursive: true });
+		const agentDir = getAgentDir();
+		const trust = childTrust(ctx.isProjectTrusted(), ctx.cwd, cwd);
+		const childTrusted = trust === "approve" || (trust === "default" && storedTrust(cwd) === true);
+		const args = childArgs({
+			agent,
+			task: view.task,
+			inheritModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+			inheritThinking: ctx.thinkingLevel,
+			skillFiles: agent.skills.map((n) => skillFiles.get(n) as string),
+			promptFile,
+			appendSystemFile: promptFile ? appendSystemFileFor(cwd, agentDir, childTrusted) : undefined,
+			sessionDir,
+			forkFrom: resumeFile,
+			sessionName: sessionNameFor(agent.name, view.task),
+			trust,
+			// Offline skips pi.dev and package installs, but also the download of rg/fd for grep/find.
+			offline: isTruthy(process.env.PI_OFFLINE) || (hasBinary(["rg"], agentDir) && hasBinary(["fd", "fdfind"], agentDir)),
+			nested: agent.allowNested && DEPTH + 1 < MAX_DEPTH,
+			toolName: TOOL,
+		});
+		const envExtra = {
+			PI_SUBAGENT_DEPTH: String(DEPTH + 1),
+			PI_SUBAGENT_SKILLS: JSON.stringify(Object.fromEntries(skillFiles)),
+			PI_SUBAGENT_RUN_ID: view.id,
+		};
+		return { args, envExtra, sessionDir, promptDir };
+	}
+
+	function settleRun(
+		view: RunView,
+		progress: Progress,
+		o: { aborted?: boolean; code?: number | null; signal?: string | null; error?: string; stderr?: string },
+	): void {
+		const stderrTail = o.stderr?.trim() ? o.stderr.trim().split("\n").slice(-20).join("\n") : "";
+		if (o.aborted) {
+			view.status = "aborted";
+			view.error = "aborted";
+		} else if (o.error) {
+			view.status = "failed";
+			view.error = `could not start pi: ${o.error}`;
+		} else if (o.signal) {
+			view.status = "failed";
+			view.error = `pi was killed by ${o.signal}${stderrTail ? `\n${stderrTail}` : ""}`;
+		} else if (o.code !== 0) {
+			view.status = "failed";
+			view.error = `pi exited with code ${o.code}${progress.errorMessage ? `: ${progress.errorMessage}` : ""}${stderrTail ? `\n${stderrTail}` : ""}`;
+		} else if (progress.stopReason === "error") {
+			view.status = "failed";
+			view.error = `model error: ${progress.errorMessage ?? "unknown"}`;
+		} else if (progress.stopReason === "aborted") {
+			view.status = "aborted";
+			view.error = "aborted";
+		} else if (progress.stopReason === "length") {
+			view.status = "failed";
+			view.error = "the answer was cut off at the model's output limit";
+		} else {
+			view.status = "completed";
+		}
+	}
+
+	function finishRun(view: RunView, cwd: string, promptDir?: string): void {
+		if (promptDir) {
+			bgPromptDirs.delete(promptDir);
+			rmSync(promptDir, { recursive: true, force: true });
+		}
+		view.endedAt = Date.now();
+		// Recorded before the id is released, so no other call can take the id in between.
+		if (view.sessionFile && view.startedAt) {
+			const rec: RunRecord = { id: view.id, agent: view.agent, cwd, sessionFile: view.sessionFile };
+			records.set(rec.id, rec);
+			usedIds.add(rec.id);
+			if (!closed) pi.appendEntry(ENTRY, rec);
+		}
+		runningIds.delete(view.id);
+		claimed.delete(view.id);
+		updateStatus();
+	}
+
+	function notifyDone(view: RunView, fullText: string): void {
+		if (closed) return;
+		const text = formatRunText(view, fullText, OUTPUT_MAX_PER_RUN);
+		const hint = view.sessionFile ? `\n\n(Continue this run with its context: subagent {resume: "${view.id}", task: "..."}.)` : "";
+		pi.sendMessage(
+			{
+				customType: MESSAGE_TYPE,
+				content: text + hint,
+				display: true,
+				details: { runs: [slim(view)], hint },
+			},
+			{ triggerTurn: true, deliverAs: "steer" },
+		);
+	}
 
 	async function runOne(
 		view: RunView,
@@ -281,44 +408,12 @@ export default function subagents(pi: ExtensionAPI) {
 			updateStatus();
 			changed();
 
-			let promptFile: string | undefined;
-			if (agent.prompt.trim() && agent.systemPromptMode === "append") {
-				promptDir = mkdtempSync(join(tmpdir(), "pi-subagent-prompt-"));
-				promptFile = join(promptDir, `${safeName(agent.name)}.md`);
-				writeFileSync(promptFile, agent.prompt, { mode: 0o600 });
-			}
-			const sessionDir = baseDir();
-			mkdirSync(sessionDir, { recursive: true });
-			const agentDir = getAgentDir();
-			const trust = childTrust(ctx.isProjectTrusted(), ctx.cwd, cwd);
-			const childTrusted = trust === "approve" || (trust === "default" && storedTrust(cwd) === true);
-			const args = childArgs({
-				agent,
-				task: view.task,
-				inheritModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-				inheritThinking: ctx.thinkingLevel,
-				skillFiles: agent.skills.map((n) => skillFiles.get(n) as string),
-				promptFile,
-				appendSystemFile: promptFile ? appendSystemFileFor(cwd, agentDir, childTrusted) : undefined,
-				sessionDir,
-				forkFrom: resumeFile,
-				sessionName: sessionNameFor(agent.name, view.task),
-				trust,
-				// Offline skips pi.dev and package installs, but also the download of rg/fd for grep/find.
-				offline: isTruthy(process.env.PI_OFFLINE) || (hasBinary(["rg"], agentDir) && hasBinary(["fd", "fdfind"], agentDir)),
-				nested: agent.allowNested && DEPTH + 1 < MAX_DEPTH,
-				toolName: TOOL,
-			});
-			const env = {
-				...process.env,
-				PI_SUBAGENT_DEPTH: String(DEPTH + 1),
-				PI_SUBAGENT_SKILLS: JSON.stringify(Object.fromEntries(skillFiles)),
-				PI_SUBAGENT_RUN_ID: view.id,
-			};
+			const prep = prepareChild(view, agent, cwd, resumeFile, ctx);
+			promptDir = prep.promptDir;
 			const { progress, finalText, stderr, aborted, outcome } = await spawnChild({
-				args,
+				args: prep.args,
 				cwd,
-				env,
+				env: { ...process.env, ...prep.envExtra },
 				graceMs: KILL_GRACE_MS,
 				signal,
 				live,
@@ -333,32 +428,14 @@ export default function subagents(pi: ExtensionAPI) {
 			});
 
 			// A resumed run is a fork with an id of its own; the run it continued is left as it was.
-			view.sessionFile = progress.sessionId ? findSessionFile(sessionDir, progress.sessionId) : undefined;
-			const stderrTail = stderr.trim() ? stderr.trim().split("\n").slice(-20).join("\n") : "";
-			if (aborted) {
-				view.status = "aborted";
-				view.error = "aborted";
-			} else if (outcome.error) {
-				view.status = "failed";
-				view.error = `could not start pi: ${outcome.error.message}`;
-			} else if (outcome.signal) {
-				view.status = "failed";
-				view.error = `pi was killed by ${outcome.signal}${stderrTail ? `\n${stderrTail}` : ""}`;
-			} else if (outcome.code !== 0) {
-				view.status = "failed";
-				view.error = `pi exited with code ${outcome.code}${progress.errorMessage ? `: ${progress.errorMessage}` : ""}${stderrTail ? `\n${stderrTail}` : ""}`;
-			} else if (progress.stopReason === "error") {
-				view.status = "failed";
-				view.error = `model error: ${progress.errorMessage ?? "unknown"}`;
-			} else if (progress.stopReason === "aborted") {
-				view.status = "aborted";
-				view.error = "aborted";
-			} else if (progress.stopReason === "length") {
-				view.status = "failed";
-				view.error = "the answer was cut off at the model's output limit";
-			} else {
-				view.status = "completed";
-			}
+			view.sessionFile = progress.sessionId ? findSessionFile(prep.sessionDir, progress.sessionId) : undefined;
+			settleRun(view, progress, {
+				aborted,
+				error: outcome.error?.message,
+				code: outcome.code,
+				signal: outcome.signal,
+				stderr,
+			});
 			return finalText;
 		} catch (e) {
 			view.status = "failed";
@@ -366,19 +443,81 @@ export default function subagents(pi: ExtensionAPI) {
 			return "";
 		} finally {
 			release?.();
-			if (promptDir) rmSync(promptDir, { recursive: true, force: true });
-			view.endedAt = Date.now();
-			// Recorded before the id is released, so no other call can take the id in between.
-			if (view.sessionFile && view.startedAt) {
-				const rec: RunRecord = { id: view.id, agent: view.agent, cwd, sessionFile: view.sessionFile };
-				records.set(rec.id, rec);
-				usedIds.add(rec.id);
-				pi.appendEntry(ENTRY, rec);
-			}
+			finishRun(view, cwd, promptDir);
+			changed();
+		}
+	}
+
+	function startInBackground(
+		view: RunView,
+		agent: AgentDef,
+		cwd: string,
+		resumeFile: string | undefined,
+		ctx: ExtensionContext,
+	): void {
+		const bridge = bgBridge();
+		if (!bridge) {
+			view.status = "failed";
+			view.error = "background runs need the bg-process extension, which is not loaded";
 			runningIds.delete(view.id);
 			claimed.delete(view.id);
+			return;
+		}
+		let promptDir: string | undefined;
+		const progress = emptyProgress();
+		try {
+			if (closed) {
+				view.status = "aborted";
+				view.error = "aborted before it started";
+				runningIds.delete(view.id);
+				claimed.delete(view.id);
+				return;
+			}
+			view.status = "running";
+			view.startedAt = Date.now();
+			runningIds.add(view.id);
 			updateStatus();
-			changed();
+			const prep = prepareChild(view, agent, cwd, resumeFile, ctx);
+			promptDir = prep.promptDir;
+			if (promptDir) bgPromptDirs.add(promptDir);
+			const pump = progressPump(progress, (p) => {
+				view.activity = [...p.activity];
+				view.output = capText(p.finalText, DETAILS_OUTPUT_MAX).text;
+				view.usage = { ...p.usage };
+				view.model = p.model;
+			});
+			let stderr = "";
+			const inv = piInvocation(prep.args);
+			const proc = bridge.manager().start({
+				command: shellCommand(inv.command, inv.args),
+				displayCommand: `subagent ${agent.name} (${view.id})`,
+				name: view.id,
+				cwd,
+				env: prep.envExtra,
+				notify: "none",
+				stdin: "ignore",
+				onRaw: (chunk, stream) => {
+					if (stream === "stdout") pump.push(chunk);
+					else stderr = (stderr + chunk.toString("utf8")).slice(-STDERR_KEEP);
+				},
+			});
+			view.processId = proc.id;
+			void proc.finished.then(() => {
+				pump.end();
+				view.sessionFile = progress.sessionId ? findSessionFile(prep.sessionDir, progress.sessionId) : undefined;
+				settleRun(view, progress, {
+					aborted: proc.status === "killed",
+					error: proc.error,
+					code: proc.exitCode,
+					signal: proc.signal,
+					stderr,
+				});
+				finishRun(view, cwd, promptDir);
+				notifyDone(view, progress.finalText);
+			});
+		} catch (e) {
+			settleRun(view, progress, { error: e instanceof Error ? e.message : String(e) });
+			finishRun(view, cwd, promptDir);
 		}
 	}
 
@@ -389,11 +528,44 @@ export default function subagents(pi: ExtensionAPI) {
 		if (event.toolName === TOOL && (event.details as Details | undefined)?.failed) return { isError: true };
 	});
 
+	pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
+		const details = message.details as { runs?: RunView[]; hint?: string } | undefined;
+		const r = details?.runs?.[0];
+		const body = typeof message.content === "string" ? message.content : "";
+		const shown = details?.hint && body.endsWith(details.hint) ? body.slice(0, -details.hint.length).trimEnd() : body;
+		if (!r) return new Text(shown, options.outputPad, 0);
+		const icon = (s: RunStatus) =>
+			s === "completed" ? theme.fg("success", "✓") : isFailed(s) ? theme.fg("error", "✗") : theme.fg("warning", "⏳");
+		const time = r.startedAt && r.endedAt ? formatDuration(r.endedAt - r.startedAt) : "";
+		const bits = [r.status === "completed" ? "" : r.status, time, formatUsage(r.usage)].filter(Boolean).join(" · ");
+		const proc = r.processId ? theme.fg("dim", ` · ${r.processId}`) : "";
+		const head = `${icon(r.status)} ${theme.fg("toolTitle", theme.bold(r.agent))} ${theme.fg("muted", r.resumed ? `↻ ${r.id}` : r.id)}${proc}${bits ? ` ${theme.fg("dim", bits)}` : ""}`;
+		if (!options.expanded) {
+			const line = r.error ? r.error.split("\n")[0] : plainLine(r.output) || "(no answer)";
+			return new Text(
+				`${head}\n  ${theme.fg(r.error ? "error" : "toolOutput", line)}\n${theme.fg("muted", "(Ctrl+O to expand)")}`,
+				options.outputPad,
+				0,
+			);
+		}
+		const box = new Container();
+		box.addChild(new Text(head, 0, 0));
+		box.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
+		if (r.error) box.addChild(new Text(theme.fg("error", r.error), 0, 0));
+		if (r.output.trim()) {
+			box.addChild(new Spacer(1));
+			box.addChild(new Markdown(r.output.trim(), 0, 0, getMarkdownTheme()));
+		}
+		if (r.sessionFile) box.addChild(new Text(theme.fg("dim", `session: ${r.sessionFile}`), 0, 0));
+		return box;
+	});
+
 	const JobSchema = Type.Object({
 		agent: Type.Optional(Type.String({ description: "Agent name (for a new run)" })),
 		resume: Type.Optional(Type.String({ description: "Id of a finished run to continue with its context" })),
 		task: Type.String({ description: "What the subagent should do; for resume, the follow-up message" }),
 		cwd: Type.Optional(Type.String({ description: "Working directory (default: this session's)" })),
+		background: Type.Optional(Type.Boolean({ description: "Start it in the background instead of waiting for its answer" })),
 	});
 
 	const params = Type.Object({
@@ -403,6 +575,9 @@ export default function subagents(pi: ExtensionAPI) {
 		),
 		task: Type.Optional(Type.String({ description: "The task (with agent) or the follow-up message (with resume)" })),
 		cwd: Type.Optional(Type.String({ description: "Working directory for a new run (default: this session's)" })),
+		background: Type.Optional(
+			Type.Boolean({ description: "Start every run in the background: the call returns at once and the answer arrives in a message" }),
+		),
 		tasks: Type.Optional(
 			Type.Array(JobSchema, { description: `Several runs at once, in parallel (max ${MAX_TASKS})`, maxItems: MAX_TASKS }),
 		),
@@ -423,6 +598,7 @@ export default function subagents(pi: ExtensionAPI) {
 			"Delegate a task to a subagent: a separate pi process with a fresh context window and only the tools, skills and instructions of its agent definition. This is the Task tool that agent and prompt files refer to. Returns the subagent's final answer and a run id.",
 			`- One run: {agent, task}. Several in parallel: {tasks: [{agent, task}, ...]} (max ${MAX_TASKS}, ${CONCURRENCY} at a time); several subagent calls in one message also run in parallel.`,
 			'- Continue a finished run with its whole context: {resume: "<run id>", task: "<follow-up>"}.',
+			"- background: true (on the call or a job) starts the run as a background process (the process tool lists it by the run id): the call returns at once with a process id, and a message with its answer arrives when it finishes. Background runs do not wait for the concurrency queue.",
 			"- The task text is all the subagent knows of this conversation: give file paths and the exact deliverable.",
 			"Agents:",
 			list,
@@ -465,7 +641,11 @@ export default function subagents(pi: ExtensionAPI) {
 			if (DEPTH >= MAX_DEPTH) return fail(`Subagents cannot nest deeper than ${MAX_DEPTH} levels (PI_SUBAGENT_MAX_DEPTH). Do this task yourself.`);
 			const single = p.agent !== undefined || p.resume !== undefined || p.task !== undefined;
 			if (p.tasks?.length && single) return fail("Give either tasks: [...] or a single agent/resume with task, not both.");
-			const jobs: Job[] = p.tasks?.length ? p.tasks : single ? [{ agent: p.agent, resume: p.resume, task: p.task ?? "", cwd: p.cwd }] : [];
+			const jobs: Job[] = p.tasks?.length
+				? p.tasks
+				: single
+					? [{ agent: p.agent, resume: p.resume, task: p.task ?? "", cwd: p.cwd, background: p.background }]
+					: [];
 			if (jobs.length === 0) return fail("Nothing to run: give {agent, task}, {resume, task} or {tasks: [...]}.");
 			if (jobs.length > MAX_TASKS) return fail(`At most ${MAX_TASKS} tasks per call.`);
 
@@ -477,6 +657,7 @@ export default function subagents(pi: ExtensionAPI) {
 			const views: RunView[] = [];
 			const answers = new Map<RunView, string>();
 			const starts: (() => Promise<void>)[] = [];
+			const bgJobs: { view: RunView; agent: AgentDef; cwd: string; resumeFile?: string }[] = [];
 			const takenIds = new Set([...usedIds, ...records.keys(), ...claimed]);
 			const changed = () => onUpdate?.({ content: [{ type: "text", text: progressLine(views) }], details: { runs: views.map(slim) } });
 
@@ -551,17 +732,29 @@ export default function subagents(pi: ExtensionAPI) {
 				const a = agent;
 				const rf = resumeFile;
 				claimed.add(view.id);
+				if (job.background ?? p.background) {
+					bgJobs.push({ view, agent: a, cwd, resumeFile: rf });
+					continue;
+				}
 				starts.push(async () => {
 					answers.set(view, await runOne(view, a, cwd, rf, ctx, signal, changed));
 				});
 			}
 
+			const bgViews = new Set(bgJobs.map((j) => j.view));
+			for (const j of bgJobs) startInBackground(j.view, j.agent, j.cwd, j.resumeFile, ctx);
 			changed();
 			await Promise.all(starts.map((s) => s()));
 
 			const per = Math.min(OUTPUT_MAX_PER_RUN, Math.max(OUTPUT_MIN_PER_RUN, Math.floor(OUTPUT_BUDGET / views.length)));
-			const text = views.map((v) => formatRunText(v, answers.get(v) ?? v.output, per)).join("\n\n");
-			const resumable = views.filter((v) => v.sessionFile && v.startedAt);
+			const startedText = (v: RunView) =>
+				v.processId
+					? `## ${v.id} (${v.agent}) running in the background as process ${v.processId}\n\nThe call returned at once; a message with its answer arrives when it finishes. Check on it with process output ${v.processId}, stop it with process kill ${v.processId}.`
+					: `## ${v.id} (${v.agent}) running in the background\n\nA message with its answer arrives when it finishes.`;
+			const text = views
+				.map((v) => (bgViews.has(v) && !isFailed(v.status) ? startedText(v) : formatRunText(v, answers.get(v) ?? v.output, per)))
+				.join("\n\n");
+			const resumable = views.filter((v) => !bgViews.has(v) && v.sessionFile && v.startedAt);
 			const hint = resumable.length
 				? `\n\n(Continue a run with its context: subagent {resume: "${resumable[0].id}", task: "..."}.)`
 				: "";

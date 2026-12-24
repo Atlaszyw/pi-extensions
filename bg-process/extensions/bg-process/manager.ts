@@ -91,7 +91,7 @@ export interface StartOptions {
 	 */
 	hidden?: boolean;
 	/** Raw output chunks, before line splitting (both streams). */
-	onRaw?: (chunk: Buffer) => void;
+	onRaw?: (chunk: Buffer, stream: Stream) => void;
 	/** Command shown in lists, notices and the default name, when it differs from what runs. */
 	displayCommand?: string;
 }
@@ -344,7 +344,7 @@ export class Proc {
 	/** Periodic checks in a row that found nothing new, and the longer interval that follows. */
 	checkQuiet = 0;
 	checkBackoffMs = 0;
-	private readonly onRaw?: (chunk: Buffer) => void;
+	private readonly onRaw?: (chunk: Buffer, stream: Stream) => void;
 	private readonly stdinMode: "pipe" | "ignore";
 	/** What the shell runs (command is what is shown). */
 	private readonly script: string;
@@ -502,7 +502,7 @@ export class Proc {
 	}
 
 	private onData(stream: Stream, chunk: Buffer): void {
-		this.onRaw?.(chunk);
+		this.onRaw?.(chunk, stream);
 		let text = this.partial[stream] + this.decoders[stream].write(chunk);
 		let nl = text.indexOf("\n");
 		while (nl !== -1) {

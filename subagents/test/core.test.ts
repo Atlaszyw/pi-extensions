@@ -24,6 +24,7 @@ import {
 	projectConfigDir,
 	resolvePackageRoot,
 	Semaphore,
+	shellCommand,
 	toBool,
 	toList,
 } from "../extensions/subagents/core.ts";
@@ -400,6 +401,12 @@ test("LineSplitter joins chunks, and a huge line stays cheap", () => {
 	assert.equal(applyEvent(p, `{"type":"agent_end","messages":[${"1,".repeat(10)}1]}`), false);
 	assert.equal(applyEvent(p, '{"type":"session","id":"z"}'), false);
 	assert.equal(p.sessionId, "z");
+});
+
+test("shellCommand quotes only what needs it", () => {
+	assert.equal(shellCommand("/usr/bin/pi", ["--mode", "json", "-p"]), "/usr/bin/pi --mode json -p");
+	assert.equal(shellCommand("pi", ["--", "it's a @file"]), `pi -- 'it'\\''s a @file'`);
+	assert.equal(shellCommand("pi", ["--", ""]), "pi -- ''");
 });
 
 test("run ids, session files, capping", () => {

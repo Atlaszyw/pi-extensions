@@ -786,6 +786,23 @@ test("reveal hands a hidden run to the background: new id, renamed log, events f
 	await m.shutdown();
 });
 
+test("onRaw chunks carry their stream, so a caller can parse stdout alone", async () => {
+	const { m } = makeManager();
+	const out: string[] = [];
+	const err: string[] = [];
+	const p = m.start({
+		command: "echo OUT; echo ERR >&2; sleep 0.2; echo OUT2",
+		cwd: root,
+		onRaw: (chunk, stream) => (stream === "stdout" ? out : err).push(chunk.toString()),
+	});
+	await p.finished;
+	assert.match(out.join(""), /OUT\n/);
+	assert.match(out.join(""), /OUT2\n/);
+	assert.match(err.join(""), /ERR\n/);
+	assert.doesNotMatch(out.join(""), /ERR/);
+	await m.shutdown();
+});
+
 test("hidden runs are killed at shutdown too", async () => {
 	const { m } = makeManager();
 	const p = m.start({ command: "sleep 30", cwd: root, hidden: true });

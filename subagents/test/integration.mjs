@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
 const PACKAGE = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const BG_EXT = resolve(PACKAGE, "..", "bg-process", "extensions", "bg-process", "index.ts");
 
 // ---------------------------------------------------------------- mock model
 
@@ -38,6 +39,8 @@ const SCRIPT = {
 	ATFILE: { agent: "echo", task: "@missing.md read it" },
 	MODDER: { agent: "modder", task: "x" },
 	CUTOFF: { agent: "cutoff", task: "x" },
+	BACKGROUND: { agent: "sleeper", task: "bg work", background: true },
+	BGKILL: { agent: "slowpoke", task: "bg forever", background: true },
 	// ELSEWHERE (a folder outside the project) is filled in by its test.
 };
 
@@ -94,6 +97,8 @@ const server = createServer((req, res) => {
 		};
 		if (who === "top") {
 			if (last.role === "tool") return reply("TOP-ACK");
+			const kill = lastText.match(/KILLIT (\S+)/);
+			if (kill) return callTool("process", { action: "kill", id: kill[1] });
 			if (lastText.includes("TWOCALLS"))
 				return callTools([["subagent", { agent: "sleeper", task: "first" }], ["subagent", { agent: "sleeper", task: "second" }]]);
 			const twice = lastText.match(/TWORESUMES (\S+)/);
@@ -549,6 +554,49 @@ test("aborting the session's run kills a running child", async () => {
 		const r = pi.toolResults().at(-1);
 		assert.match(r.text, /## slowpoke-1 \(slowpoke\) aborted/);
 		await eventually(() => childProcs("slowpoke").length === 0, 8000, "the child to exit");
+	} finally {
+		await pi.stop();
+	}
+});
+
+test("background: the call returns at once, the answer arrives as a message, and process kill stops it", async () => {
+	requests = [];
+	const pi = startPi({}, ["-e", BG_EXT]);
+	try {
+		await pi.prompt("BACKGROUND please");
+		const r = pi.toolResults().at(-1);
+		assert.equal(r.name, "subagent");
+		assert.equal(r.isError, false, r.text);
+		assert.match(r.text, /^## sleeper-1 \(sleeper\) running in the background as process p\d+/);
+		const pid = r.details.runs[0].processId;
+		assert.match(String(pid), /^p\d+$/);
+		assert.match(r.text, new RegExp(`process output ${pid}`));
+		assert.ok(childProcs("sleeper").length > 0, "the run is still going after the call returned");
+
+		await eventually(
+			() => of("top").some((q) => /## sleeper-1 \(sleeper\) completed/.test(q.users.at(-1) ?? "")),
+			20000,
+			"the completion message to reach the model",
+		);
+		const done = of("top").find((q) => /## sleeper-1 \(sleeper\) completed/.test(q.users.at(-1) ?? ""));
+		assert.match(done.users.at(-1), /SLEPT bg work/);
+		assert.match(done.users.at(-1), /resume: "sleeper-1"/);
+
+		await pi.prompt("BGKILL please");
+		const k = pi.toolResults().at(-1);
+		assert.match(k.text, /^## slowpoke-1 \(slowpoke\) running in the background as process p\d+/);
+		const kpid = k.details.runs[0].processId;
+		await eventually(() => childProcs("slowpoke").length > 0, 20000, "slowpoke to start");
+		await pi.prompt(`KILLIT ${kpid}`);
+		const killRes = pi.toolResults().filter((t) => t.name === "process").at(-1);
+		assert.ok(killRes, "process kill was called");
+		assert.equal(killRes.isError, false, killRes.text);
+		await eventually(() => childProcs("slowpoke").length === 0, 8000, "the killed child to exit");
+		await eventually(
+			() => of("top").some((q) => /## slowpoke-1 \(slowpoke\) aborted/.test(q.users.at(-1) ?? "")),
+			20000,
+			"the aborted run's message",
+		);
 	} finally {
 		await pi.stop();
 	}

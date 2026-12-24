@@ -3,6 +3,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 import { applyEvent, capText, emptyProgress, LineSplitter, type Progress } from "./core.ts";
 
@@ -82,6 +83,27 @@ export function waitOrKill(procs: ChildProcess[], graceMs: number): Promise<void
 				done();
 			});
 	});
+}
+
+export interface ProgressPump {
+	push(chunk: Buffer): void;
+	end(): void;
+}
+
+export function progressPump(progress: Progress, onUpdate?: (p: Progress) => void): ProgressPump {
+	const lines = new LineSplitter((line) => {
+		if (applyEvent(progress, line)) onUpdate?.(progress);
+	});
+	const decoder = new StringDecoder("utf8");
+	return {
+		push(chunk) {
+			lines.push(decoder.write(chunk));
+		},
+		end() {
+			lines.push(decoder.end());
+			lines.end();
+		},
+	};
 }
 
 export interface ChildRunOptions {

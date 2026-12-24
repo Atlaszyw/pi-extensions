@@ -15,6 +15,7 @@ export interface RunView {
 	usage: Usage;
 	model?: string;
 	sessionFile?: string;
+	processId?: string;
 }
 
 export interface Details {
@@ -36,6 +37,7 @@ export interface Job {
 	resume?: string;
 	task: string;
 	cwd?: string;
+	background?: boolean;
 }
 
 export const isDone = (s: RunStatus) => s === "completed" || s === "failed" || s === "aborted";
@@ -61,7 +63,8 @@ export function progressLine(views: RunView[]): string {
 export function formatRunText(v: RunView, full: string, maxBytes: number): string {
 	const time = v.startedAt ? ` in ${formatDuration((v.endedAt ?? Date.now()) - v.startedAt)}` : "";
 	const turns = v.usage.turns ? `, ${v.usage.turns} turn${v.usage.turns > 1 ? "s" : ""}` : "";
-	const head = `## ${v.id} (${v.agent}) ${v.status}${time}${turns}`;
+	const proc = v.processId ? ` · process ${v.processId}` : "";
+	const head = `## ${v.id} (${v.agent}) ${v.status}${time}${turns}${proc}`;
 	const parts = [head];
 	if (v.error) parts.push(`Error: ${v.error}`);
 	if (full.trim()) {

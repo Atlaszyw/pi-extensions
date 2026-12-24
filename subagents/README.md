@@ -23,8 +23,11 @@ pi install ~/Projects/pi-extensions/subagents
 | `{agent, task}` | 派发一个子代理，返回它的最终回答和运行 id（`echo-1`、`flow-tracer-3`…） |
 | `{tasks: [{agent, task}, …]}` | 并行派发多个（一次最多 16 个，同时最多跑 4 个，其余排队） |
 | `{resume: "<运行 id>", task}` | 续接一个已结束的运行：它看到之前的全部对话，再加上这条新消息 |
+| `{agent, task, background: true}` | 后台跑：调用立刻返回运行 id 和一个 `process` 进程号，结束时用一条消息把回答送回来 |
 
 （以 `@` 开头的任务会自动加上 `Task: ` 前缀，否则 pi 会把它当成要附加的文件名。）
+
+- `background: true` 可以写在整次调用上（所有 job 都后台跑），也可以写在单个 job 上。后台运行交给 bg-process 扩展当普通后台进程管：`process list/output/wait/watch/kill` 按运行 id 也能找到它，日志在 `.pi/log`，监控面板能看到；完成后由 subagents 发一条 `subagent-result` 消息（带回答和 `resume` 提示）并唤醒下一轮，所以 bg-process 必须装在当前 pi 里。后台运行不占前台并发队列，也不受工具调用中止影响，退出 pi 时随会话一起被杀。
 
 - 每项都可以带 `cwd`（相对当前目录），默认是当前会话的目录；续接时沿用原来的目录。
 - 一条消息里的多个 `subagent` 调用也会并行执行，和 `tasks` 共用同一个并发上限。

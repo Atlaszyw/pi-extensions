@@ -104,6 +104,11 @@ import {
 const NAME = "bg-process";
 const NAME_TOOL = "process";
 const MESSAGE_TYPE = "bg-process";
+const BRIDGE_KEY = Symbol.for("pi-bg-process.bridge");
+
+export interface BgBridge {
+	manager(): ProcessManager;
+}
 /** How long `start` waits to catch commands that fail right away. */
 const START_GRACE_MS = 800;
 const DEFAULT_WAIT_S = 60;
@@ -608,6 +613,11 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		return proc;
 	}
 
+	const bridge: BgBridge = {
+		manager: () => getManager(),
+	};
+	(globalThis as Record<symbol, unknown>)[BRIDGE_KEY] = bridge;
+
 	function updateStatus() {
 		syncMonitor();
 		syncBar();
@@ -791,6 +801,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 		runByUs = false;
 		autoPaused = undefined;
 		ui = undefined;
+		if ((globalThis as Record<symbol, unknown>)[BRIDGE_KEY] === bridge) delete (globalThis as Record<symbol, unknown>)[BRIDGE_KEY];
 		const m = manager;
 		manager = undefined;
 		await m?.shutdown();

@@ -328,6 +328,12 @@ export function taskArg(task: string): string {
 	return task.startsWith("@") ? `Task: ${task}` : task;
 }
 
+/** A command line as bash -c takes it: every word quoted when it needs it. */
+export function shellCommand(command: string, args: string[]): string {
+	const quote = (s: string) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
+	return [command, ...args].map(quote).join(" ");
+}
+
 export interface ChildSpec {
 	agent: AgentDef;
 	task: string;
