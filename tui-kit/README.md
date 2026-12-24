@@ -13,7 +13,7 @@
 | `keys.ts` | 无 | 按键表 `KEY_TABLE`、`KeyGroup`、`KeySource`、`dispatchKey`、`hintText`、`keyLabel`、`keysLabel`、`INPUT_SUBMIT`、`INPUT_NEWLINE` |
 | `draw.ts` | pi-tui | `measure`（`visibleWidth`）、`paint`（样式名 → 主题颜色）、`drawRow`、`Notice`、`noticeText`、`BodyLine`、`frame`、`clean`、`cleanLabel`、`clickOf` |
 | `window.ts` | pi-tui | `FloatingWindow`（浮窗基类）、`Screen`、`WindowDeps`、`openFloating`、`guardEscape`、`ESC_GUARD_MS`、`piKeySource`、`ButtonBar` |
-| `dock.ts` | pi-tui | `dock`、`DockHandle`、`DockItem`、`DockSide`：底部状态栏上一行的共用按钮行，左右两侧分别由不同扩展放按钮 |
+| `dock.ts` | pi-tui | `dock`、`DockHandle`、`DockItem`、`DockSide`：底部状态栏上一行的共用按钮行，两侧由不同扩展按顺序放按钮（先左后右，一行内从左到右排） |
 
 纯 node 的三个文件不 import pi，扩展里不 import pi 的模块（例如 intercom 的 `panel.ts`）也能直接用它们产出段，并且能在单元测试里跑。颜色在这三个文件里只是样式名（`button`、`strong`、`dim`……），`draw.ts` 的 `paint` 才把它们换成主题颜色。
 
@@ -32,7 +32,7 @@
 - 比 `FRAME_MIN`（30 列 × 8 行）小时只画一个 `[Close]`：这时键盘只认 `Esc`（关窗口，不管停在哪一层），别的键都吞掉，免得打的字落到看不见的画面上；被边框截掉的行上的按钮也点不到。
 - 键盘被别处拿走时（底下的会话弹出问题、pi 打开自己的搜索框、点了别的插件的按钮打开另一个窗口），窗口让开：关掉，并用调用方给的中性措辞提示一句。
 - pi 只在全屏模式下把鼠标交给扩展。窗口由输入框上下的按钮栏（`ButtonBar`）或底部共用按钮行（`dock`）打开，所以只能在全屏模式下打开；非全屏模式下按钮栏改写一句说明。
-- **底部共用按钮行**：`dock(ui, "left" | "right")` 注册一行按钮，位于底部状态栏第一行正上方（也就是输入框下面那一行）。左侧的扩展和右侧的扩展共用同一行：左边的内容靠左，右边的内容靠右，中间用空格填满；宽度不够时按 `flow` 折到下一行。`bg-process` 的 `[Processes]` 放在右侧，`intercom` 的 `[Group chat]` 放在左侧，所以两者同时开着时在同一行的两端。每个扩展在 session_shutdown 时清掉自己那一侧；两侧都清掉后整行卸载。
+- **底部共用按钮行**：`dock(ui, "left" | "right")` 注册一行按钮，位于底部状态栏第一行正上方（也就是输入框下面那一行）。左侧的扩展和右侧的扩展共用同一行，从左到右一个接一个排（间隔两个空格），宽度不够时截断，不折行。`intercom` 的 `[Group chat]` 注册在左侧，`bg-process` 的进程信息、`[Move to background]` 和 `[Processes]` 注册在右侧，所以 `[Processes]` 在 `[Group chat]` 右边、同一行内。每个扩展在 session_shutdown 时清掉自己那一侧；两侧都清掉后整行卸载。
 
 ## 按键
 

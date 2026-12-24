@@ -4,7 +4,7 @@
 
 人和模型看到的输出是分开的：输入框上方的监视区实时显示正在跑的进程的完整输出；模型拿到的长输出只是关键行摘要（错误、警告、汇总行，带日志行号）加最后几行，不会把上下文撑满。
 
-人这一边用鼠标：底部状态栏上一行右侧的 `[Processes]` 打开进程面板，`[Move to background]` 把正在跑的命令转到后台；面板里点选进程、看日志、结束、清理，监视区开关和定时检查也在面板里点选。面板打开后也可以用键盘：`Esc` 返回和关闭，方向键、`Enter`、翻页键在列表和日志里移动（见下文“界面”）。没有斜杠命令。
+人这一边用鼠标：底部状态栏上一行的 `[Processes]` 打开进程面板，`[Move to background]` 把正在跑的命令转到后台；面板里点选进程、看日志、结束、清理，监视区开关和定时检查也在面板里点选。面板打开后也可以用键盘：`Esc` 返回和关闭，方向键、`Enter`、翻页键在列表和日志里移动（见下文“界面”）。没有斜杠命令。
 
 整个扩展在 `extensions/bg-process/` 下（`index.ts`、进程管理 `manager.ts`、摘要 `digest.ts`、shell 命令检查 `shell.ts`、结果文字 `view.ts`、界面 `ui.ts`），界面用到仓库根目录的公共界面库 `tui-kit/`（按相对路径引用，所以这个目录要和仓库其余部分放在一起，不能单独拷走）。`package.json` 没有 `dependencies`：只用 node 内置模块和 pi 自带的 `@earendil-works/pi-tui`、`@earendil-works/pi-ai`、`typebox`（pi 加载扩展时把这些 import 映射到它自己的副本），不需要 `npm install`，`./install.sh` 会直接识别为自有包。
 
@@ -210,13 +210,13 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 
 ### 按钮行
 
-有后台进程（在跑的或已结束的），或者有前台 bash 命令、`wait` 在进行时，底部状态栏上一行（输入框下面那行）的右侧出现：
+有后台进程（在跑的或已结束的），或者有前台 bash 命令、`wait` 在进行时，底部状态栏上一行（输入框下面那行）出现：
 
 ```
  1 running · 1 failed  [Move to background]  [Processes]
 ```
 
-- 这一行由 `tui-kit` 的 `dock` 画。和 intercom 一起开着时，`[Group chat]` 在同一行的左侧，进程这一组在右侧，中间留空。
+- 这一行由 `tui-kit` 的 `dock` 画。和 intercom 一起开着时，这一组紧接在 `[Group chat]` 右边，两者在同一行内。
 - 最左边是在跑和失败的个数；`[Move to background]` 只在有前台 bash 命令或 `wait` 时出现，见上文“手动转到后台”；最右边 `[Processes]` 打开面板。
 
 底部状态栏不再重复这些个数，只在定时检查暂停时显示 `checks paused`。

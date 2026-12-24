@@ -7,8 +7,8 @@ import {
 	type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 
-import { clickOf, drawRow, measure } from "./draw.ts";
-import { flow, type Hit, type Seg } from "./layout.ts";
+import { clickOf, drawRow } from "./draw.ts";
+import type { Hit, Seg } from "./layout.ts";
 
 export type DockSide = "left" | "right";
 
@@ -60,10 +60,6 @@ function rowSegs(segs: Seg<DockAction>[]): Seg<DockAction>[] {
 	return out;
 }
 
-function widthOf(segs: readonly Seg<DockAction>[]): number {
-	return segs.reduce((n, s) => n + measure(s.text), 0);
-}
-
 function tag(segs: Seg<unknown>[], side: DockSide): Seg<DockAction>[] {
 	return segs.map((seg) => (seg.click === undefined ? { ...seg } : { ...seg, click: { side, action: seg.click } }));
 }
@@ -94,29 +90,8 @@ class DockWidget implements Component {
 		const leftSegs = left ? tag(left.segs(), "left") : [];
 		const rightSegs = right ? tag(right.segs(), "right") : [];
 		if (leftSegs.length === 0 && rightSegs.length === 0) return [];
-		const inner = Math.max(1, width - 2);
-		const leftRow = rowSegs(leftSegs);
-		const rightRow = rowSegs(rightSegs);
-		const lw = widthOf(leftRow);
-		const rw = widthOf(rightRow);
-
-		if (leftSegs.length > 0 && rightSegs.length > 0 && lw + 2 + rw <= inner) {
-			const rightCol = width - 1 - rw;
-			const leftText = drawRow(this.theme, leftRow, 0, 1, rightCol, this.hits);
-			const rightText = drawRow(this.theme, rightRow, 0, rightCol, width, this.hits);
-			const gap = Math.max(2, rightCol - (1 + lw));
-			return [truncateToWidth(` ${leftText}${" ".repeat(gap)}${rightText} `, width, "…")];
-		}
-		if (rightSegs.length === 0 && lw <= inner) {
-			return [truncateToWidth(` ${drawRow(this.theme, leftRow, 0, 1, width, this.hits)}`, width, "…")];
-		}
-		if (leftSegs.length === 0 && rw <= inner) {
-			const rightCol = width - 1 - rw;
-			const rightText = drawRow(this.theme, rightRow, 0, rightCol, width, this.hits);
-			return [truncateToWidth(`${" ".repeat(Math.max(0, rightCol))}${rightText} `, width, "…")];
-		}
-		const rows = flow([...leftSegs, ...rightSegs], inner, measure);
-		return rows.map((row, i) => truncateToWidth(` ${drawRow(this.theme, row, i, 1, width, this.hits)}`, width, "…"));
+		const row = rowSegs([...leftSegs, ...rightSegs]);
+		return [truncateToWidth(` ${drawRow(this.theme, row, 0, 1, width, this.hits)}`, width, "…")];
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

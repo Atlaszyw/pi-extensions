@@ -27,7 +27,7 @@ function fakeUi(tui: ReturnType<typeof fakeTui>) {
 	return { ui, calls };
 }
 
-test("dock places left and right items on one row at both ends, each clickable", { skip }, async () => {
+test("dock places left and right items on one row, right after left, each clickable", { skip }, async () => {
 	const { dock } = await import("../dock.ts");
 	const layout = await import("../layout.ts");
 	const tui = fakeTui();
@@ -55,9 +55,7 @@ test("dock places left and right items on one row at both ends, each clickable",
 		assert.ok(widget, "the dock widget is mounted");
 		const lines = widget!.render(60).map(plain);
 		assert.equal(lines.length, 1);
-		assert.ok(lines[0].startsWith(" [Group chat]"), lines[0]);
-		assert.ok(lines[0].endsWith("[Processes]  1 running "), lines[0]);
-		assert.equal(plain(lines[0]).length, 60);
+		assert.equal(lines[0], " [Group chat]  [Processes]  1 running");
 		const processCol = lines[0].indexOf("[Processes]");
 		assert.notEqual(processCol, -1);
 		assert.deepEqual(widget!.handleMouse(ev("click", processCol + 1, 0)), { handled: true });
@@ -69,7 +67,7 @@ test("dock places left and right items on one row at both ends, each clickable",
 	}
 });
 
-test("dock anchors a single side to its end and wraps when both do not fit", { skip }, async () => {
+test("dock keeps both sides on one line and truncates a narrow row", { skip }, async () => {
 	const { dock } = await import("../dock.ts");
 	const layout = await import("../layout.ts");
 	const tui = fakeTui();
@@ -89,22 +87,24 @@ test("dock anchors a single side to its end and wraps when both do not fit", { s
 			mouseOnly: "proc mouse",
 		});
 		const solo = widget!.render(40).map(plain)[0];
-		assert.ok(solo.endsWith("[Processes] "), solo);
-		assert.equal(solo.length, 40);
+		assert.equal(solo, " [Processes]");
 
 		left.set({
 			segs: () => [layout.button("Group chat", "open")],
 			act: (a: string) => acted.push(`L:${a}`),
 			mouseOnly: "chat mouse",
 		});
-		const rows = widget!.render(20).map(plain);
-		assert.ok(rows.length >= 2, rows.join("\n"));
-		assert.ok(rows[0].includes("[Group chat]"));
-		assert.ok(rows.some((r) => r.includes("[Processes]")));
-		const processRow = rows.findIndex((r) => r.includes("[Processes]"));
-		const col = rows[processRow].indexOf("[Processes]");
-		assert.deepEqual(widget!.handleMouse(ev("click", col + 1, processRow)), { handled: true });
+		const wide = widget!.render(40).map(plain);
+		assert.equal(wide.length, 1);
+		assert.equal(wide[0], " [Group chat]  [Processes]");
+		const col = wide[0].indexOf("[Processes]");
+		assert.deepEqual(widget!.handleMouse(ev("click", col + 1, 0)), { handled: true });
 		assert.deepEqual(acted, ["R:open"]);
+
+		const narrow = widget!.render(20).map(plain);
+		assert.equal(narrow.length, 1);
+		assert.ok(narrow[0].length <= 20, narrow[0]);
+		assert.ok(narrow[0].startsWith(" [Group chat]"), narrow[0]);
 
 		tui.mode = "inline";
 		const note = widget!.render(80).map(plain)[0];
