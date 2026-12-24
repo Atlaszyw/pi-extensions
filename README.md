@@ -6,8 +6,9 @@
 |---|---|---|
 | `personalize` | 个性化设置，共用 `~/.pi/agent/personalize.json`：上下文压缩（自动压缩和 `/compact`）改用指定的 provider/模型，对话模型不变；上下文用到 `上限 - keepRecentTokens` 时就在后台生成压缩摘要（学 opencode 的 `reserved`，keep 用 pi 设置里的 `compaction.keepRecentTokens`），正常对话不受影响，到 pi 真正压缩时直接切到已算好的摘要；`/resume` 窗口里标出正在别的 pi 里打开的会话，不让恢复，启动时打开了这样的会话就警告（集群上跨节点也成立）；模型用 edit / write 往代码里加注释时拒绝这次修改，让它去掉注释重交（`/comments allow` 可放开）；原名 `compaction-model`；另带个人常用 skill：`slang-lint`（用 slang 做 lint 和编译检查，可直接复用 VCS filelist）；说明见 `personalize/README.md` | `/compaction-model`、`/comments` |
 | `subagents` | 子代理：`subagent` 工具把任务交给有名字的子代理，每个在单独的 pi 进程里运行，可并行、嵌套、续接；dv-rampup / dv-vp 的子代理和编排命令靠它派发；替代 pi-subagents，无 npm 依赖；说明见 `subagents/README.md` | `/subagents` |
-| `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；输入框上方实时监视输出，长输出只给模型关键行摘要，定时检查进展（模型按任务时长自动定间隔，也可在面板里选）；底部状态栏上一行右侧的进程信息、`[Move to background]` 和 `[Processes]`（和 intercom 的 `[Group chat]` 同一行两端） 和进程面板用鼠标操作，面板里也有快捷键（`Esc` 返回和关闭、方向键、`Enter`、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | – |
-| `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；底部状态栏上一行左侧的 `[Group chat]`（和 bg-process 的 `[Processes]` 同一行两端）打开浮动聊天窗口，用鼠标操作，窗口里也有快捷键（`Esc` 关闭、`Tab` 切标签、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
+| `bg-process` | 后台进程管理：`process` 工具（start/output/wait/write/kill…），进程退出或输出匹配时主动通知 agent，bash 命令超过 60 秒自动转后台，拦截 bash 里的 `&`/`nohup`；输入框上方实时监视输出，长输出只给模型关键行摘要，定时检查进展（模型按任务时长自动定间隔，也可在面板里选）；底部状态栏上一行的进程信息、`[Move to background]` 和 `[Processes]`（紧接在 intercom 的 `[Group chat]` 右边，同一行） 和进程面板用鼠标操作，面板里也有快捷键（`Esc` 返回和关闭、方向键、`Enter`、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `bg-process/README.md` | – |
+| `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；底部状态栏上一行的 `[Group chat]`（bg-process 的进程信息和 `[Processes]` 紧接在它右边，同一行）打开浮动聊天窗口，用鼠标操作，窗口里也有快捷键（`Esc` 关闭、`Tab` 切标签、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
+| `output-guard` | 输出拦截：工具输出、模型回复和 `!` 命令输出里出现 SSH 密钥（OpenSSH/PEM/PuTTY 私钥、SSH 公钥）时拦下，替换成不含密钥的错误说明，不送进模型也不写入会话；系统提示提醒模型别读密钥文件；`/output-guard` 可切换 block/allow；单扩展、无 npm 依赖；说明见 `output-guard/README.md` | `/output-guard` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 仿真调试的 skill：波形调试（FSDB）、覆盖率库查询（VCS vdb）、类对象查询、Verdi signal.rc 视图（5 个 skill）；用到的工具在 `dv-tools` | – |
@@ -24,6 +25,7 @@ pi install ./personalize
 pi install ./subagents
 pi install ./bg-process
 pi install ./intercom
+pi install ./output-guard
 pi install ./dv-rampup
 pi install ./dv-vp
 pi install ./dv-debug

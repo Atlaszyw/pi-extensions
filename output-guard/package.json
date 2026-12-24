@@ -1,0 +1,15 @@
+{
+  "name": "pi-output-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: blocks tool, assistant and user bash output containing SSH key material before it reaches the model or session.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/output-guard/index.ts"]
+  },
+  "scripts": {
+    "test": "node --import ../tui-kit/test/pi-modules.mjs --test test/*.test.ts",
+    "test:integration": "node test/integration.mjs"
+  }
+}
