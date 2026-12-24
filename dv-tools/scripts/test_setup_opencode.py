@@ -59,7 +59,7 @@ class TestSetupOpencode(unittest.TestCase):
             {"type": "local", "command": [SERVER]},
         )
         self.assertIn("registered MCP server dv-tools -> %s" % SERVER, out)
-        for name in ("fsdbq", "covq", "objq", "fsdbrc", "rtlq"):
+        for name in ("fsdbq", "covq", "objq", "fsdbrc", "rtlq", "vcdq"):
             link = os.path.join(self.home, ".local", "bin", name)
             self.assertEqual(
                 os.path.realpath(link),

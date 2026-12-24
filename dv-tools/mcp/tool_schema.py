@@ -14,6 +14,7 @@ SRC = {
     "fsdbrc": os.path.join(TOOLS, "fsdb-rc"),
     "objq": os.path.join(TOOLS, "fsdb-class-objects"),
     "rtlq": os.path.join(TOOLS, "fsdb-tool"),
+    "vcdq": os.path.join(TOOLS, "vcd-tool"),
 }
 
 # Tool descriptions: the question each one answers (the skills' question tables).
@@ -61,6 +62,15 @@ DESCRIBE = {
     "rtl_clocks": "Clock domains of RTL: each clock traced through ports, buffers and gates to its source, edges, register count, resets.",
     "cov_remap": "Waiver (.el) entries that no longer apply in this vdb, each matched to what it is now (matched, ambiguous, now_covered, gone, ...); draft writes the matched ones as an id<TAB>reason file for cov_exclude, every reason marked UNCONFIRMED until checked against the new RTL.",
     "fsdb_rc": "Write a Verdi signal.rc view of the debug session: the groups of signals you name, the first error and divergence markers, colors, notes (each note also writes a note marker at its time); the FSDB, its time scale and the signal widths come from saved fsdb_value/fsdb_sample/fsdb_changes outputs; starts no Verdi.",
+    "vcd_info": "Time range, time unit and top scopes of a VCD (no Verdi needed).",
+    "vcd_scopes": "Scope hierarchy below a scope in a VCD.",
+    "vcd_sigs": "Signal names under a scope in a VCD (recursive); filter with grep (substring) or regex. Use it before guessing hierarchical names.",
+    "vcd_value": "Values of signals in a VCD at one time `at` (a UVM error stamped T was sampled at T-1ps).",
+    "vcd_changes": "Every change of one or more signals in a VCD in a window (begin/end), in time order.",
+    "vcd_sample": "Clock-by-clock table from a VCD: the value just BEFORE each rising edge of clk (what flops and monitors see); `when` keeps only edges where an expression holds.",
+    "vcd_find": "First time (or every time with all) a signal in a VCD equals a value (eq) or holds X/Z (x).",
+    "vcd_xscan": "Signals under a scope in a VCD holding X/Z at `at`, oldest first.",
+    "vcd_last_activity": "Last change time per signal under a scope in a VCD, oldest first: which signals stopped first (hang).",
 }
 
 # Positional parameter names (argparse dest -> parameter), per tool family.
@@ -205,6 +215,10 @@ def build_tools():
     for cmd, (sp, hlp) in subparsers(rtlq.build_parser()).items():
         name = "rtl_" + cmd
         add(Tool(name, "rtlq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
+    vcdq = load("vcdq", os.path.join(SRC["vcdq"], "vcdq.py"))
+    for cmd, (sp, hlp) in subparsers(vcdq.build_parser()).items():
+        name = "vcd_" + cmd.replace("-", "_")
+        add(Tool(name, "vcdq", [cmd], params_of(sp), DESCRIBE.get(name, hlp or cmd), READ_ONLY))
     rc_params = params_of(fsdbrc.build_parser())
     for p in rc_params:
         if p.name in ("seen", "out"):

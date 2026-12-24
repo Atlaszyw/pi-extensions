@@ -45,7 +45,7 @@ class TestSetupClaude(unittest.TestCase):
         out = self.run_setup()
         adds = [ln for ln in self.log() if ln.startswith("mcp add")]
         self.assertEqual(adds, ["mcp add --scope user dv-tools -- %s" % os.path.join(PKG, "mcp", "dv-tools-mcp")])
-        for name in ("fsdbq", "covq", "objq", "fsdbrc", "rtlq"):
+        for name in ("fsdbq", "covq", "objq", "fsdbrc", "rtlq", "vcdq"):
             link = os.path.join(self.home, ".local", "bin", name)
             self.assertEqual(os.path.realpath(link), os.path.realpath(os.path.join(PKG, "bin", name)), name)
         self.assertIn("linked:", out)

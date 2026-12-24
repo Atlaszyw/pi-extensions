@@ -25,6 +25,6 @@ export default function (pi: ExtensionAPI) {
 		// fsdbq sends progress while a long query runs; this caps a silent one.
 		timeout: 600,
 		description:
-			"Simulation debug and RTL queries: FSDB waveforms (fsdb_*), class objects without a license (obj_*), VCS coverage databases (cov_*), Verdi signal.rc views (fsdb_rc), RTL structure and data flow with slang, no simulation (rtl_*)",
+			"Simulation debug and RTL queries: FSDB waveforms (fsdb_*), VCD waveforms without Verdi (vcd_*), class objects without a license (obj_*), VCS coverage databases (cov_*), Verdi signal.rc views (fsdb_rc), RTL structure and data flow with slang, no simulation (rtl_*)",
 	});
 }

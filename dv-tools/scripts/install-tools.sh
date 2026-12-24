@@ -14,9 +14,10 @@ mkdir -p "$dir"
 (cd "$s/fsdb-class-objects" && cp objq objq.py fsdbobj_client.py fsdbobj.cpp build_fsdbobj.sh "$dir/")
 (cd "$s/vcs-coverage-tool" && cp covq covq.py covq_el.py "$dir/")
 (cd "$s/fsdb-rc" && cp fsdbrc fsdbrc.py "$dir/")
-chmod +x "$dir/fsdbq" "$dir/covq" "$dir/fsdbrc" "$dir/objq" "$dir/build_fsdbobj.sh"
-echo "installed fsdbq, covq, fsdbrc and objq into $dir"
-for t in fsdbq covq fsdbrc objq; do
+(cd "$s/vcd-tool" && cp vcdq vcdq.py "$dir/")
+chmod +x "$dir/fsdbq" "$dir/covq" "$dir/fsdbrc" "$dir/objq" "$dir/vcdq" "$dir/build_fsdbobj.sh"
+echo "installed fsdbq, vcdq, covq, fsdbrc and objq into $dir"
+for t in fsdbq vcdq covq fsdbrc objq; do
 	if "$dir/$t" --help >/dev/null 2>&1; then
 		echo "  $t --help ok"
 	else

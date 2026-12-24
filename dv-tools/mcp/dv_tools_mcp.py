@@ -52,8 +52,8 @@ from tool_schema import (  # noqa: E402,F401 -- re-exported for tests and the se
 VERSION = "0.1.0"
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 INSTRUCTIONS = """\
-Simulation debug and RTL queries, each tool one command of a command-line tool: FSDB waveforms (fsdb_*, `fsdbq`: values, changes, clock-by-clock tables, X sources, the RTL statements that drive a signal), class objects in an FSDB without a Verdi license (obj_*, `objq`), VCS coverage databases (cov_*, `covq`), Verdi signal.rc views (fsdb_rc, `fsdbrc`), and RTL structure and data flow from the sources alone, no simulation (rtl_*, `rtlq`, using slang).
-Calls: fsdb_value = `fsdbq value`, obj_value = `objq value`, cov_items = `covq items`, rtl_tree = `rtlq tree`, fsdb_rc = `fsdbrc`. Positional words are the parameters fsdb/signals/signal/scope/vdb/log/instance/sources, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
+Simulation debug and RTL queries, each tool one command of a command-line tool: FSDB waveforms (fsdb_*, `fsdbq`: values, changes, clock-by-clock tables, X sources, the RTL statements that drive a signal), VCD waveforms without Verdi (vcd_*, `vcdq`: info, scopes, sigs, value, changes, sample, find, xscan, last-activity), class objects in an FSDB without a Verdi license (obj_*, `objq`), VCS coverage databases (cov_*, `covq`), Verdi signal.rc views (fsdb_rc, `fsdbrc`), and RTL structure and data flow from the sources alone, no simulation (rtl_*, `rtlq`, using slang).
+Calls: fsdb_value = `fsdbq value`, vcd_value = `vcdq value`, obj_value = `objq value`, cov_items = `covq items`, rtl_tree = `rtlq tree`, fsdb_rc = `fsdbrc`. Positional words are the parameters fsdb/vcd/signals/signal/scope/vdb/log/instance/sources, `@T` is `at`, `-b`/`-e` are `begin`/`end`, `-o` is `out`, every other `--opt` is `opt`. Relative paths resolve against `cwd` (default: the session directory).
 Names are full hierarchical names (tb_top.dut.u_core.cnt_q); times carry a unit (1234ns, 1233999ps); fsdb_sigs, obj_list and rtl_tree find names. rtl_* take the RTL as sources (files, directories, -f lists) or cmd (a whole compile command); slang must be installed.
 Output is TSV with a header; `#` lines come first: `# note:` lines change how to read the result (an incomplete design, a name resolved to another). A failed call starts with `exit N` and its meaning: 2 = a name is not there (the message lists candidates), 3 = a missing database or tool (slang, Verdi, the KDB). A `try:` line is the corrected call written as a command: map its words to parameters the same way.
 value, sample, changes and cov_items outputs are saved (`# saved:` line): fsdb_rc uses the ones saved from the same cwd when its seen is not given, and cov_delta takes two saved items tables.
@@ -69,6 +69,7 @@ EXIT_MEANING = {
     "covq": {1: "usage", 2: "not found (vdb, test, scope or id)", 3: "Verdi/pynpi unavailable"},
     "fsdbrc": {1: "an input or option is wrong", 4: "fsdbrc failed"},
     "rtlq": {1: "the call is written wrong", 2: "a name is not in the design", 3: "slang unavailable or no AST"},
+    "vcdq": {1: "the call is written wrong", 2: "a name is not in the VCD", 4: "VCD file or tool failure"},
 }
 
 

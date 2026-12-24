@@ -122,7 +122,7 @@ class ServerTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="dvmcp.")
         tools = os.path.join(self.tmp, "tools")
         os.mkdir(tools)
-        for name in ("fsdbq", "covq", "fsdbrc", "objq"):
+        for name in ("fsdbq", "covq", "fsdbrc", "objq", "vcdq"):
             path = os.path.join(tools, name)
             with open(path, "w") as f:
                 f.write(FAKE.replace("/usr/bin/env python3", sys.executable, 1))
@@ -153,7 +153,7 @@ class ServerTest(unittest.TestCase):
 
     def test_tools_list(self):
         tools = dict((t["name"], t) for t in self.c.request("tools/list")["result"]["tools"])
-        self.assertEqual(len(tools), 43)
+        self.assertEqual(len(tools), 52)
         self.assertNotIn("fsdb_objs", tools)  # class objects are objq's (obj_*)
         for gone in ("fsdb_hs", "fsdb_errors", "fsdb_state", "fsdb_timeline", "rtl_cdc", "rtl_uninit", "rtl_fsm",
                      "cov_why"):  # analyses: the tools read, the agent judges
@@ -370,9 +370,10 @@ class RealParserTest(unittest.TestCase):
         cls.fsdbrc = load("fsdbrc_t", os.path.join(SKILLS, "fsdb-rc", "fsdbrc.py"))
         cls.objq = load("objq_t", os.path.join(SKILLS, "fsdb-class-objects", "objq.py"))
         cls.rtlq = load("rtlq_t", os.path.join(SKILLS, "fsdb-tool", "rtlq.py"))
+        cls.vcdq = load("vcdq_t", os.path.join(SKILLS, "vcd-tool", "vcdq.py"))
 
     SAMPLE = {"at": "100ns", "begin": "-2cyc", "end": "+3cyc", "when": "tb.v && tb.r", "eq": "16'h97d1",
-              "fsdb": "novas.fsdb", "log": "run.log", "vdb": "simv.vdb", "tests": "t1,t2", "metric": "line,branch"}
+              "fsdb": "novas.fsdb", "vcd": "dump.vcd", "log": "run.log", "vdb": "simv.vdb", "tests": "t1,t2", "metric": "line,branch"}
 
     def sample(self, p):
         if p.name == "sources":  # rtlq tells sources from names by what exists on disk
@@ -395,6 +396,8 @@ class RealParserTest(unittest.TestCase):
             return self.core.parse_argv(argv)
         if tool.family == "objq":
             return self.objq.parse_argv(argv)
+        if tool.family == "vcdq":
+            return self.vcdq.parse_argv(argv)
         if tool.family == "covq":
             return self.covq.build_parser().parse_args(argv)
         if tool.family == "rtlq":  # the real parse (rtlq.main uses it), then argparse for the dests
@@ -435,6 +438,8 @@ class RealParserTest(unittest.TestCase):
             p = self.covq.build_parser()
         elif tool.family == "rtlq":
             p = self.rtlq.build_parser()
+        elif tool.family == "vcdq":
+            p = self.vcdq.build_parser()
         else:
             return self.fsdbrc.build_parser()._actions
         return mcp.subparsers(p)[tool.words[0]][0]._actions
@@ -449,7 +454,8 @@ class RealParserTest(unittest.TestCase):
 PKG = os.path.dirname(HERE)  # dv-tools
 REAL = {"fsdbq": [os.path.join(PKG, "fsdb-tool", "fsdbq")], "covq": [os.path.join(PKG, "vcs-coverage-tool", "covq")],
         "objq": [os.path.join(PKG, "fsdb-class-objects", "objq")], "fsdbrc": [os.path.join(PKG, "fsdb-rc", "fsdbrc")],
-        "rtlq": [sys.executable, os.path.join(PKG, "fsdb-tool", "rtlq.py")]}
+        "rtlq": [sys.executable, os.path.join(PKG, "fsdb-tool", "rtlq.py")],
+        "vcdq": [os.path.join(PKG, "vcd-tool", "vcdq")]}
 
 
 def run(argv, **kw):
@@ -472,7 +478,7 @@ class TestPackaging(unittest.TestCase):
             self.assertEqual(got[2].splitlines()[:1], want[2].splitlines()[:1], name)
 
     def test_bin_through_symlink(self):
-        for name in ("rtlq", "fsdbq"):
+        for name in ("rtlq", "fsdbq", "vcdq"):
             link = os.path.join(self.tmp, name)
             os.symlink(os.path.join(PKG, "bin", name), link)
             self.assertEqual(run([link])[:1] + (run([link])[2].splitlines()[:1],),
@@ -520,8 +526,13 @@ class TestRtlTools(unittest.TestCase):
 
     def test_tool_count(self):
         tools = mcp.build_tools()
-        self.assertEqual(len(tools), 43)
+        self.assertEqual(len(tools), 52)
         self.assertEqual(sorted(n for n in tools if n.startswith("rtl_")), sorted("rtl_" + c for c in RTL_CMDS))
+        self.assertEqual(
+            sorted(n for n in tools if n.startswith("vcd_")),
+            sorted("vcd_" + c.replace("-", "_") for c in (
+                "info", "scopes", "sigs", "value", "changes", "sample", "find", "xscan", "last-activity")),
+        )
         self.assertEqual(tools["rtl_depends"].spec()["inputSchema"]["required"], ["signal", "from_signal"])
 
     def test_descriptions_stand_alone(self):
@@ -564,6 +575,44 @@ class TestRtlTools(unittest.TestCase):
                 args = dict(args, cwd=FSDBQ_DIR)
                 got = text(c.call(name, args, timeout=60))
                 want = run([sys.executable, os.path.join(FSDBQ_DIR, "rtlq.py")] + cli, cwd=FSDBQ_DIR, env=env)[1]
+                self.assertEqual(got.strip(), want.strip(), name)
+        finally:
+            c.close()
+
+    def test_vcd_calls_match_cli(self):
+        env = dict(os.environ)
+        for k in ("DV_TOOLS_TOOL_DIR", "DV_DEBUG_TOOL_DIR"):
+            env.pop(k, None)
+        tmp = tempfile.mkdtemp(prefix="dvtools-vcd.")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        vcd_path = os.path.join(tmp, "sim.vcd")
+        with open(vcd_path, "w") as f:
+            f.write(
+                "$timescale 1ns $end\n"
+                "$scope module tb $end\n"
+                "$var wire 1 ! clk $end\n"
+                "$var reg 8 \" d [7:0] $end\n"
+                "$upscope $end\n"
+                "$enddefinitions $end\n"
+                "#0\n$dumpvars\n0!\nb0 \"\n$end\n"
+                "#5\n1!\n#10\n0!\nb10100101 \"\n#15\n1!\n#20\n0!\n"
+            )
+        c = Client(env)
+        try:
+            c.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                     "clientInfo": {"name": "t", "version": "0"}})
+            c.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            cases = [
+                ({"vcd": "sim.vcd"}, "vcd_info", ["info", "sim.vcd"]),
+                ({"vcd": "sim.vcd", "signals": ["tb.d"], "at": "15ns"}, "vcd_value", ["value", "sim.vcd", "tb.d", "@15ns"]),
+                ({"vcd": "sim.vcd", "clk": "tb.clk", "signals": ["tb.d"]}, "vcd_sample", ["sample", "sim.vcd", "--clk", "tb.clk", "tb.d"]),
+                ({"vcd": "sim.vcd", "signal": "tb.d", "eq": "8'ha5"}, "vcd_find", ["find", "sim.vcd", "tb.d", "--eq", "8'ha5"]),
+            ]
+            vcdq_exe = os.path.join(PKG, "vcd-tool", "vcdq")
+            for args, name, cli in cases:
+                args = dict(args, cwd=tmp)
+                got = text(c.call(name, args, timeout=30))
+                want = run([vcdq_exe] + cli, cwd=tmp, env=env)[1]
                 self.assertEqual(got.strip(), want.strip(), name)
         finally:
             c.close()
