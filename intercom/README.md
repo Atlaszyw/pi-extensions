@@ -188,7 +188,7 @@ leader 用 `intercom_group({ action: "new_member", member: "b", message: "先读
  ~/proj • planner
 ```
 
-这一行由 `tui-kit` 的 `dock` 画：和 bg-process 一起开着时，`[Group chat]` 在前、进程信息和 `[Processes]` 紧接在它右边，同一行内。
+这一行由 `tui-kit` 的 `dock` 画：和 bg-process 一起开着时，`[Group chat]` 在前、`[Processes]` 和进程信息紧接在它右边，同一行内。
 
 - 要 pi 的全屏模式（`tuiMode: fullscreen`，默认）：窗口靠点按钮打开，常规模式下终端不把鼠标交给 pi，所以打不开；按钮那一行写的是 `The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)`。
 - **会话照常工作。** 窗口开着时，底下的会话继续跑它的这一轮、收信、被群唤醒，只是大半个界面被窗口挡住；它输入框里没发出去的字也原样留着。关掉窗口就看到它这段时间做了什么。
