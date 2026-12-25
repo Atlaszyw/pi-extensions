@@ -6,6 +6,6 @@ export async function initialize(data) {
 }
 
 export async function resolve(specifier, context, next) {
-	if (specifier.startsWith("@earendil-works/")) return next(specifier, { ...context, parentURL });
+	if (specifier.startsWith("@earendil-works/") || specifier === "typebox") return next(specifier, { ...context, parentURL });
 	return next(specifier, context);
 }

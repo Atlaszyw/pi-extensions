@@ -1,0 +1,14 @@
+{
+  "name": "pi-goal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension: lightweight persistent goals with task tracking, auto-continue, background-task waiting state, and tui-kit UI. No npm dependencies.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./extensions/goal/index.ts"]
+  },
+  "scripts": {
+    "test": "node --import ../tui-kit/test/pi-modules.mjs --test test/*.test.ts"
+  }
+}

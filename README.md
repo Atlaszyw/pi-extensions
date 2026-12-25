@@ -10,6 +10,7 @@
 | `intercom` | 同一文件夹下 pi 会话之间的通信：`intercom` 工具（list/send/ask/reply/pending/status），会话互相发消息、提问并等回复；消息先写进项目里的 `.pi/intercom/` 收件箱，再用带鉴权的 TCP 门铃通知，节点间网络不通时退回轮询；为 LSF 集群设计（节点不固定、共享 NFS、作业可能被 bkill）；底部状态栏上一行的 `[Group chat]`（bg-process 的进程信息和 `[Processes]` 紧接在它右边，同一行）打开浮动聊天窗口，用鼠标操作，窗口里也有快捷键（`Esc` 关闭、`Tab` 切标签、翻页），界面来自 `tui-kit`；单扩展、无 npm 依赖；说明见 `intercom/README.md` | `/intercom` |
 | `output-guard` | 输出拦截：工具输出、模型回复和 `!` 命令输出里出现 SSH 密钥（OpenSSH/PEM/PuTTY 私钥、SSH 公钥）时拦下，替换成不含密钥的错误说明，不送进模型也不写入会话；系统提示提醒模型别读密钥文件；`/output-guard` 可切换 block/allow；单扩展、无 npm 依赖；说明见 `output-guard/README.md` | `/output-guard` |
 | `token-ps` | Token/s 速率计算：流式生成期间在底部状态栏实时刷新估算或精确 `tok/s` 与首字延迟（TTFT），结束后结算纯解码速率（decode）与端到端速率（e2e），支持会话加权均值、按模型分组汇总与恢复会话历史重建；`/tps` 查看明细、切换显示口径或开关状态栏；单扩展、无 npm 依赖；说明见 `token-ps/README.md` | `/tps` |
+| `goal` | 轻量级目标管理：持久化目标、任务列表、有序/灵活模式、自动续跑、自定义 `verify` 验收命令与默认开启的独立只读审计；支持 `waiting` 状态并与 `bg-process` 联动（等待后台进程/子代理期间不反复唤醒，定时检查保持等待，退出或命中 watch 自动恢复）；底部按钮行 `[Goal]` 与圆角浮窗复用 `tui-kit`；单扩展、无 npm 依赖；说明见 `goal/README.md` | `/goal`、`/goal-ordered`、`/goal-pause`、`/goal-resume`、`/goal-verify`、`/goal-clear`、`/goal-focus` |
 | `dv-rampup` | 陌生 RTL 模块的 ramp-up 分析：结构拓扑、设计模式、行为、完整性审计（5 个 skill、5 个子代理） | `/ramp-up` |
 | `dv-vp` | 验证计划全流程：特性提取、方法分配、覆盖模型、TB 架构、计划评审、追溯审计、覆盖代码、激励架构、DV MAS（17 个 skill、18 个子代理） | `/vp-orchestrator`、`/dv-mas` |
 | `dv-debug` | 仿真调试的 skill：波形调试（FSDB）、覆盖率库查询（VCS vdb）、类对象查询、Verdi signal.rc 视图（5 个 skill）；用到的工具在 `dv-tools` | – |
@@ -28,6 +29,7 @@ pi install ./bg-process
 pi install ./intercom
 pi install ./output-guard
 pi install ./token-ps
+pi install ./goal
 pi install ./dv-rampup
 pi install ./dv-vp
 pi install ./dv-debug

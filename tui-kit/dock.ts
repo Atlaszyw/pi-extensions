@@ -10,7 +10,7 @@ import {
 import { clickOf, drawRow } from "./draw.ts";
 import type { Hit, Seg } from "./layout.ts";
 
-export type DockSide = "left" | "right";
+export type DockSide = "left" | "right" | (string & {});
 
 export interface DockItem<A = unknown> {
 	segs(): Seg<A>[];
@@ -32,8 +32,7 @@ interface DockState {
 	tui?: TUI;
 	widget?: Component;
 	mounted: boolean;
-	left?: DockEntry;
-	right?: DockEntry;
+	slots: Map<string, DockEntry>;
 }
 
 type DockAction = { side: DockSide; action: unknown };
@@ -45,10 +44,23 @@ function stateOf(): DockState {
 	const g = globalThis as unknown as Record<symbol, DockState | undefined>;
 	let state = g[STATE];
 	if (!state) {
-		state = { mounted: false };
+		state = { mounted: false, slots: new Map() };
 		g[STATE] = state;
 	}
+	if (!state.slots) state.slots = new Map();
 	return state;
+}
+
+function orderedEntries(state: DockState): [string, DockEntry][] {
+	const out: [string, DockEntry][] = [];
+	const left = state.slots.get("left");
+	if (left) out.push(["left", left]);
+	const right = state.slots.get("right");
+	if (right) out.push(["right", right]);
+	for (const [key, entry] of state.slots) {
+		if (key !== "left" && key !== "right") out.push([key, entry]);
+	}
+	return out;
 }
 
 function rowSegs(segs: Seg<DockAction>[]): Seg<DockAction>[] {
@@ -80,23 +92,26 @@ class DockWidget implements Component {
 
 	render(width: number): string[] {
 		this.hits = [];
-		const left = this.state.left?.item;
-		const right = this.state.right?.item;
+		const entries = orderedEntries(this.state);
 		if (this.tui.mode !== "fullscreen") {
-			const notes = [left?.mouseOnly, right?.mouseOnly].filter((n): n is string => typeof n === "string" && n.length > 0);
+			const notes = entries
+				.map(([, entry]) => entry.item.mouseOnly)
+				.filter((n): n is string => typeof n === "string" && n.length > 0);
 			if (notes.length === 0) return [];
 			return [truncateToWidth(this.theme.fg("dim", ` ${notes.join(" · ")}`), width, "…")];
 		}
-		const leftSegs = left ? tag(left.segs(), "left") : [];
-		const rightSegs = right ? tag(right.segs(), "right") : [];
-		if (leftSegs.length === 0 && rightSegs.length === 0) return [];
-		const row = rowSegs([...leftSegs, ...rightSegs]);
+		const allSegs: Seg<DockAction>[] = [];
+		for (const [side, entry] of entries) {
+			allSegs.push(...tag(entry.item.segs(), side));
+		}
+		if (allSegs.length === 0) return [];
+		const row = rowSegs(allSegs);
 		return [truncateToWidth(` ${drawRow(this.theme, row, 0, 1, width, this.hits)}`, width, "…")];
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		return clickOf(this.hits, event, (hit) => {
-			const item = this.state[hit.side]?.item;
+			const item = this.state.slots.get(hit.side)?.item;
 			item?.act(hit.action);
 		});
 	}
@@ -112,7 +127,7 @@ class DockWidget implements Component {
 
 function sync(state: DockState): void {
 	const ui = state.ui;
-	const any = !!(state.left || state.right);
+	const any = state.slots.size > 0;
 	if (!any) {
 		if (state.mounted) {
 			state.mounted = false;
@@ -145,13 +160,13 @@ export function dock<A = unknown>(ui: ExtensionUIContext, side: DockSide): DockH
 	const owner = {};
 	return {
 		set(item) {
-			const existing = state[side];
+			const existing = state.slots.get(side);
 			if (item === undefined) {
 				if (existing?.owner !== owner) return;
-				delete state[side];
+				state.slots.delete(side);
 			} else {
 				state.ui = ui;
-				state[side] = { item: item as DockItem<any>, owner };
+				state.slots.set(side, { item: item as DockItem<any>, owner });
 			}
 			sync(state);
 		},

@@ -43,7 +43,8 @@ if (modules) {
 	const parentURL = pathToFileURL(join(dirname(modules), "index.js")).href;
 	if (nodeModule.registerHooks) {
 		nodeModule.registerHooks({
-			resolve: (specifier, context, next) => next(specifier, specifier.startsWith("@earendil-works/") ? { ...context, parentURL } : context),
+			resolve: (specifier, context, next) =>
+				next(specifier, specifier.startsWith("@earendil-works/") || specifier === "typebox" ? { ...context, parentURL } : context),
 		});
 	} else {
 		nodeModule.register("./pi-resolve-hook.mjs", import.meta.url, { data: { parentURL } });

@@ -142,3 +142,45 @@ test("dock mounts once, requests a render on updates, and unmounts when both sid
 	assert.equal(calls.length, 2);
 	assert.equal(calls[1], undefined);
 });
+
+test("dock supports additional named slots after left and right", { skip }, async () => {
+	const { dock } = await import("../dock.ts");
+	const layout = await import("../layout.ts");
+	const tui = fakeTui();
+	const { ui } = fakeUi(tui);
+	let widget: { render(w: number): string[]; handleMouse(e: never): unknown; dispose?(): void } | undefined;
+	ui.setWidget = (_key: string, content: unknown) => {
+		if (typeof content === "function") widget?.dispose?.();
+		widget = typeof content === "function" ? (content as (t: unknown, th: unknown) => typeof widget)(tui, theme) : undefined;
+	};
+	const left = dock(ui as never, "left");
+	const right = dock(ui as never, "right");
+	const goal = dock(ui as never, "goal");
+	const acted: string[] = [];
+	try {
+		goal.set({
+			segs: () => [layout.button("Goal", "open")],
+			act: (a: string) => acted.push(`G:${a}`),
+			mouseOnly: "goal mouse",
+		});
+		left.set({
+			segs: () => [layout.button("Group chat", "open")],
+			act: (a: string) => acted.push(`L:${a}`),
+			mouseOnly: "chat mouse",
+		});
+		right.set({
+			segs: () => [layout.button("Processes", "open")],
+			act: (a: string) => acted.push(`R:${a}`),
+			mouseOnly: "proc mouse",
+		});
+		const line = widget!.render(80).map(plain)[0];
+		assert.equal(line, " [Group chat]  [Processes]  [Goal]");
+		const goalCol = line.indexOf("[Goal]");
+		assert.deepEqual(widget!.handleMouse(ev("click", goalCol + 1, 0)), { handled: true });
+		assert.deepEqual(acted, ["G:open"]);
+	} finally {
+		left.set(undefined);
+		right.set(undefined);
+		goal.set(undefined);
+	}
+});
