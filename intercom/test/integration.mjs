@@ -2149,13 +2149,13 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 		write(`\x1b[<64;${at.col};${at.row}M`);
 	};
 	const openWindow = async () => {
-		await eventually(() => posOf("[Group chat]") !== undefined, 20000, "the [Group chat] button under the input box");
+		await eventually(() => posOf("[Group]") !== undefined, 20000, "the [Group] button under the input box");
 		const mark = screen().length;
-		await clickText("[Group chat]");
+		await clickText("[Group]");
 		await eventually(() => since(mark).includes("intercom ·"), 10000, "the window to open");
 	};
-	/** The window is on screen: its top edge ("intercom ·") was drawn after the session's [Group chat] (which it covers). */
-	const isOpen = () => screen().lastIndexOf("intercom ·") > screen().lastIndexOf("[Group chat]");
+	/** The window is on screen: its top edge ("intercom ·") was drawn after the session's [Group] (which it covers). */
+	const isOpen = () => screen().lastIndexOf("intercom ·") > screen().lastIndexOf("[Group]");
 	/** The send targets the window offers, as drawn last ("everyone / a / zz"; a leader's star left out), and the one chosen. */
 	const targetRow = () => {
 		// "To" and two spaces: a notice or a post can say "To" too.
@@ -2191,7 +2191,7 @@ async function chatInTerminal(cwd, { open = true, extraArgs = [] } = {}) {
 	return chat;
 }
 
-test("chat: the [Group chat] button opens the window over the session, and [Close] goes back", async () => {
+test("chat: the [Group] button opens the window over the session, and [Close] goes back", async () => {
 	const cwd = workdir();
 	const chat = await chatInTerminal(cwd);
 	try {
@@ -2199,7 +2199,7 @@ test("chat: the [Group chat] button opens the window over the session, and [Clos
 		assert.equal(registrations(cwd)[0].name, "zz", "the window registers nothing of its own");
 		const mark = chat.screen().length;
 		await chat.clickText("[Close]");
-		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again");
+		await eventually(() => chat.since(mark).includes("[Group]"), 5000, "the session's screen again");
 		assert.ok(chat.alive(), "the session keeps running");
 		await chat.open();
 	} finally {
@@ -2214,7 +2214,7 @@ test("chat: window keys: Tab switches tabs, Esc closes; Ctrl+C does nothing and 
 	const b = await session(cwd, "b", env);
 	const chat = await chatInTerminal(cwd, { open: false });
 	try {
-		await eventually(() => chat.rowOf("[Group chat]") !== undefined, 20000, "the [Group chat] button");
+		await eventually(() => chat.rowOf("[Group]") !== undefined, 20000, "the [Group] button");
 		chat.write("SESSION-DRAFT");
 		await eventually(() => chat.rowOf("SESSION-DRAFT") !== undefined, 5000, "the draft in the session's input box");
 		const draftRow = chat.rowOf("SESSION-DRAFT");
@@ -2238,7 +2238,7 @@ test("chat: window keys: Tab switches tabs, Esc closes; Ctrl+C does nothing and 
 		await eventually(() => chat.targets().startsWith("everyone"), 5000, "All again on Shift+Tab");
 		const mark = chat.screen().length;
 		chat.write("\x1b");
-		await eventually(() => chat.since(mark).includes("[Group chat]"), 5000, "the session's screen again on Esc");
+		await eventually(() => chat.since(mark).includes("[Group]"), 5000, "the session's screen again on Esc");
 		assert.ok(!chat.isOpen());
 		assert.ok(chat.alive());
 		assert.ok(chat.rowText(draftRow).includes("SESSION-DRAFT"), "the session's draft is still there");

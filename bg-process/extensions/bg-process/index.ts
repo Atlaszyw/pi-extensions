@@ -557,7 +557,7 @@ export default function bgProcessExtension(pi: ExtensionAPI) {
 	/** Mount the bar under the editor while there are processes or something to move to the background. */
 	function syncBar() {
 		const currentUi = ui;
-		const want = !!currentUi && uiMode === "tui" && ((manager?.list().length ?? 0) > 0 || blocking());
+		const want = !!currentUi && uiMode === "tui";
 		if (want && currentUi) {
 			if (!bar) bar = dock<BarClick>(currentUi, "right");
 			bar.set(

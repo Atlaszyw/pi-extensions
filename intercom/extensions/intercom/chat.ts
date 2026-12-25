@@ -899,7 +899,7 @@ export async function openChat(ctx: ExtensionContext, host: ChatHost): Promise<v
  */
 export function chatBar(open: () => void): DockItem<"open"> {
 	return {
-		segs: () => [button("Group chat", "open")],
+		segs: () => [button("Group", "open")],
 		act: () => open(),
 		mouseOnly: "The group chat window works with the mouse, in pi's fullscreen mode (TUI mode in /settings)",
 	};
