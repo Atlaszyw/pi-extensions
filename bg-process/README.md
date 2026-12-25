@@ -213,11 +213,11 @@ agent 用 `process start` 启动的命令，如果把输出写进文件或者交
 有后台进程（在跑的或已结束的），或者有前台 bash 命令、`wait` 在进行时，底部状态栏上一行（输入框下面那行）出现：
 
 ```
- [Processes]  1 running · 1 failed  [Move to background]
+ [Processes]  [Move to background]  1 running · 1 failed
 ```
 
 - 这一行由 `tui-kit` 的 `dock` 画。和 intercom 一起开着时，这一组紧接在 `[Group chat]` 右边，两者在同一行内。
-- 最左边 `[Processes]` 固定在最左侧（紧挨着 `[Group chat]`）打开面板；右侧是在跑和失败的个数；`[Move to background]` 只在有前台 bash 命令或 `wait` 时出现，见上文“手动转到后台”。
+- 最左边 `[Processes]` 固定在最左侧（紧挨着 `[Group chat]`）打开面板；紧接着 `[Move to background]`（只在有前台 bash 命令或 `wait` 时出现，见上文“手动转到后台”）；最右侧是在跑和失败的个数。
 
 底部状态栏不再重复这些个数，只在定时检查暂停时显示 `checks paused`。
 

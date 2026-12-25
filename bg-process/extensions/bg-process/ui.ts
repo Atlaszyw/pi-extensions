@@ -98,9 +98,9 @@ export function processBar(host: BarHost): ProcessBar {
 			const running = procs.filter((p) => p.alive).length;
 			const failed = procs.filter((p) => p.status === "failed").length;
 			const segs: Seg<BarClick>[] = [button("Processes", "open")];
+			if (host.blocking()) segs.push(button("Move to background", "background", true));
 			const counts = [running ? `${running} running` : procs.length ? `${procs.length} finished` : "", failed ? `${failed} failed` : ""].filter(Boolean);
 			if (counts.length) segs.push(label(counts.join(" · "), failed ? "error" : "dim"));
-			if (host.blocking()) segs.push(button("Move to background", "background", true));
 			return segs;
 		},
 		act: (action) => {
