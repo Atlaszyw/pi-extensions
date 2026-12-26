@@ -1,11 +1,12 @@
 # goal
 
-轻量级 pi 目标管理扩展：保留 `pi-goal-x` 的核心能力（持久化目标、任务列表、有序/灵活模式、自动续跑、自定义验收命令与轻量独立完成审计），去掉重型事件账本/多轮草稿问卷/Oracle 咨询，并与 `bg-process` 深度配合，支持 **`waiting` 状态**——agent 在等待后台进程或后台子代理返回时不再被反复唤醒。界面复用仓库里的 `tui-kit`，与 `bg-process`、`intercom` 共用底部按钮行和同一套圆角浮窗。无 npm 依赖。
+轻量级 pi 目标管理扩展：保留 `pi-goal-x` 的核心能力（持久化目标、多叉任务树、有序/灵活模式、草稿确认、自动续跑、自定义验收命令与轻量独立完成审计），去掉重型事件账本/Oracle 咨询，并与 `bg-process` 深度配合，支持**任务级 + 目标级 `waiting` 状态**——局部任务等待后台返回时可继续并行推进其他非阻塞分支，全部非阻塞任务完成后再挂起整个目标，不再被反复唤醒。界面复用仓库里的 `tui-kit`，与 `bg-process`、`intercom` 共用底部按钮行和同一套圆角浮窗。无 npm 依赖。
 
-## 核心机制：`waiting` 状态与 `bg-process` 联动
+## 核心机制：多叉任务树 + `waiting` 与 `bg-process` 联动
 
-- 当 agent 启动后台任务（`process start` 或 `subagent(..., background: true)`）且当前没有其他事可做时，调用 `goal(action: "wait", reason: "...", wait_for: ["p1"])` 把目标标记为 `waiting`。
-- 处于 `waiting` 时：
+- **多叉任务树（最多 3 层）**：节点使用层级编号（`t1`、`t1.1`、`t1.2`、`t2`…），父节点自动汇总叶子进度（`done/total`）和状态（`done` / `in_progress` / `waiting`）。支持用 `update` + `parent_id` 单独展开/替换某节点的子任务。
+- **局部等待 + 并行推进**：当某条分支在等后台进程（如 `p1`）时，将该节点标为 `task_status: "waiting"`（附 `note: "waiting for p1"`），agent 可继续推进树上其他 `pending` 非阻塞分支。
+- **整目标 `waiting` 挂起**：当树上已无其他可推进的非阻塞分支时，调用 `goal(action: "wait", reason: "...", wait_for: ["p1"])` 把整个目标标记为 `waiting`：
   - `agent_settled` **不会**触发自动续跑，彻底避免反复唤醒检查目标是否完成。
   - `bg-process` 发来的**定时进展检查**（`checks`）不会打破 `waiting`，agent 汇报完一行进展后继续静默等待。
   - 一旦被等待的后台进程**退出或命中 watch**（`events`），或用户主动发言，目标自动恢复为 `active`，续跑机制重新接管。
@@ -18,7 +19,6 @@
 1. **自定义 `verify` 命令**（可选，零 LLM 成本）：通过 `/goal-verify <cmd>` 或 `goal(create/update, verify: "...")` 设置（`/goal-verify clear` 清除）。先在项目目录执行该 shell 命令，退出码非 0 直接打回。
 2. **独立只读审计子进程**（**默认开启**，可在 Goal 浮窗点 `[Audit: on/off]` 随时切换，或通过 `PI_GOAL_AUDIT=0` 全局默认关闭）：起一个干净的一次性只读 `pi -p --no-session --no-extensions` 子进程（仅开 `read,bash,grep,find,ls`），对照目标、任务和工作区真实文件独立核验，输出 `<approved/>` 才归档完成，`<rejected>...</rejected>` 则打回。
    - 审计模型默认跟随当前会话模型，也可用 `PI_GOAL_AUDIT_MODEL` 指定（支持 `provider/id[:thinking]`）。
-   - 超时可用 `PI_GOAL_VERIFY_TIMEOUT_S`（默认 120s）和 `PI_GOAL_AUDIT_TIMEOUT_S`（默认 180s）调整。
    - 用户在 Goal 浮窗里手动点击 `[Complete]` 属于用户直接拍板，跳过审计立即归档。
 
 ## 工具：`goal`
@@ -27,10 +27,11 @@
 
 | `action` | 作用 |
 |---|---|
-| `status` | 查看当前聚焦目标（未聚焦时列出项目里打开的目标） |
-| `create` | 创建并聚焦一个目标（`objective`、`title?`、`mode?: "regular" \| "ordered"`、`tasks?`、`verify?`、`audit?`） |
-| `update` | 修改标题、目标描述、模式、验收命令（`verify`）、审计开关（`audit`）或替换任务列表 |
-| `task` | 更新单个（`task_id` + `task_status` + `note?`）或批量（`task_updates`）任务状态 |
+| `status` | 查看当前聚焦目标或进行中的草稿（未聚焦时列出项目里打开的目标） |
+| `propose` | 提交目标草稿并弹出 `tui-kit` 确认浮窗，用户点 `[Confirm & Start]` 或按 `Enter` 后才真正创建并开始执行 |
+| `create` | 直接创建并聚焦目标（若当前处于草稿阶段则自动转入确认流程，防止绕过确认） |
+| `update` | 修改标题、目标描述、模式、验收命令（`verify`）、审计开关（`audit`）、替换任务树，或通过 `parent_id` 单独展开/替换某节点的子任务 |
+| `task` | 更新单个（`task_id` 如 `t1.2` + `task_status`: `pending \| in_progress \| waiting \| done \| skipped` + `note?`）或批量（`task_updates`）任务状态，父节点自动汇总 |
 | `wait` | 标记为 `waiting`（`reason?`、`wait_for?: string[]`），暂停自动续跑 |
 | `resume` | 从 `waiting` / `paused` / `blocked` 恢复为 `active` |
 | `blocked` | 标记受阻（`reason`），停止自动续跑等待用户介入 |
@@ -40,8 +41,11 @@
 
 | 命令 | 作用 |
 |---|---|
-| `/goal [objective]` | 带参数：创建并开始一个灵活目标；无参数：打开 Goal 浮窗 |
-| `/goal-ordered <objective>` | 创建并开始一个按步骤顺序执行的目标 |
+| `/goal [idea]` | 带参数：进入草稿讨论阶段，agent 澄清后调用 `propose` 弹窗确认才开始执行；无参数：打开 Goal 浮窗（草稿中则打开确认窗） |
+| `/goal-ordered <idea>` | 进入有序步骤目标的草稿讨论与确认流程 |
+| `/goal-direct <objective>` | 跳过草稿，立即创建并开始灵活目标 |
+| `/goal-ordered-direct <objective>` | 跳过草稿，立即创建并开始有序目标 |
+| `/goal-cancel` | 取消尚未确认的目标草稿 |
 | `/goal-pause [reason]` | 暂停当前目标 |
 | `/goal-resume [text]` | 恢复暂停/等待/受阻的目标（可选附带新指令） |
 | `/goal-clear` | 归档并取消聚焦当前目标 |
@@ -52,7 +56,7 @@
 
 - **底部共用按钮行**：在 `[Group chat]`、`[Processes]` 右侧同一行显示 `[Goal]` 按钮、当前状态（`● active` / `⏳ waiting` / `⏸ paused` / `✗ blocked`）、任务进度与等待对象。
 - **Goal 浮窗**：点击 `[Goal]` 或输入 `/goal` 打开，三个标签页：`Current`、`All goals`、`Archived`。
-  - 支持鼠标点击操作：`[Pause]` / `[Resume]`、`[Auto: on/off]`、`[Audit: on/off]`、`[Complete]`、`[Unfocus]`，以及点击或按 `Enter` 切换任务状态。
+  - 支持鼠标点击操作：`[Pause]` / `[Resume]`、`[Auto: on/off]`、`[Audit: on/off]`、`[Complete]`、`[Unfocus]`；任务树为只读展示，状态由 LLM 通过 `goal` 工具维护。
   - 等待状态时实时显示 `wait_for` 对应的 `bg-process` 进程状态。
   - 窗口内快捷键遵循 `tui-kit` 统一规范：`Esc` 关闭、`Tab` / `Shift+Tab` 切标签、`↑↓` 选择、`PgUp/PgDn` 翻页、`Enter` 确认。
 

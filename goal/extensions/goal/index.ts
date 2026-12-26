@@ -12,26 +12,32 @@ import {
 	type BgEventSummary,
 	type BgProcInfo,
 	createGoal,
+	deriveTitle,
 	formatContinuePrompt,
+	formatDraftSummary,
+	formatDraftSystemPrompt,
 	formatGoalSummary,
 	formatGoalSystemPrompt,
 	type Goal,
+	type GoalDraft,
 	listActiveGoals,
 	listArchivedGoals,
 	loadActiveGoal,
 	normalizeTasks,
+	replaceSubtasks,
 	saveGoal,
 	setGoalActive,
 	setGoalBlocked,
 	setGoalPaused,
 	setGoalWaiting,
 	shouldResumeOnBgMessage,
-	type TaskStatus,
+	type TaskInput,
 	type TaskUpdateInput,
 } from "./store.ts";
-import { goalBar, type GoalBarClick, type GoalTab, GoalWindow } from "./ui.ts";
+import { type DraftDecision, DraftConfirmWindow, goalBar, type GoalBarClick, type GoalTab, GoalWindow } from "./ui.ts";
 
 const FOCUS_ENTRY = "goal-focus";
+const DRAFT_ENTRY = "goal-draft";
 const CONTINUE_MSG = "goal-continue";
 const BG_BRIDGE_KEY = Symbol.for("pi-bg-process.bridge");
 
@@ -50,8 +56,6 @@ function parseNonNegInt(raw: string | undefined, fallback: number): number {
 const MAX_IDLE_TURNS = parseNonNegInt(process.env.PI_GOAL_MAX_IDLE_TURNS, 3);
 const MAX_AUTO_RUNS = parseNonNegInt(process.env.PI_GOAL_MAX_RUNS, 30);
 const DEFAULT_AUDIT = process.env.PI_GOAL_AUDIT !== "0" && process.env.PI_GOAL_AUDIT?.toLowerCase() !== "false";
-const VERIFY_TIMEOUT_MS = parseNonNegInt(process.env.PI_GOAL_VERIFY_TIMEOUT_S, 120) * 1000;
-const AUDIT_TIMEOUT_MS = parseNonNegInt(process.env.PI_GOAL_AUDIT_TIMEOUT_S, 180) * 1000;
 
 function liveBgProcs(): BgProcInfo[] {
 	const bridge = (globalThis as Record<symbol, unknown>)[BG_BRIDGE_KEY] as Partial<BgBridgeLike> | undefined;
@@ -78,11 +82,40 @@ function readFocusedIdFromBranch(ctx: ExtensionContext): string | undefined {
 	return found;
 }
 
+function readDraftFromBranch(ctx: ExtensionContext): GoalDraft | undefined {
+	const branch = ctx.sessionManager.getBranch();
+	let found: GoalDraft | undefined;
+	for (const entry of branch) {
+		if (entry.type === "custom" && entry.customType === DRAFT_ENTRY) {
+			const data = entry.data as { draft?: GoalDraft | null } | undefined;
+			found = data?.draft && typeof data.draft.seed === "string" ? data.draft : undefined;
+		}
+	}
+	return found;
+}
+
+const TaskStatusEnum = StringEnum(["pending", "in_progress", "waiting", "done", "skipped"]);
+
+const TaskLeafSchema = Type.Object({
+	title: Type.String({ description: "Subtask title." }),
+});
+
+const TaskMidSchema = Type.Object({
+	title: Type.String({ description: "Subtask title." }),
+	children: Type.Optional(Type.Array(TaskLeafSchema, { description: "Optional nested subtasks (level 3)." })),
+});
+
+const TaskNodeSchema = Type.Object({
+	title: Type.String({ description: "Task title." }),
+	children: Type.Optional(Type.Array(TaskMidSchema, { description: "Optional nested subtasks (up to 3 levels deep)." })),
+});
+
 const GoalToolParams = Type.Object({
-	action: StringEnum(["status", "create", "update", "task", "wait", "resume", "blocked", "complete"], {
+	action: StringEnum(["status", "propose", "create", "update", "task", "wait", "resume", "blocked", "complete"], {
 		description:
-			"status: inspect focused goal; create: create and focus a goal; update: update title/objective/tasks; " +
-			"task: update one or more task statuses; wait: mark goal waiting on background tasks so auto-continue pauses; " +
+			"status: inspect focused goal or active draft; propose: present a goal draft (with optional task tree) to the user for confirmation; " +
+			"create: create and focus a goal directly (routed to confirmation if a draft is active); update: update title/objective/tasks (or attach subtasks via parent_id); " +
+			"task: update one or more task statuses (including 'waiting' for a branch blocked on a background task); wait: mark the whole goal waiting when no non-blocking tasks remain; " +
 			"resume: return waiting/paused/blocked goal to active; blocked: stop auto-continue and ask user for help; " +
 			"complete: mark goal done and archive it.",
 	}),
@@ -90,24 +123,33 @@ const GoalToolParams = Type.Object({
 	objective: Type.Optional(Type.String({ description: "Full goal objective and completion criteria (for create/update)." })),
 	mode: Type.Optional(
 		StringEnum(["regular", "ordered"], {
-			description: "regular (flexible) or ordered (step-by-step). Default: regular.",
+			description: "regular (flexible multi-branch tree) or ordered (step-by-step). Default: regular.",
 		}),
 	),
-	tasks: Type.Optional(Type.Array(Type.String(), { description: "Task titles (for create or replacing tasks in update)." })),
+	tasks: Type.Optional(
+		Type.Array(TaskNodeSchema, {
+			description: "Task tree nodes ({ title, children?: [...] }, up to 3 levels) for propose/create/update.",
+		}),
+	),
+	parent_id: Type.Optional(
+		Type.String({
+			description: "For action: update with tasks — attach/replace children under this parent task id (e.g. t1) instead of replacing the whole tree.",
+		}),
+	),
 	verify: Type.Optional(
 		Type.String({
 			description: "Optional shell verification command to run before completing (for create/update; pass empty string to clear).",
 		}),
 	),
 	audit: Type.Optional(Type.Boolean({ description: "Enable/disable independent completion audit (for create/update). Default: true." })),
-	task_id: Type.Optional(Type.String({ description: "Task id such as t1 (for action: task)." })),
-	task_status: Type.Optional(StringEnum(["pending", "in_progress", "done", "skipped"])),
-	note: Type.Optional(Type.String({ description: "Short evidence or skip reason (for action: task)." })),
+	task_id: Type.Optional(Type.String({ description: "Task id such as t1 or t1.2 (for action: task)." })),
+	task_status: Type.Optional(TaskStatusEnum),
+	note: Type.Optional(Type.String({ description: "Short evidence, waiting process id, or skip reason (for action: task)." })),
 	task_updates: Type.Optional(
 		Type.Array(
 			Type.Object({
 				id: Type.String(),
-				status: StringEnum(["pending", "in_progress", "done", "skipped"]),
+				status: TaskStatusEnum,
 				note: Type.Optional(Type.String()),
 			}),
 			{ description: "Batch task updates (for action: task)." },
@@ -126,6 +168,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 	let ui: ExtensionUIContext | undefined;
 	let cwd = process.cwd();
 	let focusedId: string | undefined;
+	let draft: GoalDraft | undefined;
 	let bar: DockHandle<GoalBarClick> | undefined;
 	let windowOpen = false;
 	let runByUs = false;
@@ -145,17 +188,78 @@ export default function goalExtension(pi: ExtensionAPI) {
 		syncUi();
 	}
 
+	function setDraft(next: GoalDraft | undefined): void {
+		draft = next;
+		pi.appendEntry(DRAFT_ENTRY, { draft: next ?? null });
+		syncUi();
+	}
+
+	async function promptDraftConfirm(proposed: GoalDraft): Promise<{ decision: DraftDecision; draft: GoalDraft }> {
+		if (!ui) return { decision: "chat", draft: proposed };
+		let decision: DraftDecision = "chat";
+		let finalDraft = proposed;
+		windowOpen = true;
+		await openFloating(
+			ui,
+			{
+				steppedAside: "Goal confirmation closed: something else in pi took the keyboard",
+				onClosed: () => {
+					windowOpen = false;
+					syncUi();
+				},
+			},
+			(deps) =>
+				new DraftConfirmWindow(deps, proposed, (d, updated) => {
+					decision = d;
+					finalDraft = updated;
+				}),
+		);
+		return { decision, draft: finalDraft };
+	}
+
 	function syncUi(): void {
 		if (!ui) return;
 		if (!bar) bar = dock<GoalBarClick>(ui, "goal");
 		bar.set(
 			goalBar({
 				focused: () => currentGoal(),
+				draft: () => draft,
 				openCount: () => listActiveGoals(cwd).length,
 				liveProcs: () => liveBgProcs(),
-				open: () => openWindow(),
+				open: () => {
+					if (draft && !windowOpen) {
+						void confirmActiveDraftFromUi();
+					} else {
+						openWindow();
+					}
+				},
 			}),
 		);
+	}
+
+	async function confirmActiveDraftFromUi(): Promise<void> {
+		if (!draft) return;
+		const { decision, draft: reviewed } = await promptDraftConfirm(draft);
+		if (decision === "confirm") {
+			const created = createGoal(cwd, {
+				title: reviewed.title,
+				objective: reviewed.objective ?? reviewed.seed,
+				mode: reviewed.mode,
+				tasks: reviewed.tasks,
+				verify: reviewed.verify,
+				audit: reviewed.audit,
+			});
+			idleTurns = 0;
+			setDraft(undefined);
+			setFocus(created.id);
+			ui?.notify(`Goal started: ${created.title}`, "info");
+			pi.sendUserMessage(`Goal confirmed and started: ${created.title}. Begin executing.`);
+		} else if (decision === "cancel") {
+			setDraft(undefined);
+			ui?.notify("Goal draft cancelled", "info");
+		} else {
+			setDraft(reviewed);
+		}
 	}
 
 	function openWindow(initialTab?: GoalTab): void {
@@ -227,19 +331,6 @@ export default function goalExtension(pi: ExtensionAPI) {
 							setFocus(undefined);
 							return `Completed and archived: ${g.title}`;
 						},
-						cycleTask: (taskId) => {
-							const g = currentGoal();
-							if (!g) return "No focused goal";
-							const target = g.tasks.find((t) => t.id === taskId);
-							if (!target) return `Task ${taskId} not found`;
-							const order: TaskStatus[] = ["pending", "in_progress", "done"];
-							const idx = order.indexOf(target.status);
-							const nextStatus = order[(idx + 1) % order.length]!;
-							const res = applyTaskUpdates(g, [{ id: taskId, status: nextStatus }]);
-							saveGoal(cwd, res.goal);
-							syncUi();
-							return `[${taskId}] → ${nextStatus}`;
-						},
 					},
 					initialTab,
 				),
@@ -264,6 +355,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 			const action = params.action;
 
 			if (action === "status") {
+				if (draft) {
+					return {
+						content: [{ type: "text", text: `Draft in progress (not yet confirmed):\n\n${formatDraftSummary(draft)}` }],
+						details: { draft },
+					};
+				}
 				const g = currentGoal();
 				if (g) {
 					return {
@@ -282,6 +379,77 @@ export default function goalExtension(pi: ExtensionAPI) {
 				};
 			}
 
+			if (action === "propose" || (action === "create" && draft)) {
+				const objective = params.objective?.trim() || draft?.objective || draft?.seed;
+				if (!objective) {
+					throw new Error("objective is required for action: propose");
+				}
+				const proposed: GoalDraft = {
+					mode: params.mode ?? draft?.mode ?? "regular",
+					seed: draft?.seed ?? objective,
+					title: params.title?.trim() || deriveTitle(objective),
+					objective,
+					tasks: params.tasks ? (params.tasks as TaskInput[]) : draft?.tasks,
+					verify: params.verify !== undefined ? params.verify.trim() || undefined : draft?.verify,
+					audit: params.audit ?? draft?.audit ?? DEFAULT_AUDIT,
+				};
+				setDraft(proposed);
+
+				if (!ctx.hasUI) {
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Draft proposed and awaiting confirmation (no interactive UI).\n\n${formatDraftSummary(proposed)}`,
+							},
+						],
+						details: { draft: proposed, decision: "chat" },
+					};
+				}
+
+				ui = ctx.ui;
+				const { decision, draft: reviewed } = await promptDraftConfirm(proposed);
+				if (decision === "confirm") {
+					const created = createGoal(cwd, {
+						title: reviewed.title,
+						objective: reviewed.objective ?? reviewed.seed,
+						mode: reviewed.mode,
+						tasks: reviewed.tasks,
+						verify: reviewed.verify,
+						audit: reviewed.audit,
+					});
+					idleTurns = 0;
+					setDraft(undefined);
+					setFocus(created.id);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `User confirmed! Created and focused goal. Begin executing now.\n\n${formatGoalSummary(created)}`,
+							},
+						],
+						details: { goal: created, decision: "confirm" },
+					};
+				}
+				if (decision === "cancel") {
+					setDraft(undefined);
+					return {
+						content: [{ type: "text", text: "User cancelled the goal draft. Do not start working on it." }],
+						details: { decision: "cancel" },
+					};
+				}
+				setDraft(reviewed);
+				return {
+					content: [
+						{
+							type: "text",
+							text: "User chose to continue refining the draft (not confirmed yet). Ask what they would like to adjust, then call goal(action: \"propose\") again.",
+						},
+					],
+					details: { draft: reviewed, decision: "chat" },
+				};
+			}
+
 			if (action === "create") {
 				if (!params.objective?.trim()) {
 					throw new Error("objective is required for action: create");
@@ -290,7 +458,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 					title: params.title,
 					objective: params.objective,
 					mode: params.mode,
-					tasks: params.tasks,
+					tasks: params.tasks as TaskInput[] | undefined,
 					verify: params.verify,
 					audit: params.audit ?? DEFAULT_AUDIT,
 				});
@@ -308,16 +476,24 @@ export default function goalExtension(pi: ExtensionAPI) {
 			}
 
 			if (action === "update") {
-				const next: Goal = {
+				let next: Goal = {
 					...g,
 					title: params.title?.trim() || g.title,
 					objective: params.objective?.trim() || g.objective,
 					mode: params.mode ?? g.mode,
-					tasks: params.tasks ? normalizeTasks(params.tasks) : g.tasks,
 					verify: params.verify !== undefined ? params.verify.trim() || undefined : g.verify,
 					audit: params.audit !== undefined ? params.audit : g.audit,
 					updatedAt: Date.now(),
 				};
+				if (params.tasks) {
+					if (params.parent_id?.trim()) {
+						const res = replaceSubtasks(next, params.parent_id.trim(), params.tasks as TaskInput[]);
+						if (!res.found) throw new Error(`Parent task ${params.parent_id.trim()} not found`);
+						next = res.goal;
+					} else {
+						next = { ...next, tasks: normalizeTasks(params.tasks as TaskInput[]) };
+					}
+				}
 				saveGoal(cwd, next);
 				syncUi();
 				return {
@@ -408,7 +584,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 						content: [{ type: "text", text: `Running verify command: ${working.verify}` }],
 						details: { phase: "verify", command: working.verify },
 					});
-					const vres = await runVerifyCommand(working.verify, cwd, signal, VERIFY_TIMEOUT_MS);
+					const vres = await runVerifyCommand(working.verify, cwd, signal);
 					if (!vres.ok) {
 						const feedback = `Verify command failed (exit ${String(vres.exitCode)}): ${working.verify}${vres.output ? `\n${vres.output}` : ""}`;
 						working = {
@@ -443,7 +619,6 @@ export default function goalExtension(pi: ExtensionAPI) {
 						provider: auditProvider,
 						model: auditModel,
 						signal,
-						timeoutMs: AUDIT_TIMEOUT_MS,
 					});
 					if (!ares.approved) {
 						working = {
@@ -489,20 +664,63 @@ export default function goalExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("goal", {
-		description: "Start a goal (/goal <objective>) or open the Goal panel",
+		description: "Draft and confirm a regular goal (/goal <idea>) or open the Goal panel",
 		handler: async (args, ctx) => {
 			cwd = ctx.cwd;
-			const objective = args.trim();
-			if (!objective) {
-				if (ctx.hasUI) openWindow();
-				else {
+			ui = ctx.hasUI ? ctx.ui : ui;
+			const seed = args.trim();
+			if (!seed) {
+				if (ctx.hasUI) {
+					if (draft) void confirmActiveDraftFromUi();
+					else openWindow();
+				} else {
 					const g = currentGoal();
 					ctx.ui.notify(g ? formatGoalSummary(g, liveBgProcs()) : "No focused goal", "info");
 				}
 				return;
 			}
+			const nextDraft: GoalDraft = { mode: "regular", seed, audit: DEFAULT_AUDIT };
+			setDraft(nextDraft);
+			ctx.ui.notify("Drafting goal — confirm the proposal before execution starts", "info");
+			pi.sendUserMessage(
+				`Help me draft a goal for: ${seed}\n` +
+					`Ask concise clarifying questions if needed; once clear, call \`goal(action: "propose", ...)\` with a crisp objective, task list, and optional verify command for my confirmation. Do not start editing code before I confirm.`,
+			);
+		},
+	});
+
+	pi.registerCommand("goal-ordered", {
+		description: "Draft and confirm an ordered step-by-step goal (/goal-ordered <idea>)",
+		handler: async (args, ctx) => {
+			cwd = ctx.cwd;
+			ui = ctx.hasUI ? ctx.ui : ui;
+			const seed = args.trim();
+			if (!seed) {
+				ctx.ui.notify("Usage: /goal-ordered <idea>", "warning");
+				return;
+			}
+			const nextDraft: GoalDraft = { mode: "ordered", seed, audit: DEFAULT_AUDIT };
+			setDraft(nextDraft);
+			ctx.ui.notify("Drafting ordered goal — confirm the proposal before execution starts", "info");
+			pi.sendUserMessage(
+				`Help me draft an ordered step-by-step goal for: ${seed}\n` +
+					`Ask concise clarifying questions if needed; once clear, call \`goal(action: "propose", mode: "ordered", ...)\` with ordered steps and optional verify command for my confirmation. Do not start editing code before I confirm.`,
+			);
+		},
+	});
+
+	pi.registerCommand("goal-direct", {
+		description: "Create and start a regular goal immediately without drafting (/goal-direct <objective>)",
+		handler: async (args, ctx) => {
+			cwd = ctx.cwd;
+			const objective = args.trim();
+			if (!objective) {
+				ctx.ui.notify("Usage: /goal-direct <objective>", "warning");
+				return;
+			}
 			const created = createGoal(cwd, { objective, mode: "regular", audit: DEFAULT_AUDIT });
 			idleTurns = 0;
+			setDraft(undefined);
 			setFocus(created.id);
 			ctx.ui.notify(`Goal started: ${created.title}`, "info");
 			pi.sendUserMessage(
@@ -511,22 +729,36 @@ export default function goalExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("goal-ordered", {
-		description: "Start an ordered step-by-step goal (/goal-ordered <objective>)",
+	pi.registerCommand("goal-ordered-direct", {
+		description: "Create and start an ordered goal immediately without drafting (/goal-ordered-direct <objective>)",
 		handler: async (args, ctx) => {
 			cwd = ctx.cwd;
 			const objective = args.trim();
 			if (!objective) {
-				ctx.ui.notify("Usage: /goal-ordered <objective>", "warning");
+				ctx.ui.notify("Usage: /goal-ordered-direct <objective>", "warning");
 				return;
 			}
 			const created = createGoal(cwd, { objective, mode: "ordered", audit: DEFAULT_AUDIT });
 			idleTurns = 0;
+			setDraft(undefined);
 			setFocus(created.id);
 			ctx.ui.notify(`Ordered goal started: ${created.title}`, "info");
 			pi.sendUserMessage(
 				`Start working on the ordered goal: ${created.objective}\nDefine the ordered steps via the \`goal\` tool, then execute them strictly in order.`,
 			);
+		},
+	});
+
+	pi.registerCommand("goal-cancel", {
+		description: "Cancel an unconfirmed goal draft",
+		handler: async (_args, ctx) => {
+			cwd = ctx.cwd;
+			if (!draft) {
+				ctx.ui.notify("No active goal draft to cancel", "info");
+				return;
+			}
+			setDraft(undefined);
+			ctx.ui.notify("Goal draft cancelled", "info");
 		},
 	});
 
@@ -613,6 +845,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 		cwd = ctx.cwd;
 		ui = ctx.hasUI ? ctx.ui : undefined;
 		focusedId = readFocusedIdFromBranch(ctx);
+		draft = readDraftFromBranch(ctx);
 		idleTurns = 0;
 		runByUs = false;
 		hadToolCallThisTurn = false;
@@ -622,6 +855,7 @@ export default function goalExtension(pi: ExtensionAPI) {
 	pi.on("session_tree", (_event, ctx) => {
 		cwd = ctx.cwd;
 		focusedId = readFocusedIdFromBranch(ctx);
+		draft = readDraftFromBranch(ctx);
 		syncUi();
 	});
 
@@ -669,7 +903,12 @@ export default function goalExtension(pi: ExtensionAPI) {
 		}
 
 		const { goal: _stale, ...sections } = event.systemPromptOptions.sections ?? {};
-		if (g && g.status !== "completed") {
+		if (draft) {
+			event.systemPromptOptions.sections = {
+				...sections,
+				goal: formatDraftSystemPrompt(draft),
+			};
+		} else if (g && g.status !== "completed") {
 			event.systemPromptOptions.sections = {
 				...sections,
 				goal: formatGoalSystemPrompt(g, liveBgProcs()),
@@ -680,6 +919,10 @@ export default function goalExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", (event) => {
+		if (draft) {
+			runByUs = false;
+			return;
+		}
 		const g = currentGoal();
 		if (!g) {
 			runByUs = false;

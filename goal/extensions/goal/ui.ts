@@ -8,9 +8,13 @@ import { button, flow, type Hit, label, type Seg, type SegStyle, tab } from "../
 import { FloatingWindow, type Screen, type WindowDeps } from "../../../tui-kit/window.ts";
 import {
 	type BgProcInfo,
+	deriveTitle,
+	flattenTasks,
 	type Goal,
+	type GoalDraft,
 	goalProgress,
 	type GoalStatus,
+	normalizeTasks,
 	type TaskStatus,
 } from "./store.ts";
 
@@ -18,6 +22,7 @@ export type GoalBarClick = "open";
 
 export interface GoalBarHost {
 	focused(): Goal | undefined;
+	draft(): GoalDraft | undefined;
 	openCount(): number;
 	liveProcs(): BgProcInfo[];
 	open(): void;
@@ -34,6 +39,7 @@ const STATUS_BADGE: Record<GoalStatus, { icon: string; text: string; style: SegS
 const TASK_ICON: Record<TaskStatus, { icon: string; style: SegStyle }> = {
 	done: { icon: "✓", style: "success" },
 	in_progress: { icon: "▸", style: "accent" },
+	waiting: { icon: "⏳", style: "warning" },
 	pending: { icon: "○", style: "dim" },
 	skipped: { icon: "–", style: "dim" },
 };
@@ -78,8 +84,15 @@ function formatAge(ms: number): string {
 export function goalBar(host: GoalBarHost): DockItem<GoalBarClick> {
 	return {
 		segs: () => {
+			const d = host.draft();
 			const g = host.focused();
 			const segs: Seg<GoalBarClick>[] = [button("Goal", "open")];
+			if (d) {
+				segs.push(label("✎ drafting", "warning"));
+				const title = d.title ?? deriveTitle(d.objective ?? d.seed, 24);
+				if (title) segs.push(label(oneLine(title, 24), "dim"));
+				return segs;
+			}
 			if (!g) {
 				const count = host.openCount();
 				if (count > 0) segs.push(label(`${count} open`, "dim"));
@@ -114,7 +127,6 @@ export interface GoalWindowHost {
 	toggleAuto(): string;
 	toggleAudit(): string;
 	complete(): string;
-	cycleTask(taskId: string): string;
 }
 
 export type GoalTab = "current" | "all" | "archived";
@@ -127,7 +139,6 @@ type GoalWindowClick =
 	| { kind: "toggleAudit" }
 	| { kind: "complete" }
 	| { kind: "unfocus" }
-	| { kind: "task"; id: string }
 	| { kind: "goal"; id: string };
 
 const TABS: GoalTab[] = ["current", "all", "archived"];
@@ -179,13 +190,7 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 
 	private moveSelection(delta: number): void {
 		if (this.activeTab === "current") {
-			const g = this.host.focused();
-			const n = g?.tasks.length ?? 0;
-			if (n === 0) {
-				this.scroll = Math.max(0, this.scroll + delta);
-				return;
-			}
-			this.selectedIdx = Math.max(0, Math.min(n - 1, this.selectedIdx + delta));
+			this.scroll = Math.max(0, this.scroll + delta);
 			return;
 		}
 		const list = this.listForTab();
@@ -194,13 +199,6 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 	}
 
 	private confirmSelected(): void {
-		if (this.activeTab === "current") {
-			const g = this.host.focused();
-			const task = g?.tasks[this.selectedIdx];
-			if (!task) return;
-			this.notice = { text: this.host.cycleTask(task.id), tone: "info" };
-			return;
-		}
 		if (this.activeTab === "all") {
 			const list = this.host.activeGoals();
 			const target = list[this.selectedIdx];
@@ -215,7 +213,7 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 			{ label: "close", on: { back: () => this.close("key") } },
 			{ label: "tab", on: { nextTab: () => this.stepTab(1), prevTab: () => this.stepTab(-1) } },
 			{
-				label: "select",
+				label: this.activeTab === "current" ? "scroll" : "select",
 				on: {
 					up: () => this.moveSelection(-1),
 					down: () => this.moveSelection(1),
@@ -235,9 +233,7 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 				},
 			},
 		];
-		if (this.activeTab === "current" && (this.host.focused()?.tasks.length ?? 0) > 0) {
-			groups.push({ label: "toggle task", on: { confirm: () => this.confirmSelected() } });
-		} else if (this.activeTab === "all" && this.host.activeGoals().length > 0) {
+		if (this.activeTab === "all" && this.host.activeGoals().length > 0) {
 			groups.push({ label: "focus", on: { confirm: () => this.confirmSelected() } });
 		}
 		return groups;
@@ -268,13 +264,6 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 				this.notice = { text: this.host.unfocus(), tone: "info" };
 				this.switchTab("all");
 				return;
-			case "task": {
-				const g = this.host.focused();
-				const idx = g?.tasks.findIndex((t) => t.id === action.id) ?? -1;
-				if (idx >= 0) this.selectedIdx = idx;
-				this.notice = { text: this.host.cycleTask(action.id), tone: "info" };
-				return;
-			}
 			case "goal": {
 				const list = this.host.activeGoals();
 				const idx = list.findIndex((g) => g.id === action.id);
@@ -392,37 +381,34 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 		}
 
 		body.push({ rule: "Objective" });
-		const scrollLines: { text: string; taskId?: string }[] = [];
+		const scrollLines: string[] = [];
 		for (const line of wrapText(g.objective, inner - 2)) {
-			scrollLines.push({ text: ` ${line}` });
+			scrollLines.push(` ${line}`);
 		}
-		if (g.tasks.length > 0) {
-			scrollLines.push({ text: "" });
-			scrollLines.push({ text: ` ${t.bold(`Tasks (${p.done}/${p.total})`)} ${t.fg("dim", "click or Enter to cycle status")}` });
-			g.tasks.forEach((task, idx) => {
+		const flat = flattenTasks(g.tasks);
+		if (flat.length > 0) {
+			scrollLines.push("");
+			scrollLines.push(` ${t.bold(`Tasks (${p.done}/${p.total})`)}`);
+			for (const row of flat) {
+				const task = row.task;
 				const ti = TASK_ICON[task.status];
-				const selected = idx === this.selectedIdx;
-				const prefix = selected ? t.fg("accent", "›") : " ";
-				const icon = t.fg(ti.style === "accent" ? "accent" : ti.style === "success" ? "success" : "dim", ti.icon);
+				const color =
+					ti.style === "accent" ? "accent" : ti.style === "success" ? "success" : ti.style === "warning" ? "warning" : "dim";
+				const icon = t.fg(color, ti.icon);
+				const guide = row.treePrefix ? t.fg("dim", row.treePrefix) : "";
 				const idStr = t.fg("dim", `[${task.id}]`);
 				const titleStr = task.status === "done" ? t.fg("dim", cleanLabel(task.title)) : cleanLabel(task.title);
+				const subStr = row.isParent ? t.fg("dim", ` (${row.leafDone}/${row.leafTotal})`) : "";
 				const noteStr = task.note ? t.fg("dim", ` — ${cleanLabel(task.note)}`) : "";
-				scrollLines.push({
-					text: truncateToWidth(` ${prefix} ${icon} ${idStr} ${titleStr}${noteStr}`, inner, "…"),
-					taskId: task.id,
-				});
-			});
+				scrollLines.push(truncateToWidth(`   ${guide}${icon} ${idStr} ${titleStr}${subStr}${noteStr}`, inner, "…"));
+			}
 		}
 
 		this.room = Math.max(1, rows - body.length);
 		const maxScroll = Math.max(0, scrollLines.length - this.room);
 		if (this.scroll > maxScroll) this.scroll = maxScroll;
-		const visible = scrollLines.slice(this.scroll, this.scroll + this.room);
-		for (const item of visible) {
-			if (item.taskId) {
-				hits.push({ row: body.length, start: 0, end: inner, action: { kind: "task", id: item.taskId } });
-			}
-			body.push(item.text);
+		for (const line of scrollLines.slice(this.scroll, this.scroll + this.room)) {
+			body.push(line);
 		}
 	}
 
@@ -464,5 +450,130 @@ export class GoalWindow extends FloatingWindow<GoalWindowClick> {
 			}
 			body.push(rowText);
 		});
+	}
+}
+
+export type DraftDecision = "confirm" | "chat" | "cancel";
+
+type DraftConfirmClick = { kind: "confirm" } | { kind: "chat" } | { kind: "cancel" } | { kind: "toggleAudit" };
+
+export class DraftConfirmWindow extends FloatingWindow<DraftConfirmClick> {
+	private draft: GoalDraft;
+	private scroll = 0;
+	private room = 1;
+	private readonly onDecision: (decision: DraftDecision, draft: GoalDraft) => void;
+
+	constructor(deps: WindowDeps, draft: GoalDraft, onDecision: (decision: DraftDecision, draft: GoalDraft) => void) {
+		super(deps);
+		this.draft = { ...draft, tasks: draft.tasks ? [...draft.tasks] : undefined };
+		this.onDecision = onDecision;
+	}
+
+	protected override wheel(delta: number): void {
+		this.scroll = Math.max(0, this.scroll + (delta > 0 ? 3 : -3));
+	}
+
+	private decide(decision: DraftDecision, how: "key" | "click"): void {
+		this.onDecision(decision, this.draft);
+		this.close(how);
+	}
+
+	protected override keys(): KeyGroup[] {
+		return [
+			{ label: "continue chatting", on: { back: () => this.decide("chat", "key") } },
+			{ label: "confirm & start", on: { confirm: () => this.decide("confirm", "key") } },
+			{
+				label: "scroll",
+				on: {
+					up: () => {
+						this.scroll = Math.max(0, this.scroll - 1);
+					},
+					down: () => {
+						this.scroll += 1;
+					},
+					pageUp: () => {
+						this.scroll = Math.max(0, this.scroll - Math.max(1, this.room - 2));
+					},
+					pageDown: () => {
+						this.scroll += Math.max(1, this.room - 2);
+					},
+				},
+			},
+		];
+	}
+
+	protected override act(action: DraftConfirmClick): void {
+		if (action.kind === "confirm") {
+			this.decide("confirm", "click");
+			return;
+		}
+		if (action.kind === "chat") {
+			this.decide("chat", "click");
+			return;
+		}
+		if (action.kind === "cancel") {
+			this.decide("cancel", "click");
+			return;
+		}
+		if (action.kind === "toggleAudit") {
+			this.draft = { ...this.draft, audit: !this.draft.audit };
+			this.notice = { text: `Independent audit ${this.draft.audit ? "on" : "off"}`, tone: "info" };
+		}
+	}
+
+	protected override screen(inner: number, rows: number): Screen<DraftConfirmClick> {
+		const t = this.theme;
+		const hits: Hit<DraftConfirmClick>[] = [];
+		const body: BodyLine[] = [];
+		const objective = this.draft.objective ?? this.draft.seed;
+		const title = this.draft.title ?? deriveTitle(objective, 48);
+
+		const headerSegs: Seg<DraftConfirmClick>[] = [
+			label("✎ Proposed goal", "warning"),
+			label(" · ", "dim"),
+			label(this.draft.mode, "muted"),
+			label(` · audit: ${this.draft.audit ? "on" : "off"}`, this.draft.audit ? "accent" : "dim"),
+		];
+		body.push(` ${drawRow(t, headerSegs, body.length, 1, inner, hits)}`);
+		if (this.draft.verify) {
+			body.push(truncateToWidth(` ${t.fg("dim", "Verify:")} ${cleanLabel(this.draft.verify)}`, inner, "…"));
+		}
+
+		const actions: Seg<DraftConfirmClick>[] = [
+			button("Confirm & Start", { kind: "confirm" }, true),
+			button(`Audit: ${this.draft.audit ? "on" : "off"}`, { kind: "toggleAudit" }),
+			button("Continue chatting", { kind: "chat" }),
+			button("Cancel draft", { kind: "cancel" }),
+		];
+		for (const line of flow(actions, inner - 2, measure)) {
+			body.push(` ${drawRow(t, line, body.length, 1, inner, hits)}`);
+		}
+
+		body.push({ rule: "Plan" });
+		const scrollLines: string[] = [];
+		scrollLines.push(` ${t.bold(cleanLabel(title))}`);
+		scrollLines.push("");
+		for (const line of wrapText(objective, inner - 2)) {
+			scrollLines.push(` ${line}`);
+		}
+		const normalized = normalizeTasks(this.draft.tasks);
+		if (normalized.length > 0) {
+			const flat = flattenTasks(normalized);
+			scrollLines.push("");
+			scrollLines.push(` ${t.bold(`Tasks (${flat.filter((r) => !r.isParent).length})`)}`);
+			for (const row of flat) {
+				const guide = row.treePrefix ? t.fg("dim", row.treePrefix) : "";
+				scrollLines.push(truncateToWidth(`   ${guide}${t.fg("dim", `[${row.task.id}]`)} ${cleanLabel(row.task.title)}`, inner, "…"));
+			}
+		}
+
+		this.room = Math.max(1, rows - body.length);
+		const maxScroll = Math.max(0, scrollLines.length - this.room);
+		if (this.scroll > maxScroll) this.scroll = maxScroll;
+		for (const line of scrollLines.slice(this.scroll, this.scroll + this.room)) {
+			body.push(line);
+		}
+
+		return { title: `Confirm Goal · ${oneLine(title, 36)}`, body, hits };
 	}
 }

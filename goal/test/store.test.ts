@@ -9,12 +9,16 @@ import {
 	applyTaskUpdates,
 	archiveGoal,
 	createGoal,
+	findTask,
+	flattenTasks,
+	formatGoalSummary,
 	formatGoalSystemPrompt,
 	goalProgress,
 	listActiveGoals,
 	listArchivedGoals,
 	loadActiveGoal,
 	loadArchivedGoal,
+	replaceSubtasks,
 	saveGoal,
 	setGoalActive,
 	setGoalBlocked,
@@ -157,6 +161,7 @@ test("goalBar and GoalWindow render waiting status and handle actions", { skip: 
 		let opened = false;
 		const barItem = goalBar({
 			focused: () => g,
+			draft: () => undefined,
 			openCount: () => 1,
 			liveProcs: () => [{ id: "p1", name: "sim", alive: true, status: "running" }],
 			open: () => {
@@ -198,7 +203,6 @@ test("goalBar and GoalWindow render waiting status and handle actions", { skip: 
 					return "toggled audit";
 				},
 				complete: () => "completed",
-				cycleTask: () => "cycled",
 			},
 		);
 		try {
@@ -399,4 +403,195 @@ test("complete runs verify command and independent auditor before archiving", { 
 		else process.env.PI_GOAL_PI_BIN = prevBin;
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("draft flow: /goal enters draft, DraftConfirmWindow confirms or continues chatting", { skip: skipPi }, async () => {
+	const { default: goalExtension } = await import("../extensions/goal/index.ts");
+	const { DraftConfirmWindow } = await import("../extensions/goal/ui.ts");
+	const dir = mkdtempSync(join(tmpdir(), "pi-goal-draft-"));
+	try {
+		const fakeTui = { terminal: { rows: 30 }, mode: "fullscreen", requestRender() {} } as never;
+		const keys = { matches: (_d: string, _id: string) => false, keys: () => [] };
+		let decided: { decision: string; audit: boolean } | undefined;
+		const win = new DraftConfirmWindow(
+			{ tui: fakeTui, theme, keys, close: () => {} },
+			{ mode: "ordered", seed: "migrate auth", title: "Migrate auth", objective: "Step 1\nStep 2", tasks: ["Step 1", "Step 2"], audit: true, verify: "npm test" },
+			(d, updated) => {
+				decided = { decision: d, audit: updated.audit };
+			},
+		);
+		const text = win.render(80).map(plain).join("\n");
+		assert.ok(text.includes("[Confirm & Start]"));
+		assert.ok(text.includes("[Audit: on]"));
+		assert.ok(text.includes("[Continue chatting]"));
+		assert.ok(text.includes("[Cancel draft]"));
+		assert.ok(text.includes("Verify: npm test"));
+		assert.ok(text.includes("[t1] Step 1"));
+		win.dispose();
+		assert.equal(decided, undefined);
+
+		const handlers = new Map<string, ((...args: any[]) => any)[]>();
+		const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
+		let toolExec: ((id: string, params: any, sig: any, upd: any, ctx: any) => Promise<any>) | undefined;
+		const entries: { customType: string; data: any }[] = [];
+		const sentMessages: any[] = [];
+		let uiDecision: "chat" | "confirm" | "cancel" = "chat";
+
+		goalExtension({
+			on(event: string, fn: (...args: any[]) => any) {
+				const list = handlers.get(event) ?? [];
+				list.push(fn);
+				handlers.set(event, list);
+			},
+			registerTool(def: any) {
+				toolExec = def.execute;
+			},
+			registerCommand(name: string, def: any) {
+				commands.set(name, def.handler);
+			},
+			registerMessageRenderer() {},
+			appendEntry(customType: string, data: any) {
+				entries.push({ customType, data });
+			},
+			sendMessage(msg: any) {
+				sentMessages.push(msg);
+			},
+			sendUserMessage() {},
+		} as never);
+
+		const fakeUi = {
+			notify() {},
+			setWidget() {},
+			onTerminalInput: () => () => {},
+			custom(factory: any) {
+				const keybindings = {
+					matches: (data: string, id: string) =>
+						(id === "tui.select.confirm" && data === "\r") || false,
+					getKeys: () => [],
+				};
+				return new Promise<void>((resolve) => {
+					const comp = factory(fakeTui, theme, keybindings, () => resolve());
+					comp.render(80);
+					if (uiDecision === "confirm") {
+						comp.handleInput("\r");
+					} else if (uiDecision === "chat") {
+						comp.handleInput("\x1b");
+					} else {
+						const lines = comp.render(80).map(plain);
+						const rowIdx = lines.findIndex((l: string) => l.includes("[Cancel draft]"));
+						const colIdx = lines[rowIdx].indexOf("[Cancel draft]");
+						comp.handleMouse({ type: "press", x: colIdx + 2, y: rowIdx, button: "left" });
+						comp.handleMouse({ type: "click", x: colIdx + 2, y: rowIdx, button: "left" });
+					}
+					comp.dispose();
+				});
+			},
+		};
+
+		const ctx = {
+			cwd: dir,
+			hasUI: true,
+			ui: fakeUi,
+			sessionManager: {
+				getBranch: () => entries.map((e) => ({ type: "custom", customType: e.customType, data: e.data })),
+			},
+		};
+		for (const fn of handlers.get("session_start") ?? []) fn({}, ctx);
+
+		await commands.get("goal")!("Add export feature", ctx);
+		assert.equal(listActiveGoals(dir).length, 0);
+
+		const beforeDraft = { messageType: "user", systemPromptOptions: { sections: {} as Record<string, string> } };
+		for (const fn of handlers.get("before_agent_start") ?? []) fn(beforeDraft, ctx);
+		assert.ok(beforeDraft.systemPromptOptions.sections.goal?.includes("<goal-draft>"));
+
+		for (const fn of handlers.get("agent_settled") ?? []) fn({ aborted: false }, ctx);
+		assert.equal(sentMessages.length, 0);
+
+		uiDecision = "chat";
+		const rChat = await toolExec!(
+			"p1",
+			{ action: "propose", objective: "Add CSV export", tasks: ["Implement", "Test"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.ok(rChat.content[0].text.includes("continue refining"));
+		assert.equal(listActiveGoals(dir).length, 0);
+
+		uiDecision = "confirm";
+		const rConfirm = await toolExec!(
+			"p2",
+			{ action: "propose", objective: "Add CSV export with docs", tasks: ["Implement", "Test", "Docs"] },
+			undefined,
+			undefined,
+			ctx,
+		);
+		assert.ok(rConfirm.content[0].text.includes("User confirmed"));
+		assert.equal(listActiveGoals(dir).length, 1);
+		assert.equal(listActiveGoals(dir)[0]!.tasks.length, 3);
+
+		for (const fn of handlers.get("session_shutdown") ?? []) fn({}, ctx);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("multi-way task tree: hierarchical IDs, parent rollup, partial waiting, and replaceSubtasks", () => {
+	withTempDir((dir) => {
+		const g = createGoal(dir, {
+			objective: "Verify block",
+			tasks: [
+				{
+					title: "Regression",
+					children: [{ title: "Compile" }, { title: "Run sim" }],
+				},
+				{
+					title: "Docs",
+					children: [{ title: "Update README" }],
+				},
+			],
+		});
+
+		const flat = flattenTasks(g.tasks);
+		assert.equal(flat.length, 5);
+		assert.equal(flat[0]!.task.id, "t1");
+		assert.equal(flat[1]!.task.id, "t1.1");
+		assert.equal(flat[2]!.task.id, "t1.2");
+		assert.equal(flat[3]!.task.id, "t2");
+		assert.equal(flat[4]!.task.id, "t2.1");
+
+		let p = goalProgress(g);
+		assert.equal(p.total, 3);
+		assert.equal(p.done, 0);
+
+		const step1 = applyTaskUpdates(g, [
+			{ id: "t1.1", status: "done" },
+			{ id: "t1.2", status: "waiting", note: "waiting for p1" },
+		]).goal;
+		assert.equal(findTask(step1.tasks, "t1")?.status, "waiting");
+		p = goalProgress(step1);
+		assert.equal(p.done, 1);
+		assert.equal(p.waiting, 1);
+		assert.equal(p.pending, 1);
+		assert.equal(p.next?.id, "t2.1");
+
+		const summary = formatGoalSummary(step1);
+		assert.ok(summary.includes("└─ ⏳ [t1.2] Run sim — waiting for p1"));
+		assert.ok(summary.includes("[t1] Regression (1/2)"));
+
+		const expanded = replaceSubtasks(step1, "t2", [{ title: "Update README" }, { title: "Add examples" }]);
+		assert.equal(expanded.found, true);
+		assert.equal(findTask(expanded.goal.tasks, "t2.2")?.title, "Add examples");
+
+		const finished = applyTaskUpdates(expanded.goal, [
+			{ id: "t1.2", status: "done" },
+			{ id: "t2.1", status: "done" },
+			{ id: "t2.2", status: "done" },
+		]).goal;
+		assert.equal(findTask(finished.tasks, "t1")?.status, "done");
+		assert.equal(findTask(finished.tasks, "t2")?.status, "done");
+		assert.equal(goalProgress(finished).done, 4);
+		assert.equal(goalProgress(finished).total, 4);
+	});
 });

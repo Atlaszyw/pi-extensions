@@ -7,7 +7,6 @@ export interface VerifyResult {
 	exitCode: number | null;
 	output: string;
 	aborted?: boolean;
-	timedOut?: boolean;
 }
 
 export interface AuditVerdict {
@@ -21,12 +20,10 @@ export interface AuditRunOptions {
 	provider?: string;
 	model?: string;
 	signal?: AbortSignal;
-	timeoutMs?: number;
 }
 
 export interface AuditRunResult extends AuditVerdict {
 	aborted?: boolean;
-	timedOut?: boolean;
 	exitCode: number | null;
 }
 
@@ -56,11 +53,10 @@ function runProcess(
 	args: string[],
 	cwd: string,
 	signal: AbortSignal | undefined,
-	timeoutMs: number,
-): Promise<{ exitCode: number | null; stdout: string; stderr: string; aborted: boolean; timedOut: boolean }> {
+): Promise<{ exitCode: number | null; stdout: string; stderr: string; aborted: boolean }> {
 	return new Promise((resolve) => {
 		if (signal?.aborted) {
-			resolve({ exitCode: null, stdout: "", stderr: "aborted", aborted: true, timedOut: false });
+			resolve({ exitCode: null, stdout: "", stderr: "aborted", aborted: true });
 			return;
 		}
 		const child = spawn(command, args, {
@@ -73,7 +69,6 @@ function runProcess(
 		let stdout = "";
 		let stderr = "";
 		let aborted = false;
-		let timedOut = false;
 		let settled = false;
 
 		const append = (buf: string, chunk: Buffer): string => {
@@ -91,9 +86,8 @@ function runProcess(
 		const finish = (exitCode: number | null) => {
 			if (settled) return;
 			settled = true;
-			if (timer) clearTimeout(timer);
 			signal?.removeEventListener("abort", onAbort);
-			resolve({ exitCode, stdout, stderr, aborted, timedOut });
+			resolve({ exitCode, stdout, stderr, aborted });
 		};
 
 		const onAbort = () => {
@@ -101,15 +95,6 @@ function runProcess(
 			killTree(child.pid);
 		};
 		signal?.addEventListener("abort", onAbort, { once: true });
-
-		const timer =
-			timeoutMs > 0
-				? setTimeout(() => {
-						timedOut = true;
-						killTree(child.pid);
-					}, timeoutMs)
-				: undefined;
-		timer?.unref?.();
 
 		child.on("error", (err) => {
 			stderr = `${stderr}\n${err.message}`.trim();
@@ -125,20 +110,11 @@ export async function runVerifyCommand(
 	cmd: string,
 	cwd: string,
 	signal?: AbortSignal,
-	timeoutMs = 120_000,
 ): Promise<VerifyResult> {
-	const res = await runProcess("sh", ["-c", cmd], cwd, signal, timeoutMs);
+	const res = await runProcess("sh", ["-c", cmd], cwd, signal);
 	const combined = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
 	if (res.aborted) {
 		return { ok: false, exitCode: res.exitCode, output: "Verify command aborted.", aborted: true };
-	}
-	if (res.timedOut) {
-		return {
-			ok: false,
-			exitCode: res.exitCode,
-			output: `Verify command timed out after ${Math.round(timeoutMs / 1000)}s.\n${trimTail(combined, MAX_FEEDBACK_CHARS)}`.trim(),
-			timedOut: true,
-		};
 	}
 	return {
 		ok: res.exitCode === 0,
@@ -195,7 +171,6 @@ export function parseAuditVerdict(output: string): AuditVerdict {
 
 export async function runIndependentAudit(goal: Goal, cwd: string, options: AuditRunOptions = {}): Promise<AuditRunResult> {
 	const piBin = options.piBin?.trim() || process.env.PI_GOAL_PI_BIN?.trim() || "pi";
-	const timeoutMs = options.timeoutMs ?? 180_000;
 	const args: string[] = [
 		"-p",
 		"--no-session",
@@ -217,17 +192,9 @@ export async function runIndependentAudit(goal: Goal, cwd: string, options: Audi
 	}
 	args.push("--", buildAuditPrompt(goal, options.summary));
 
-	const res = await runProcess(piBin, args, cwd, options.signal, timeoutMs);
+	const res = await runProcess(piBin, args, cwd, options.signal);
 	if (res.aborted) {
 		return { approved: false, feedback: "Independent audit aborted.", aborted: true, exitCode: res.exitCode };
-	}
-	if (res.timedOut) {
-		return {
-			approved: false,
-			feedback: `Independent audit timed out after ${Math.round(timeoutMs / 1000)}s.`,
-			timedOut: true,
-			exitCode: res.exitCode,
-		};
 	}
 	if (res.exitCode !== 0 && !res.stdout.trim()) {
 		const errText = trimTail(res.stderr || `auditor exited with code ${String(res.exitCode)}`, MAX_FEEDBACK_CHARS);
